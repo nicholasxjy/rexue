@@ -1592,7 +1592,7 @@ fn display(entry: &Entry, options: &PickerOptions) -> String {
                 _ => "",
             };
             if !status.is_empty() {
-                text.push_str(&format!("  \x1b[2m{status}\x1b[22m"));
+                text.push_str(&format!("  \x1b[2m[{status}]\x1b[22m"));
             }
         }
         if entry.is_session() && entry.tabs.is_empty() {
@@ -2170,7 +2170,7 @@ mod tests {
         };
         assert_eq!(
             display(&entry, &options),
-            "相同的 \x1b[2mpane 标题\x1b[22m  \x1b[2mBlocked\x1b[22m"
+            "相同的 \x1b[2mpane 标题\x1b[22m  \x1b[2m[Blocked]\x1b[22m"
         );
         assert_eq!(entry.target(), "block:second");
         assert!(entry.display_name().starts_with(&session));
@@ -2237,7 +2237,7 @@ mod tests {
         assert_eq!(catalog.entries, vec![ids[0], ids[2], ids[1]]);
         let state = Mutex::new(catalog);
         let text = String::from_utf8(rows(&state, "").unwrap()).unwrap();
-        assert!(text.contains("\tSame \x1b[2mtitle\x1b[22m  \x1b[2m•••\x1b[22m\0"));
+        assert!(text.contains("\tSame \x1b[2mtitle\x1b[22m  \x1b[2m[•••]\x1b[22m\0"));
         assert!(!text.contains('\n'));
         assert!(text.starts_with(&format!("{}\tproject\tproject\0", ids[0])));
         let filtered = String::from_utf8(rows(&state, "blocked").unwrap()).unwrap();
@@ -2327,7 +2327,7 @@ mod tests {
             .collect();
         assert_eq!(
             visible,
-            ["Done", "├── done-first  Done", "└── done-second  Done"]
+            ["Done", "├── done-first  [Done]", "└── done-second  [Done]"]
         );
         assert!(!filtered.contains("Working"));
         // Display headings are not search candidates.
@@ -2353,7 +2353,7 @@ mod tests {
         let marked = strip_ansi_escapes::strip_str(
             String::from_utf8(state.lock().unwrap().mark_current(raw, 80, None).unwrap()).unwrap(),
         );
-        assert!(marked.contains("├── work-first  •••  "));
+        assert!(marked.contains("├── work-first  [•••]  "));
         assert!(!marked.contains("Working  "));
         let single = String::from_utf8(rows(&state, "'work-first").unwrap()).unwrap();
         assert!(strip_ansi_escapes::strip_str(single).contains("└── work-first"));
@@ -2445,7 +2445,7 @@ mod tests {
         assert_eq!(visible[1], "├──   Shell cwd");
         assert!(visible[2].starts_with("│   └── "));
         assert_eq!(visible[3], "└──   Agents task");
-        assert_eq!(visible[4], "    └── 󰚩  Own task  •••");
+        assert_eq!(visible[4], "    └── 󰚩  Own task  [•••]");
         assert_eq!(visible[2], "│   └──   zsh cwd");
         for (row, expected) in fields.iter().zip([
             "session:full",
@@ -2513,8 +2513,8 @@ mod tests {
             [
                 "project",
                 "├── Shell",
-                "├── Same title  •••",
-                "└── Same title  Blocked"
+                "├── Same title  [•••]",
+                "└── Same title  [Blocked]"
             ]
         );
         for (row, (expected, window)) in fields.iter().zip([

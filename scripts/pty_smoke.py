@@ -295,7 +295,7 @@ else:
                 assert 1 in params and 32 in params, ('current-pane marker is not bold green', style)
 
         def current_pane_marker(s):
-            title = 'Other pane title  Blocked'
+            title = 'Other pane title  [Blocked]'
             def expect_marker(offset=0):
                 row = title + '  '
                 s.until(lambda: row in s.text()[offset:], 'current-pane marker does not follow the title with spacing')
@@ -380,8 +380,8 @@ else:
             s.expect('├──   Shell title')
             s.expect('└──   Agents · Agent title · Other pane title')
             s.expect('6/6')
-            s.expect('Agent title  •••')
-            s.expect('Other pane title  Blocked')
+            s.expect('Agent title  [•••]')
+            s.expect('Other pane title  [Blocked]')
             s.expect('AGENT_PREVIEW_block:shell')
             s.send(b'\x1b[B' * 4)
             s.expect('AGENT_PREVIEW_block:first')
@@ -454,8 +454,8 @@ else:
             s.expect('  Working' if icons else 'Working')
             s.expect('  Done' if icons else 'Done')
             icon = '󰚩  ' if icons else ''
-            s.expect('└── ' + icon + 'Other pane title  •••')
-            s.expect('└── ' + icon + 'Agent title  Done')
+            s.expect('└── ' + icon + 'Other pane title  [•••]')
+            s.expect('└── ' + icon + 'Agent title  [Done]')
             if not icons:
                 assert all(glyph not in s.text() for glyph in ('', '', '󰚩')), s.text()
             s.expect('AGENT_PREVIEW_block:second')
@@ -501,8 +501,8 @@ else:
             s.resize(240, 30)
             s.expect('4/4')
             s.expect('├── Shell title')
-            s.expect('├── Agent title  •••')
-            s.expect('└── Other pane title  Blocked')
+            s.expect('├── Agent title  [•••]')
+            s.expect('└── Other pane title  [Blocked]')
             s.expect('AGENT_PREVIEW_block:shell')
             s.send(b'\x1b[B' * 3)
             s.expect('AGENT_PREVIEW_block:second')
@@ -535,7 +535,7 @@ else:
         run_case('agents-filter-by-state-and-connect-pane', ['picker', '--agents'],
                  lambda s: (s.expect('AGENT_PREVIEW_block:first'), s.send(b'blocked'), s.expect('1/1'), s.expect('AGENT_PREVIEW_block:second'), s.send(b'\r')))
         def pane_title_search(s, tree):
-            s.expect('Other pane title  Blocked')
+            s.expect('Other pane title  [Blocked]')
             if tree:
                 s.expect('2/2')
                 s.send(b'\x1b[B')
