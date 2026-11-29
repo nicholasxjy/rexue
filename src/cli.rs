@@ -17,21 +17,23 @@ use std::{
 #[derive(Debug, Parser)]
 #[command(
     version,
-    about = "An fzf session picker for Rex",
-    long_about = "Manage Rex sessions with the system fzf picker. With no command, opens the picker."
+    about = "An fzf picker for Rex sessions, agents, and Git worktrees",
+    long_about = "Manage Rex sessions, agents, and Git worktrees with fzf. Runs the picker when invoked with no command."
 )]
 pub struct Cli {
-    /// Config file.
+    /// Path to the configuration file.
     #[arg(short = 'C', long = "config-file", global = true)]
     pub config: Option<PathBuf>,
-    /// Rex app client label or full ID; also reads REX_CLIENT.
+    /// Rex app client label or full ID.
     #[arg(long, env = "REX_CLIENT", global = true)]
     pub client: Option<String>,
+    /// Rex server socket or host.
     #[arg(short = 'S', long, env = "REX_SERVER", global = true)]
     pub server: Option<String>,
+    /// Path to the rex CLI binary.
     #[arg(long, env = "REXUE_REX", default_value = "rex", global = true)]
     pub rex_bin: PathBuf,
-    /// Create/reuse without moving any Rex app client.
+    /// Create or reuse a session without switching any Rex client.
     #[arg(long, global = true, action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_parser = parse_bool)]
     #[arg(default_value_t = false)]
     pub detach: bool,
@@ -49,10 +51,10 @@ pub enum Commands {
     /// List live Rex sessions or running agents.
     #[command(alias = "l")]
     List(ListArgs),
-    /// Create or reuse a project session and display it in Rex.
+    /// Create or reuse a project session and focus it in Rex.
     #[command(alias = "cn")]
     Connect(ConnectArgs),
-    /// Search and select sessions using system fzf.
+    /// Open the interactive fzf picker.
     #[command(aliases=["pick","pk"])]
     Picker(PickerArgs),
     /// Preview a running session or project directory.
@@ -68,7 +70,7 @@ pub enum Commands {
     /// Switch this Rex client to its previous session.
     #[command(alias = "L")]
     Last,
-    /// Manage Git worktrees and connect their Rex sessions.
+    /// Manage Git worktrees and their Rex sessions.
     #[command(alias = "wt")]
     Worktree {
         #[command(subcommand)]
@@ -216,11 +218,11 @@ pub enum WorktreeCommand {
         #[arg(long, action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_parser = parse_bool, default_value_t = false)]
         json: bool,
     },
-    /// Connect a branch/path to Rex; omitted target connects the current worktree.
+    /// Connect a branch or path to Rex (defaults to the current worktree).
     #[command(alias = "c")]
     Connect {
         target: Option<String>,
-        /// Explicit Rex name, useful when a retained session owns the old path.
+        /// Explicit Rex session name (useful when a retained session owns the old path).
         #[arg(long)]
         name: Option<String>,
         #[command(flatten)]
@@ -236,7 +238,7 @@ pub enum WorktreeCommand {
         #[arg(short = 'j', long, action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_parser = parse_bool, default_value_t = false)]
         json: bool,
     },
-    /// Select and connect Rex (Ctrl+W creates; Ctrl+X removes with confirmation).
+    /// Open the interactive worktree picker (Ctrl+W to create, Ctrl+X to remove).
     #[command(aliases=["pick","pk","p"])]
     Picker {
         #[command(flatten)]
@@ -252,7 +254,7 @@ pub enum WorktreeCommand {
         #[arg(short = 'q', long)]
         query: Option<String>,
     },
-    /// Remove a worktree and close its Rex sessions. Keeps the branch by default.
+    /// Remove a worktree and close its Rex sessions (keeps the branch by default).
     #[command(aliases=["rm","r"])]
     Remove {
         target: String,

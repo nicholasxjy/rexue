@@ -2,7 +2,7 @@
 -- Official APIs:
 -- https://www.superlogical.com/rex/docs/reference/lua.md
 -- Validate: rex config check examples/rex-picker-floating.lua
--- shortcut: renaming the picker pane bypasses reuse; use block tags when Rex exposes them.
+-- Shortcut: renaming the picker pane bypasses reuse; use block tags when Rex exposes them.
 local picker_label = "Rex Session Picker"
 
 local function find_session_picker(window_id)
