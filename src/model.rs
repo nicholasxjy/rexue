@@ -94,6 +94,11 @@ pub struct Entry {
     pub program: Option<String>,
     #[serde(default)]
     pub path: PathBuf,
+    /// Canonical project directory, or an empty path when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_name: Option<String>,
     pub source: Source,
     #[serde(default)]
     pub session_id: Option<String>,
@@ -124,6 +129,8 @@ impl Entry {
             pane_title: None,
             program: None,
             path: path.into(),
+            project: None,
+            checkout_name: None,
             source,
             session_id: None,
             window_id: None,

@@ -1,6 +1,6 @@
 # Verification
 
-Run from the repository root. Verified platform: macOS. Script checks use Python 3; picker suites require fzf **0.63+**, and worktree suites require Git and Worktrunk **0.81.0+** (`wt`). Automated checks use isolated fixtures; app focus, rendering and shortcuts require live Rex checks.
+Run from the repository root. Verified platform: macOS. Script checks use Python 3; picker suites require fzf **0.63+**, and worktree suites require Git. Automated checks use isolated fixtures; app focus, rendering and shortcuts require live Rex checks.
 
 ## Rust checks
 
@@ -15,14 +15,14 @@ Build before script acceptance: scripts execute `target/debug/rexue` directly. [
 
 ## Interactive picker acceptance
 
-Includes worktree cases; requires both fzf and Worktrunk.
+Worktree picker cases use fzf and Git.
 
 ```sh
 python3 scripts/pty_smoke.py --binary target/debug/rexue
 python3 scripts/worktree_removal_smoke.py --binary target/debug/rexue
 ```
 
-Real fzf in a PTY covers selection, filtering, aliases, shortcuts, previews, rename/removal, worktree create/refresh and terminal restoration. The `@` agent view checks status trees and heading icons (including icons disabled), navigation across headings in both directions, half-page movement, heading double-clicks that keep the picker open, and numbering that counts only agents. Focused removal uses real Git/Worktrunk and fake Rex sessions to check ownership, handoff, dirty-checkout protection, failure recovery and unrelated-session preservation.
+Real fzf in a PTY covers fully expanded and fully collapsed startup, manual folds, selection of a nested target from search, aliases, shortcuts, previews, rename/removal, worktree create/refresh and terminal restoration. The `@` agent view checks status trees and heading icons (including icons disabled), navigation across headings in both directions, half-page movement, heading double-clicks that keep the picker open, and numbering that counts only agents. Focused removal uses real Git and fake Rex sessions to check ownership, handoff, dirty-checkout protection, failure recovery and unrelated-session preservation.
 
 For cleanup against live Rex:
 
@@ -42,7 +42,7 @@ python3 scripts/keyboard_smoke.py --binary target/debug/rexue
 
 Covers control bytes, CSI-u, xterm modifyOtherKeys, navigation and suspend/resume restoration. Unit tests cover fragmented reports, release events, Unicode and bracketed paste.
 
-## Worktrunk acceptance
+## Git worktree acceptance
 
 Run for discovery, create/connect or removal changes:
 
@@ -50,7 +50,7 @@ Run for discovery, create/connect or removal changes:
 python3 scripts/worktree_smoke.py --binary target/debug/rexue
 ```
 
-Uses real Git/Worktrunk, temporary configuration/hooks and fake Rex sessions. Covers both list schemas, detached checkouts, path templates, reuse, approvals, removal ownership and recreated-session name conflicts.
+Uses real Git with temporary repositories, hooks and fake Rex sessions. Covers linked and detached checkouts, nested branch names, native hooks, branch retention, removal ownership and session reuse.
 
 ## Focused CLI probes
 
@@ -117,7 +117,7 @@ Receipts describe recorded runs, not the current checkout. Update only after exe
 
 | Evidence | Receipts |
 | --- | --- |
-| Automated | [Picker](verification/fzf.json), [keyboard](verification/keyboard.json), [Worktrunk](verification/worktree.json), [removal](verification/worktree-removal.json), [CLI](verification/public-cli.json), [session/agent fixtures](verification/session-agents.json) |
+| Automated | [Picker](verification/fzf.json), [keyboard](verification/keyboard.json), [worktrees](verification/worktree.json), [removal](verification/worktree-removal.json), [CLI](verification/public-cli.json), [session/agent fixtures](verification/session-agents.json) |
 | Live navigation | [Session tree](verification/session-tree.json), [initial focus](verification/initial-focus.json), [agents](verification/agent-picker.json) |
 | Pane style | [Pane rendering, accepted differences and live navigation](verification/pane-style.md) |
 | Performance | [Selection](verification/performance-selection.json), [startup](verification/performance-startup.json), [earlier samples](verification/performance.json) |

@@ -1,15 +1,16 @@
-//! Rex's bundled program artwork, rendered through Kitty Unicode placeholders.
+//! Embedded program artwork, rendered through Kitty Unicode placeholders.
 use std::{
     io::{IsTerminal, Write},
     path::Path,
 };
 
 const ASSETS: &[(&str, &[u8])] = &[
+    ("aider", include_bytes!("../assets/agents/aider.png")),
     ("amp", include_bytes!("../assets/programs/amp.png")),
     ("android", include_bytes!("../assets/programs/android.png")),
     (
         "antigravity",
-        include_bytes!("../assets/programs/antigravity.png"),
+        include_bytes!("../assets/agents/antigravity.png"),
     ),
     (
         "apple-container",
@@ -40,7 +41,14 @@ const ASSETS: &[(&str, &[u8])] = &[
     ),
     ("charm", include_bytes!("../assets/programs/charm.png")),
     ("clang", include_bytes!("../assets/programs/clang.png")),
-    ("claude", include_bytes!("../assets/programs/claude.png")),
+    (
+        "claude-code",
+        include_bytes!("../assets/agents/claude-code.png"),
+    ),
+    (
+        "claude-desktop",
+        include_bytes!("../assets/programs/claude.png"),
+    ),
     (
         "cloudflare",
         include_bytes!("../assets/programs/cloudflare.png"),
@@ -271,11 +279,8 @@ pub(crate) fn icon(program: &str) -> Option<Icon> {
         .to_str()?
         .to_ascii_lowercase();
     let name = name.trim_end_matches(".exe");
-    let name = match name {
+    let name = match crate::agent::canonical_app(name).unwrap_or(name) {
         "zsh" => "shell",
-        "claude-code" => "claude",
-        "pi-coding-agent" => "pi",
-        "gemini-cli" => "gemini",
         "cursor-agent" => "cursor",
         "nvim" => "neovim",
         "python3" => "python",
@@ -368,8 +373,27 @@ mod tests {
         assert_eq!(icon("/usr/bin/zsh").unwrap().name, "shell");
         assert_eq!(icon("/usr/bin/Python3.exe").unwrap().name, "python");
         assert_eq!(icon("Python").unwrap().name, "python");
-        assert_eq!(icon("claude-code").unwrap().name, "claude");
-        assert_eq!(icon("pi-coding-agent").unwrap().name, "pi");
+        for (program, expected) in [
+            ("/opt/bin/AGY.EXE", "antigravity"),
+            ("antigravity", "antigravity"),
+            ("antigravity-cli", "antigravity"),
+            ("aider", "aider"),
+            ("amp", "amp"),
+            ("claude", "claude-code"),
+            ("claude-code", "claude-code"),
+            ("claude-desktop", "claude-desktop"),
+            ("codex", "codex"),
+            ("github-copilot", "copilot"),
+            ("cursor-agent", "cursor"),
+            ("droid", "droid"),
+            ("gemini-cli", "gemini"),
+            ("goose", "goose"),
+            ("grok", "grok"),
+            ("opencode", "opencode"),
+            ("pi-coding-agent", "pi"),
+        ] {
+            assert_eq!(icon(program).unwrap().name, expected, "{program}");
+        }
         assert!(icon("unknown-program").is_none());
     }
     #[test]

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Current-worktree removal: real fzf/Git/Worktrunk, isolated Rex fixture."""
+"""Current-worktree removal with real fzf/Git and an isolated Rex fixture."""
 import argparse
 import json
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,16 +17,10 @@ def main():
     parser.add_argument('--output', type=pathlib.Path)
     args = parser.parse_args()
     binary = str(pathlib.Path(args.binary).resolve())
-    real_wt = shutil.which('wt')
-    assert real_wt, 'Worktrunk >=0.81.0 is required'
     checks = []
     with tempfile.TemporaryDirectory(prefix="rexue remove ' ; ") as directory:
         root = pathlib.Path(directory).resolve()
         config = root/'rexue.toml'
-        wt_config = root/'wt.toml'
-        wt_config.write_text('')
-        wrapper = root/'wt-wrapper'
-        executable(wrapper, '#!' + sys.executable + '\nimport os,sys\nos.execv(' + repr(real_wt) + ',["wt","--config",' + repr(str(wt_config)) + ',*sys.argv[1:]])\n')
         rex = root/'rex-fixture'
         executable(rex, '#!' + sys.executable + '\n' + '''import json,pathlib,sys
 root=pathlib.Path(__file__).parent
@@ -48,14 +41,17 @@ elif args[:2]==['block','call']:
 elif args[:2]==['client','ls']:
     print(json.dumps({'clients':[{'client_id':'client:fixture-full','info':{'kind':'app','label':'Fixture','platform':'macos'},'connection_state':'connected'}]}))
 elif args[:1]==['-C']:
-    if args[2]=='do' and (root/'switch-fail').exists():
-        print('fixture switch failure',file=sys.stderr);sys.exit(7)
+    if args[2]=='do':
+        assert not pathlib.Path((root/'removed-path').read_text()).exists(), 'switched before checkout removal'
+        if (root/'switch-fail').exists():
+            print('fixture switch failure',file=sys.stderr);sys.exit(7)
     print(json.dumps({'actions':[{'name':'session.select'}]} if args[2]=='actions' else {}))
 elif args[:1]==['new']:
     session={'session_id':'session:created-full','label':args[1],'path':args[args.index('-c')+1]}
     (root/'sessions.json').write_text(json.dumps(sessions+[session]))
     print(json.dumps({'session_id':session['session_id'],'initial_windows':[{'block_ids':['block:fixture']}]}))
 elif args[:1]==['kill']:
+    assert not pathlib.Path((root/'removed-path').read_text()).exists(), 'closed session before checkout removal'
     if (root/'kill-fail').exists():
         print('fixture close failure',file=sys.stderr);sys.exit(7)
     (root/'sessions.json').write_text(json.dumps([s for s in sessions if s['session_id']!=args[1]]))
@@ -63,7 +59,8 @@ elif args[:1]==['kill']:
 else:
     print('unexpected fixture call: '+repr(args),file=sys.stderr);sys.exit(91)
 ''')
-        env = dict(os.environ, REXUE_WT=str(wrapper), REX_CLIENT='client:fixture-full', XDG_CONFIG_HOME=str(root/'xdg'),
+        env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+        env.update(REX_CLIENT='client:fixture-full', XDG_CONFIG_HOME=str(root/'xdg'),
                    XDG_CACHE_HOME=str(root/'cache'), REXUE_STATE_DIR=str(root/'state'),
                    GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
 
@@ -76,10 +73,11 @@ else:
         run('git', 'init', '--quiet', '-b', 'main', str(seed))
         run('git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
             'commit', '--quiet', '--allow-empty', '-m', 'fixture', cwd=seed)
-        for case, empty_worktrees, other_sessions in [
+        for case, bare, other_sessions in [
             ('noncurrent-worktree-closes-related-sessions', False, True),
             ('current-worktree-first-row', False, True),
             ('current-worktree-creates-first-session', False, False),
+            ('current-session-moved-to-destination', False, False),
             ('current-worktree-switch-fails', False, True),
             ('current-worktree-close-fails', False, True),
             ('cli-current-worktree', False, True),
@@ -87,13 +85,14 @@ else:
             ('last-worktree-no-other-sessions', True, False),
         ]:
             print('PTY: ' + case, flush=True)
+            env['REXUE_STATE_DIR'] = str(root/(case + '-state'))
             repository = root/(case + '-repo')
-            run('git', 'clone', '--quiet', *(['--bare'] if empty_worktrees else []), str(seed), str(repository))
+            run('git', 'clone', '--quiet', *(['--bare'] if bare else []), str(seed), str(repository))
             current_tree = root/(case + '-tree')
             branch = 'feature/' + case
             run('git', 'worktree', 'add', '-b', branch, str(current_tree), 'main', cwd=repository)
             target_path = root
-            if not empty_worktrees:
+            if not bare:
                 target_path = root/(case + '-first')
                 run('git', 'worktree', 'add', '-b', 'aaa-first', str(target_path), cwd=repository)
             nested = current_tree/'nested'
@@ -123,19 +122,31 @@ else:
                 (root/'kill-fail').touch()
             (root/'sessions.json').write_text(json.dumps(sessions))
             (root/'current.json').write_text(json.dumps(current_id))
+            (root/'removed-path').write_text(str(current_tree))
             (root/'calls.jsonl').write_text('')
             config.write_text('strict_mode=true\n[tui]\npreview=false\n[[worktree]]\npath=' + json.dumps(str(repository)) + '\n')
             if case == 'noncurrent-worktree-closes-related-sessions':
                 config.write_text('blacklist=["duplicate"]\n' + config.read_text())
+            if case == 'current-session-moved-to-destination':
+                offline = root/'offline'
+                run('git', 'worktree', 'add', '-b', '000-offline', str(offline), cwd=repository)
+                offline.rename(root/'unmounted-checkout')
+                run(binary, '--rex-bin', str(rex), '--detach', '-C', str(config), 'connect', current_id)
+                sessions[0]['path'] = str(target_path)
+                (root/'sessions.json').write_text(json.dumps(sessions))
+                (root/'calls.jsonl').write_text('')
             cli_remove = case == 'cli-current-worktree'
             picker = ['worktree', 'picker', '--path', str(current_tree)]
-            arguments = ['worktree', 'remove', branch, '--path', str(current_tree), '--json'] if cli_remove else [*picker, '--query=' + branch]
+            arguments = (
+                ['worktree', 'remove', branch, '--path', str(current_tree), '--no-delete-branch', '--json']
+                if cli_remove else [*picker, '--query=' + branch]
+            )
             s = Session(binary, config, root, arguments=['--rex-bin', str(rex), '-C', str(config), *arguments], env_extra=env, cwd=nested)
             try:
                 if not cli_remove:
                     s.expect(branch)
                     s.send(b'\x18')
-                    s.expect('Remove this worktree using Worktrunk?')
+                    s.expect('Remove this worktree')
                     if case == 'current-worktree-first-row':
                         offset = len(s.capture)
                         s.send(b'n')
@@ -146,8 +157,11 @@ else:
                         offset = len(s.capture)
                         s.send(b'\x18')
                         s.until(lambda: b'Confirm >' in s.capture[offset:], 'dirty removal confirmation missing')
+                        offset = len(s.capture)
                         s.send(b'y')
-                        s.expect('Worktrunk remove failed')
+                        s.until(lambda: any(word in s.text(offset).lower() for word in
+                                            ('modified or untracked', 'uncommitted', 'dirty checkout', 'dirty worktree')),
+                                'dirty removal diagnostic missing')
                         calls = [json.loads(line) for line in (root/'calls.jsonl').read_text().splitlines()]
                         assert dirty.read_text() == 'preserve me'
                         assert not any(call[0] == 'kill' or 'session.select' in call for call in calls)
@@ -162,6 +176,13 @@ else:
                         s.send(b'\x1b')
                 report = s.finish(expected=1 if case in ['current-worktree-switch-fails', 'current-worktree-close-fails'] else 0)
                 assert not current_tree.exists()
+                registration = run('git', 'worktree', 'list', '--porcelain', cwd=repository)
+                assert str(current_tree) not in registration
+                if bare:
+                    assert registration.strip().splitlines() == [f'worktree {repository}', 'bare'], registration
+                assert run('git', 'show-ref', '--verify', 'refs/heads/' + branch, cwd=repository)
+                if cli_remove:
+                    assert '"branch_outcome": "not_attempted"' in s.text(), s.text()
                 calls = [json.loads(line) for line in (root/'calls.jsonl').read_text().splitlines()]
                 kills = [call for call in calls if call[0] == 'kill']
                 switches = [call for call in calls if call[0] == '-C' and 'session.select' in call]
@@ -180,7 +201,7 @@ else:
                         assert switches == [], switches
                 else:
                     assert kills == [['kill', id] for id in [*related_ids, current_id]], kills
-                    if other_sessions or not empty_worktrees:
+                    if other_sessions or not bare:
                         expected_id = target_id if other_sessions else 'session:created-full'
                         assert len(switches) == 1 and json.loads(switches[0][switches[0].index('--args')+1])['session_id'] == expected_id, switches
                         assert calls.index(switches[0]) < calls.index(kills[0]), calls
@@ -189,7 +210,7 @@ else:
                 removed_ids = set() if case == 'current-worktree-close-fails' else {call[1] for call in kills}
                 assert {s['session_id'] for s in json.loads((root/'sessions.json').read_text())} == {
                     s['session_id'] for s in sessions if s['session_id'] not in removed_ids
-                } | ({'session:created-full'} if not other_sessions and not empty_worktrees else set())
+                } | ({'session:created-full'} if not other_sessions and not bare else set())
                 checks.append({'case': case, **report})
             except AssertionError:
                 transcript = [line.strip() for line in s.text().splitlines() if line.strip()]

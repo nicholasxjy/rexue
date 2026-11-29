@@ -17,11 +17,7 @@ cargo install --locked rexue
 
 Requires Rust **1.90+**, fzf **0.63+** and a C compiler. On macOS, `xcode-select --install` installs missing compiler tools. If `rexue` is not found, add `export PATH="$HOME/.cargo/bin:$PATH"` to `~/.zshrc` and reopen the terminal.
 
-Optional dependencies:
-
-```sh
-brew install git worktrunk # Worktrees: wt 0.81.0+.
-```
+Worktree commands use `git` from `PATH`. On macOS, `brew install git` installs it.
 
 For a local checkout, use `cargo install --locked --path .`.
 
@@ -36,9 +32,9 @@ rexue connect app            # Resolve a session name or configured alias.
 rexue last                   # Return to the previous session.
 ```
 
-The picker lists live Rex sessions with panes directly under each session; Enter focuses the selected target. Set `show_tabs = true` under `[tui]` to show tab rows between sessions and panes. `picker --agents` shows a flat agent list. See [picker settings](docs/CONFIGURATION.md#picker-settings) for titles, icons and initial focus.
+The picker groups sessions and worktrees by project. The tree opens fully expanded with the current session selected. Set `expand_all_on_start = false` in `[tui]` to start with only the top-level rows visible. Set `show_tabs = true` to group panes under their tabs. Search reaches inside collapsed projects and shows each match in context. `picker --agents` shows a flat agent list. [Picker settings](docs/CONFIGURATION.md#picker-settings)
 
-**Enter** connects, **Esc** cancels, **Ctrl+J/K** moves, **Ctrl+O** toggles preview, **@** toggles agent panes, **Ctrl+R** renames a session and **Ctrl+X** requests removal. Customize these in [`[tui.keybindings]`](docs/CONFIGURATION.md#keybindings).
+**Enter** toggles a project, opens a worktree, or focuses a session, tab or pane. **Ctrl+Alt+L** expands or enters a branch, and **Ctrl+Alt+H** collapses it or returns to its parent. **Esc** cancels, **Ctrl+J/K** moves, **Ctrl+O** toggles preview, **@** toggles agent panes, **Ctrl+R** renames a session and **Ctrl+X** closes a session after confirmation. [Keybindings](docs/CONFIGURATION.md#keybindings)
 
 For worktrees, run inside a Git repository or add `--path ~/Projects/app`:
 
@@ -46,10 +42,10 @@ For worktrees, run inside a Git repository or add `--path ~/Projects/app`:
 rexue worktree picker
 rexue worktree create feature/widgets
 rexue worktree connect feature/widgets
-rexue worktree remove feature/widgets --no-delete-branch
+rexue worktree remove feature/widgets
 ```
 
-[Worktrunk](https://worktrunk.dev/config/) controls paths, hooks, approvals and removal policy. Removing a checkout also closes its associated Rex sessions; see [removal behavior](docs/CONFIGURATION.md#worktrees).
+Rexue finds existing checkouts through Git. New checkouts live under `.worktrees/<branch>` in the main worktree. Removing a checkout closes its associated Rex sessions and keeps its branch, so `connect` can reopen it later. [Worktree options](docs/CONFIGURATION.md#worktrees)
 
 Select a Rex app with `--client NAME` when several are connected. Use `rexue <command> --help` for options and `rexue completion --help` for supported shells.
 
@@ -69,7 +65,7 @@ alias = "a"
 preview = true
 ```
 
-Run `rexue connect a`. Add `startup_command` to run a command on creation, or `[[worktree]]` with a repository `path` to register it for worktree commands. Configured projects remain available through `connect`; they appear in the session picker once running. Override the file with `-C PATH`. See the [editable example](examples/rexue.toml) and [configuration reference](docs/CONFIGURATION.md).
+Run `rexue connect a`. Add `startup_command` to run a command on creation, or `[[worktree]]` with a repository `path` to register it for worktree commands. Git repositories from `[[session]]` and `[[worktree]]` also appear in the picker before their first session opens. Override the file with `-C PATH`. See the [editable example](examples/rexue.toml) and [configuration reference](docs/CONFIGURATION.md).
 
 For shortcuts, merge [Alt+S: floating picker](examples/rex-picker-floating.lua) or [Cmd+Shift+P: new tab](examples/rex-picker.lua) into [Rex's `init.lua`](https://www.superlogical.com/rex/docs/customize/config), then run `rex config check && rex config reload`.
 

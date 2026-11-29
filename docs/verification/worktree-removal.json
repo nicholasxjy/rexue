@@ -1,12 +1,12 @@
 {
   "checks": [
     {
-      "case": "current-worktree-first-row",
+      "case": "noncurrent-worktree-closes-related-sessions",
       "restored": true,
       "exit": 0
     },
     {
-      "case": "global-current-worktree-first-row",
+      "case": "current-worktree-first-row",
       "restored": true,
       "exit": 0
     },
@@ -16,12 +16,22 @@
       "exit": 0
     },
     {
+      "case": "current-session-moved-to-destination",
+      "restored": true,
+      "exit": 0
+    },
+    {
       "case": "current-worktree-switch-fails",
       "restored": true,
       "exit": 1
     },
     {
-      "case": "noncurrent-worktree-keeps-sessions",
+      "case": "current-worktree-close-fails",
+      "restored": true,
+      "exit": 1
+    },
+    {
+      "case": "cli-current-worktree",
       "restored": true,
       "exit": 0
     },
@@ -36,5 +46,5 @@
       "exit": 0
     }
   ],
-  "count": 7
+  "count": 9
 }

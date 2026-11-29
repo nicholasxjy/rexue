@@ -16,6 +16,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod project;
+
 #[derive(Debug, Clone, Default)]
 pub struct ListOptions {
     pub agents: bool,
@@ -52,6 +54,7 @@ pub struct Manager {
 }
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct State {
+    /// Original connection directories, keyed by full Rex session ID.
     #[serde(default)]
     paths: HashMap<String, PathBuf>,
     #[serde(default)]
@@ -103,6 +106,14 @@ impl Manager {
     fn save(&self, state: &State) -> Result<()> {
         atomic_json(&self.state_dir.join("state.json"), state)
     }
+    fn connection_path<'a>(entry: &'a Entry, state: &'a State) -> &'a Path {
+        entry
+            .session_id
+            .as_ref()
+            .and_then(|id| state.paths.get(id))
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(&entry.path)
+    }
     fn restore_paths(&self, entries: &mut [Entry], state: &State) {
         for entry in entries {
             if entry.path.as_os_str().is_empty()
@@ -112,14 +123,13 @@ impl Manager {
             }
         }
     }
-    fn collect(&self, opts: &ListOptions) -> Result<Vec<Entry>> {
-        let configs = self.config.entries()?;
+    fn collect(&self, opts: &ListOptions, state: &State, configs: &[Entry]) -> Result<Vec<Entry>> {
         let mut entries = self.rex.list_sources_excluding_picker(
             opts.rex || !opts.agents,
             opts.agents,
             opts.picker_block.as_deref(),
         )?;
-        self.restore_paths(&mut entries, &self.state()?);
+        self.restore_paths(&mut entries, state);
         for entry in entries.iter_mut().filter(|entry| entry.is_session()) {
             if let Some(config) = configs.iter().find(|config| {
                 config.name == entry.name
@@ -180,16 +190,45 @@ impl Manager {
         Ok(entry.icon.clone())
     }
     pub fn list(&self, opts: &ListOptions) -> Result<Vec<Entry>> {
-        let mut entries = self.collect(opts)?;
-        entries = order_entries(entries, &self.config.sort_order);
-        entries.retain(|e| is_blacklisted(&self.config, e) == opts.blacklisted);
-        if opts.hide_attached && entries.iter().any(|e| e.session_id.is_some()) {
-            let context = self.rex.context()?;
-            if let Some(id) = context["session_id"].as_str() {
-                entries.retain(|e| e.session_id.as_deref() != Some(id));
-            }
+        self.list_entries(opts, false)
+    }
+    pub fn picker_entries(&self, opts: &ListOptions) -> Result<Vec<Entry>> {
+        self.list_entries(opts, opts.rex || !opts.agents)
+    }
+    fn list_entries(&self, opts: &ListOptions, projects: bool) -> Result<Vec<Entry>> {
+        let configs = self.config.entries()?;
+        let state = self.state()?;
+        let mut entries = self.collect(opts, &state, &configs)?;
+        let matches_blacklist =
+            |entry: &Entry| is_blacklisted(&self.config, entry) == opts.blacklisted;
+        let attached = if opts.hide_attached
+            && entries
+                .iter()
+                .any(|entry| entry.session_id.is_some() && matches_blacklist(entry))
+        {
+            self.rex.context()?["session_id"]
+                .as_str()
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let visible = |entry: &Entry| {
+            matches_blacklist(entry)
+                && !attached
+                    .as_deref()
+                    .is_some_and(|id| entry.session_id.as_deref() == Some(id))
+        };
+        if projects {
+            self.discover_projects(
+                &mut entries,
+                &configs,
+                &state,
+                &visible,
+                &crate::worktree::Worktrees::new(&self.config),
+            );
         }
-        Ok(entries)
+        entries.retain(visible);
+        Ok(order_entries(entries, &self.config.sort_order))
     }
     pub fn resolve_entry(&self, target: &str) -> Result<Entry> {
         let configs = self.config.entries()?;
@@ -216,10 +255,14 @@ impl Manager {
         }) {
             target = session.name.clone();
         }
-        let mut entries = self.collect(&ListOptions {
-            rex: true,
-            ..Default::default()
-        })?;
+        let mut entries = self.collect(
+            &ListOptions {
+                rex: true,
+                ..Default::default()
+            },
+            &self.state()?,
+            &configs,
+        )?;
         entries.extend(configs);
         let exact: Vec<_> = entries
             .iter()
@@ -285,7 +328,7 @@ impl Manager {
             .with_context(|| format!("agent in {block_id} is no longer running"))
     }
     pub fn connect(&self, target: &str, opts: &ConnectOptions) -> Result<Connection> {
-        self.connect_resolved(opts, None, || {
+        self.connect_resolved(opts, None, false, &[], || {
             let rooted = if opts.root {
                 connect_root_target(target)
             } else {
@@ -301,21 +344,37 @@ impl Manager {
     /// Root conversion belongs to text-target resolution, before calling this API.
     pub fn connect_entry(&self, entry: Entry, opts: &ConnectOptions) -> Result<Connection> {
         if entry.source == Source::Worktree {
-            let prepared = crate::worktree::Worktrees::new(&self.config).prepare(
-                &crate::worktree::Selection {
-                    path: Some(entry.path.clone()),
-                },
-                &entry.path.to_string_lossy(),
-                false,
-                None,
-            )?;
-            return self.connect_path(&prepared.path, opts);
+            return self.connect_worktree(entry, opts);
         }
-        self.connect_resolved(opts, Some(&entry), || Ok(entry.clone()))
+        self.connect_resolved(opts, Some(&entry), false, &[], || Ok(entry.clone()))
+    }
+    fn connect_worktree(&self, entry: Entry, opts: &ConnectOptions) -> Result<Connection> {
+        let worktrees = crate::worktree::Worktrees::new(&self.config);
+        let use_connection_path = entry.project.is_some();
+        let repository = entry.project.unwrap_or_else(|| entry.path.clone());
+        let target = crate::worktree::checkout_target(&entry.path)?;
+        let prepared = worktrees.prepare(
+            &crate::worktree::Selection {
+                path: Some(repository),
+            },
+            target,
+            false,
+            None,
+        )?;
+        self.connect_directory(&prepared.path, opts, use_connection_path, &[])
     }
     /// Connect a known directory without interpreting it as an alias or label.
     pub fn connect_path(&self, path: &Path, opts: &ConnectOptions) -> Result<Connection> {
-        self.connect_resolved(opts, None, || {
+        self.connect_directory(path, opts, false, &[])
+    }
+    fn connect_directory(
+        &self,
+        path: &Path,
+        opts: &ConnectOptions,
+        use_connection_path: bool,
+        closing: &[String],
+    ) -> Result<Connection> {
+        self.connect_resolved(opts, None, use_connection_path, closing, || {
             if let Some(entry) = self
                 .config
                 .entries()?
@@ -339,6 +398,8 @@ impl Manager {
         &self,
         opts: &ConnectOptions,
         selected: Option<&Entry>,
+        use_connection_path: bool,
+        closing: &[String],
         resolve: impl FnOnce() -> Result<Entry>,
     ) -> Result<Connection> {
         let live = selected.filter(|entry| {
@@ -436,10 +497,16 @@ impl Manager {
                 window_id = Some(tab.window_id.clone());
             }
         }
+        let reusable = |entry: &Entry| {
+            !entry
+                .session_id
+                .as_ref()
+                .is_some_and(|id| closing.contains(id))
+        };
         let exact = entry.session_id.as_deref().and_then(|id| {
             existing
                 .iter()
-                .find(|e| e.session_id.as_deref() == Some(id))
+                .find(|e| reusable(e) && e.session_id.as_deref() == Some(id))
         });
         if entry
             .session_id
@@ -452,9 +519,27 @@ impl Manager {
                 entry.session_id.as_deref().unwrap()
             );
         }
+        let session_path = |entry| {
+            if use_connection_path {
+                Self::connection_path(entry, &state)
+            } else {
+                &entry.path
+            }
+        };
+        let matches_path = |directory: &Path| {
+            if path.as_os_str().is_empty() || directory.as_os_str().is_empty() {
+                return false;
+            }
+            let directory = normalize(directory);
+            directory == path
+                || (use_connection_path
+                    && directory.starts_with(&path)
+                    && directory.is_dir()
+                    && project::git_directory(&directory) == Some(path.as_path()))
+        };
         let same: Vec<_> = existing
             .iter()
-            .filter(|e| !path.as_os_str().is_empty() && same_path(&e.path, &path))
+            .filter(|e| reusable(e) && matches_path(session_path(e)))
             .collect();
         // A live terminal can move to another checkout without changing its
         // label. Keep that session intact and disambiguate only automatic
@@ -466,11 +551,14 @@ impl Manager {
         {
             entry.name = available_directory_name(&entry.name, &path, &existing);
         }
-        let named = if opts.name.is_some() {
-            existing.iter().filter(|e| e.name == entry.name).collect()
-        } else {
-            live_name_matches(&existing, &entry.name)
-        };
+        let named: Vec<_> = existing
+            .iter()
+            .filter(|e| {
+                reusable(e)
+                    && e.name == entry.name
+                    && (opts.name.is_some() || e.source == Source::Rex)
+            })
+            .collect();
         if named.len() > 1 && exact.is_none() {
             bail!(
                 "session {:?} is ambiguous; use its full session ID",
@@ -478,17 +566,16 @@ impl Manager {
             );
         }
         if opts.name.is_some()
-            && let Some(conflict) = named
-                .iter()
-                .find(|e| e.path.as_os_str().is_empty() || !same_path(&e.path, &path))
+            && let Some(conflict) = named.iter().find(|e| !matches_path(session_path(e)))
         {
+            let existing = session_path(conflict);
             bail!(
                 "session {:?} already belongs to {}; choose a different --name",
                 entry.name,
-                if conflict.path.as_os_str().is_empty() {
+                if existing.as_os_str().is_empty() {
                     "an unknown directory".into()
                 } else {
-                    conflict.path.display().to_string()
+                    existing.display().to_string()
                 }
             );
         }
@@ -499,6 +586,7 @@ impl Manager {
                 .or_else(|| same.first().copied())
                 .or_else(|| named.first().copied())
         };
+        let original_path = found.map(|entry| entry.path.clone());
         let result = if let Some(found) = found {
             let forced_name = if opts.name.is_some() && found.name != entry.name {
                 self.rex.rename(
@@ -512,18 +600,19 @@ impl Manager {
             } else {
                 None
             };
+            let existing = session_path(found);
             if exact.is_none()
                 && same.is_empty()
                 && !path.as_os_str().is_empty()
-                && (found.path.as_os_str().is_empty() || !same_path(&path, &found.path))
+                && !matches_path(existing)
             {
                 bail!(
                     "session {:?} already belongs to {}; choose a different --name",
                     entry.name,
-                    if found.path.as_os_str().is_empty() {
+                    if existing.as_os_str().is_empty() {
                         "an unknown directory".into()
                     } else {
-                        found.path.display().to_string()
+                        existing.display().to_string()
                     }
                 );
             }
@@ -533,10 +622,10 @@ impl Manager {
                     .clone()
                     .context("existing session has no ID")?,
                 name: forced_name.unwrap_or_else(|| found.name.clone()),
-                path: if block_id.is_some() || found.path.as_os_str().is_empty() {
+                path: if block_id.is_some() || existing.as_os_str().is_empty() {
                     path
                 } else {
-                    found.path.clone()
+                    existing.to_owned()
                 },
                 created: false,
             }
@@ -607,9 +696,12 @@ impl Manager {
             history.insert(0, result.session_id.clone());
             history.truncate(20);
         }
-        state
-            .paths
-            .insert(result.session_id.clone(), result.path.clone());
+        if let Some(path) = original_path.filter(|path| !path.as_os_str().is_empty()) {
+            let recorded = state.paths.entry(result.session_id.clone()).or_default();
+            if recorded.as_os_str().is_empty() {
+                *recorded = path;
+            }
+        }
         self.save(&state)?;
         Ok(result)
     }
@@ -696,9 +788,9 @@ impl Manager {
             Source::Worktree => {
                 (_, removal) = self.remove_worktree(
                     &crate::worktree::Selection {
-                        path: Some(entry.path.clone()),
+                        path: Some(entry.project.clone().unwrap_or_else(|| entry.path.clone())),
                     },
-                    &entry.path.to_string_lossy(),
+                    crate::worktree::checkout_target(&entry.path)?,
                     crate::worktree::RemoveOptions::default(),
                 )?;
             }
@@ -716,7 +808,7 @@ impl Manager {
         let entry = worktrees.resolve(selection, target)?;
         let root = normalize(&entry.path);
         let state = self.state()?;
-        // Snapshot full IDs and canonical paths before Worktrunk removes the
+        // Snapshot full IDs and canonical paths before Git removes the
         // checkout. Include sessions hidden by picker filters and saved paths
         // when the active terminal has moved or cannot report its directory.
         let mut session_ids: Vec<_> = self
@@ -747,14 +839,11 @@ impl Manager {
             // Close the launcher's session last, after picker teardown and handoff.
             let id = session_ids.remove(position);
             session_ids.push(id);
-            Some(
-                git_common_dir(&entry.path)
-                    .context("cannot resolve the current worktree's Git directory")?,
-            )
+            Some(entry.repo.clone())
         } else {
             None
         };
-        let result = worktrees.remove(selection, &entry.path.to_string_lossy(), options)?;
+        let result = worktrees.remove_entry(&entry, options)?;
         let pending = match repository {
             Some(repository) => Some(WorktreeRemoval {
                 session_ids,
@@ -782,32 +871,36 @@ impl Manager {
         removal: WorktreeRemoval,
         opts: &ConnectOptions,
     ) -> Result<Option<Connection>> {
-        let next = crate::worktree::Worktrees::new(&self.config)
-            .list(&crate::worktree::Selection {
-                path: Some(removal.repository),
-            })?
+        let selection = crate::worktree::Selection {
+            path: Some(removal.repository),
+        };
+        let worktrees = crate::worktree::Worktrees::new(&self.config);
+        let next = worktrees
+            .list(&selection)?
             .into_iter()
+            .filter(|worktree| worktree.path.is_dir())
             .map(|worktree| worktree.entry())
             // Match the worktree picker's name/path ordering.
             .min_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
-        let next = match next {
-            Some(entry) => Some(entry),
-            None => self
-                .list(&ListOptions {
-                    rex: true,
-                    ..Default::default()
-                })?
-                .into_iter()
-                .find(|entry| {
-                    !entry
-                        .session_id
-                        .as_ref()
-                        .is_some_and(|id| removal.session_ids.contains(id))
-                }),
-        };
-        let connection = next
+        let connection = if let Some(entry) = next {
+            let target = crate::worktree::checkout_target(&entry.path)?;
+            let checkout = worktrees.prepare(&selection, target, false, None)?;
+            Some(self.connect_directory(&checkout.path, opts, false, &removal.session_ids)?)
+        } else {
+            self.list(&ListOptions {
+                rex: true,
+                ..Default::default()
+            })?
+            .into_iter()
+            .find(|entry| {
+                !entry
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|id| removal.session_ids.contains(id))
+            })
             .map(|entry| self.connect_entry(entry, opts))
-            .transpose()?;
+            .transpose()?
+        };
         // Picker teardown restores the terminal before closing its host session.
         // A failed connection leaves that session available for recovery.
         self.close_worktree_sessions(&removal.session_ids)?;
@@ -818,13 +911,9 @@ fn git_common_dir(path: &Path) -> Option<PathBuf> {
     if !path.is_dir() {
         return None;
     }
-    let dir = process::text(Command::new("git").arg("-C").arg(path).args([
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
-    ]))
-    .ok()?;
-    Some(normalize(Path::new(dir.trim())))
+    crate::worktree::git_common_dir(path)
+        .ok()
+        .map(|dir| normalize(&dir))
 }
 
 fn relative_path(input: &str, cwd: &Path) -> Result<PathBuf> {
@@ -986,20 +1075,9 @@ fn available_directory_name(base: &str, path: &Path, entries: &[Entry]) -> Strin
     candidate
 }
 
-// A naming query only; lifecycle and discovery for managed entries use wt.
 fn git_anchor(path: &Path) -> Result<PathBuf> {
-    let output = process::text(Command::new("git").arg("-C").arg(path).args([
-        "worktree",
-        "list",
-        "--porcelain",
-    ]))?;
-    let first = output.split("\n\n").next().unwrap_or("");
-    let root = first
-        .lines()
-        .find_map(|l| l.strip_prefix("worktree "))
-        .context("git worktree list has no root")?;
-    let mut root = PathBuf::from(root);
-    if first.lines().any(|l| l == "bare")
+    let (mut root, bare) = crate::worktree::repository_anchor(path)?;
+    if bare
         && matches!(
             root.file_name().and_then(|s| s.to_str()),
             Some(".git" | ".bare")
@@ -1249,7 +1327,7 @@ mod tests {
     #[test]
     fn worktree_icons_follow_repository_identity_and_session_precedence() {
         let d = tempfile::tempdir().unwrap();
-        let repo = d.path().join("repo");
+        let repo = d.path().join("repo\nwith spaces");
         let tree = d.path().join("arbitrary checkout");
         process::text(Command::new("git").args(["init", "-b", "main"]).arg(&repo)).unwrap();
         process::text(Command::new("git").arg("-C").arg(&repo).args([
@@ -1274,6 +1352,7 @@ mod tests {
         )
         .unwrap();
         fs::create_dir(tree.join("sub")).unwrap();
+        assert_eq!(git_anchor(&tree.join("sub")).unwrap(), normalize(&repo));
         let mut config = Config::default();
         config.worktree.push(crate::config::WorktreeConfig {
             path: repo.display().to_string(),

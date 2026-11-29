@@ -9,16 +9,21 @@ pub(crate) struct RunningAgent {
 }
 
 fn app_id(value: &str) -> Option<&'static str> {
-    let name = Path::new(value)
-        .file_name()?
-        .to_str()?
-        .trim_end_matches(".exe");
+    let name = Path::new(value).file_name()?.to_str()?.to_ascii_lowercase();
+    canonical_app(name.trim_end_matches(".exe"))
+}
+
+pub(crate) fn canonical_app(name: &str) -> Option<&'static str> {
     match name {
         "pi" | "pi-coding-agent" => Some("pi"),
         "claude" | "claude-code" => Some("claude-code"),
         "codex" => Some("codex"),
         "opencode" => Some("opencode"),
         "aider" => Some("aider"),
+        "agy" | "antigravity" | "antigravity-cli" => Some("antigravity"),
+        "claude-desktop" => Some("claude-desktop"),
+        "copilot" | "copilot-cli" | "github-copilot" => Some("copilot"),
+        "grok" | "grok-cli" => Some("grok"),
         "gemini" | "gemini-cli" => Some("gemini"),
         "goose" => Some("goose"),
         "amp" => Some("amp"),
@@ -35,12 +40,16 @@ fn process_app(process: &Value) -> Option<&'static str> {
             if let Some(app) = app_id(value) {
                 return Some(app);
             }
+            if Path::new(value).ends_with(".grok/bin/agent") {
+                return Some("grok");
+            }
             if key == "script" {
                 for (package, name) in [
                     ("/pi-coding-agent/", "pi"),
                     ("/@anthropic-ai/claude-code/", "claude-code"),
                     ("/@openai/codex/", "codex"),
                     ("/@google/gemini-cli/", "gemini"),
+                    ("/@github/copilot/", "copilot"),
                     ("/aider/", "aider"),
                 ] {
                     if value.contains(package) {
@@ -142,6 +151,18 @@ mod tests {
                 "gemini",
             ),
             (json!({"invoked_path": "/bin/opencode"}), "opencode"),
+            (json!({"name": "agy"}), "antigravity"),
+            (
+                json!({"invoked_path": "/bin/Antigravity.EXE"}),
+                "antigravity",
+            ),
+            (json!({"argv0": "copilot"}), "copilot"),
+            (
+                json!({"name":"node", "script":"/lib/node_modules/@github/copilot/cli.js"}),
+                "copilot",
+            ),
+            (json!({"name": "grok"}), "grok"),
+            (json!({"path": "/home/me/.grok/bin/agent"}), "grok"),
         ] {
             let value = json!({"last_exit": null, "foreground": identity});
             let agent = running(&value, &Value::Null).unwrap();
@@ -151,6 +172,8 @@ mod tests {
         for identity in [
             json!({"name": "node"}),
             json!({"argv0": "pi-helper"}),
+            json!({"path": "/bin/agent"}),
+            json!({"name": "agy-helper"}),
             json!({"name": "zsh"}),
         ] {
             assert!(running(&json!({"foreground": identity}), &Value::Null).is_none());

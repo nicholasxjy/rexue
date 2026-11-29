@@ -133,7 +133,7 @@ case "$1 $2" in
     'ls --json') /bin/cat "$root/sessions.json" ;;
     'session inspect') /bin/cat "$root/inspect-$3.json" ;;
     'block call') /bin/cat "$root/$7-$6.json" ;;
-    'whoami --json') printf '{}' ;;
+    'whoami --json') printf '{"session_id":"session:fixture-0"}' ;;
     'client ls') printf '{"clients":[{"client_id":"client:fixture","info":{"kind":"app","label":"fixture","platform":"macos"},"connection_state":"connected"}]}' ;;
     '-C '*)
         if [ "$3" = actions ]; then printf '{"actions":[{"name":"session.select"}]}';

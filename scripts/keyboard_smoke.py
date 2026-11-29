@@ -44,7 +44,9 @@ a=sys.argv[4:]
 if a[:1]==['-S']:a=a[2:]
 if a[:2]==['do','--eval']:
     print('Error: unknown flag: --eval',file=sys.stderr);sys.exit(2)
-if a[:1]==['ls']:
+if a[:2]==['whoami','--json']:
+    print(json.dumps({'session_id':'session:ALPHA'}))
+elif a[:1]==['ls']:
     print(json.dumps({'sessions':[{'session_id':'session:'+name,'label':name} for name in ['ALPHA','BETA','GAMMA']]}))
 elif a[:2]==['session','inspect']:
     print(json.dumps({'active_window_id':'window:fixture','windows':[{'window_id':'window:fixture','label':'Terminal','focused_block_id':'block:fixture'}]}))
@@ -55,18 +57,14 @@ elif a[:1]==['capture']:
 else:
     print('{}')
 ''')
-        config = ['strict_mode=true', '[tui]', 'show_tabs=true', 'preview=true', 'preview_min_width=20']
-        for name in ('ALPHA', 'BETA', 'GAMMA'):
-            config.extend(['[[session]]', f'name="{name}"',
-                           'path=' + json.dumps(directory),
-                           f'preview_command="printf PREVIEW_{name}"'])
-        cfg.write_text('\n'.join(config) + '\n')
+        cfg.write_text('strict_mode=true\n[tui]\nshow_tabs=false\npreview=true\npreview_min_width=20\n')
         for label in args.case or CASES:
             down, up = CASES[label]
             session = Session(binary, cfg, root, arguments=[
                 '--rex-bin', str(rex), '--detach', '-C', str(cfg), 'picker'])
             try:
                 session.expect('PREVIEW_ALPHA')
+                assert b'\x1b[?1049h\x1b[>1u' in session.capture, 'extended keys not enabled on the picker screen'
                 if label == 'suspend-resume':
                     child = int(subprocess.check_output(
                         ['pgrep', '-P', str(session.proc.pid)], text=True).splitlines()[0])
@@ -80,13 +78,15 @@ else:
                     session.until(lambda: not (termios.tcgetattr(session.slave)[3] & termios.ICANON),
                                   'resume did not restore raw keyboard input', timeout=2)
                 session.capture.clear()
-                session.send(down * 2)
+                session.send(down)
                 session.expect('PREVIEW_BETA', timeout=2)
                 session.capture.clear()
-                session.send(up * 2)
+                session.send(up)
                 session.expect('PREVIEW_ALPHA', timeout=2)
                 session.send(b'\x1b')
-                checks.append({'case': label, 'passed': True, **session.finish()})
+                report = session.finish()
+                assert b'\x1b[<u\x1b[?1049l' in session.capture, 'keyboard mode not restored before leaving the picker screen'
+                checks.append({'case': label, 'passed': True, **report})
                 print('PASS ' + label, flush=True)
             except Exception as error:
                 message = str(error).split('\n', 1)[0]

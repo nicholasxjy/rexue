@@ -18,20 +18,15 @@ def main():
     args = parser.parse_args()
     binary = str(pathlib.Path(args.binary).resolve())
     rex = shutil.which(args.rex_bin)
-    wt = shutil.which('wt')
-    assert rex and wt, 'Rex and Worktrunk must be installed'
+    assert rex, 'Rex must be installed'
+    assert shutil.which('git'), 'Git must be installed'
     with tempfile.TemporaryDirectory(prefix='rexue-live-cleanup-') as tmp:
         root = pathlib.Path(tmp).resolve()
-        env = dict(os.environ, REXUE_STATE_DIR=str(root/'state'), XDG_CONFIG_HOME=str(root/'xdg'),
+        env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+        env.update(REXUE_STATE_DIR=str(root/'state'), XDG_CONFIG_HOME=str(root/'xdg'),
                    XDG_CACHE_HOME=str(root/'cache'), GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
         config = root/'rexue.toml'
         config.write_text('strict_mode=true\n')
-        wt_config = root/'wt.toml'
-        wt_config.write_text('')
-        wrapper = root/'wt-wrapper'
-        wrapper.write_text('#!' + sys.executable + '\nimport os,sys\nos.execv(' + repr(wt) + ',["wt","--config",' + repr(str(wt_config)) + ',*sys.argv[1:]])\n')
-        wrapper.chmod(0o755)
-        env['REXUE_WT'] = str(wrapper)
 
         def run(*command):
             result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=30)
@@ -99,8 +94,11 @@ def main():
                      'Rex did not discover the four test agent panes')
             assert len(rex_json('session', 'inspect', first_id)['windows']) == 2
             assert all(alive(pid) for pid in pids)
-            cli('worktree', 'remove', 'cleanup-test', '--path', str(repository))
+            rows = cli('worktree', 'remove', 'cleanup-test', '--path', str(repository))
+            assert len(rows) == 1 and rows[0]['path'] == str(tree), rows
+            assert rows[0]['branch'] == 'cleanup-test' and rows[0]['branch_outcome'] == 'not_attempted', rows
             assert not tree.exists()
+            run('git', '-C', str(repository), 'show-ref', '--verify', '--quiet', 'refs/heads/cleanup-test')
             remaining = {row['session_id'] for row in rex_json('ls')['sessions']}
             assert not affected & remaining
             assert unrelated['session_id'] in remaining

@@ -163,12 +163,71 @@ pub(crate) fn copy_size(terminal: &File, slave: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn drain_output(master: &mut File, terminal: &mut File) -> io::Result<()> {
+// Kitty keyboard modes are scoped to a screen. Push after fzf enters its
+// alternate screen and pop before it leaves, including on suspend and resume.
+#[derive(Default)]
+struct ScreenOutput {
+    pending: Vec<u8>,
+    pushed: bool,
+}
+
+impl ScreenOutput {
+    fn forward(&mut self, bytes: &[u8], terminal: &mut impl Write) -> io::Result<()> {
+        const SCREEN: &[u8] = b"\x1b[?1049";
+        self.pending.extend_from_slice(bytes);
+        let mut rest = self.pending.as_slice();
+        while let Some(pos) = rest.windows(SCREEN.len()).position(|s| s == SCREEN) {
+            let Some(&mode) = rest.get(pos + SCREEN.len()) else {
+                break;
+            };
+            let (before, after) = rest.split_at(pos + SCREEN.len() + 1);
+            match (mode, self.pushed) {
+                (b'h', false) => {
+                    terminal.write_all(before)?;
+                    terminal.write_all(b"\x1b[>1u")?;
+                    self.pushed = true;
+                }
+                (b'l', true) => {
+                    terminal.write_all(&before[..pos])?;
+                    terminal.write_all(b"\x1b[<u")?;
+                    self.pushed = false;
+                    terminal.write_all(&before[pos..])?;
+                }
+                _ => terminal.write_all(before)?,
+            }
+            rest = after;
+        }
+        // A PTY read may stop in the middle of the screen switch.
+        let end = rest
+            .iter()
+            .rposition(|&b| b == 0x1b)
+            .filter(|&pos| SCREEN.starts_with(&rest[pos..]))
+            .unwrap_or(rest.len());
+        terminal.write_all(&rest[..end])?;
+        let consumed = self.pending.len() - (rest.len() - end);
+        self.pending.drain(..consumed);
+        Ok(())
+    }
+
+    fn finish(&mut self, terminal: &mut impl Write) -> io::Result<()> {
+        terminal.write_all(&self.pending)?;
+        if self.pushed {
+            terminal.write_all(b"\x1b[<u")?;
+        }
+        Ok(())
+    }
+}
+
+fn drain_output(
+    master: &mut File,
+    terminal: &mut File,
+    screen: &mut ScreenOutput,
+) -> io::Result<()> {
     let mut bytes = [0; 8192];
     loop {
         match master.read(&mut bytes) {
             Ok(0) => return Ok(()),
-            Ok(n) => terminal.write_all(&bytes[..n])?,
+            Ok(n) => screen.forward(&bytes[..n], terminal)?,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
@@ -177,6 +236,17 @@ fn drain_output(master: &mut File, terminal: &mut File) -> io::Result<()> {
 }
 
 fn relay(mut terminal: File, mut master: File, wake: UnixStream) -> io::Result<()> {
+    let mut screen = ScreenOutput::default();
+    let result = relay_loop(&mut terminal, &mut master, wake, &mut screen);
+    result.and(screen.finish(&mut terminal))
+}
+
+fn relay_loop(
+    terminal: &mut File,
+    master: &mut File,
+    wake: UnixStream,
+    screen: &mut ScreenOutput,
+) -> io::Result<()> {
     let mut decoder = Decoder::default();
     let mut input = VecDeque::new();
     let mut pending_since: Option<Instant> = None;
@@ -241,10 +311,10 @@ fn relay(mut terminal: File, mut master: File, wake: UnixStream) -> io::Result<(
         }
         if unsafe { libc::FD_ISSET(wake_fd, &readable) } {
             // Deliver fzf's final screen and mode restoration before stopping.
-            return drain_output(&mut master, &mut terminal);
+            return drain_output(master, terminal, screen);
         }
         if unsafe { libc::FD_ISSET(master_fd, &readable) } {
-            drain_output(&mut master, &mut terminal)?;
+            drain_output(master, terminal, screen)?;
         }
         if unsafe { libc::FD_ISSET(terminal_fd, &readable) } {
             match terminal.read(&mut bytes) {
@@ -383,7 +453,17 @@ fn legacy_key(sequence: &[u8]) -> Option<Vec<u8>> {
     let shifted = flags & 1 != 0;
     let alt = flags & 2 != 0;
     let ctrl = flags & 4 != 0;
-    let mut key = if ctrl {
+    let mut key = if ctrl
+        && shifted
+        && !alt
+        && let Some((_, _, proxy)) =
+            crate::keybindings::SHIFTED_CONTROLS
+                .iter()
+                .find(|(_, letter, _)| {
+                    char::from_u32(code).is_some_and(|c| c.eq_ignore_ascii_case(letter))
+                }) {
+        format!("\x1b{proxy}").into_bytes()
+    } else if ctrl {
         match code {
             32 | 64 => vec![0],
             65..=95 | 97..=122 => vec![(code as u8) & 0x1f],
@@ -444,6 +524,46 @@ mod tests {
         ] {
             assert_eq!(Decoder::default().push(down), b"\n");
             assert_eq!(Decoder::default().push(up), b"\x0b");
+        }
+    }
+
+    #[test]
+    fn alternate_screen_owns_the_keyboard_mode_even_across_split_writes() {
+        let input = b"text\x1b[?25l\x1b[?1049hrows\x1b[?1049l\x1b[?1049h";
+        let expected =
+            b"text\x1b[?25l\x1b[?1049h\x1b[>1urows\x1b[<u\x1b[?1049l\x1b[?1049h\x1b[>1u\x1b[<u";
+        for size in 1..=input.len() {
+            let mut screen = ScreenOutput::default();
+            let mut output = Vec::new();
+            for chunk in input.chunks(size) {
+                screen.forward(chunk, &mut output).unwrap();
+            }
+            screen.finish(&mut output).unwrap();
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[test]
+    fn shifted_tree_keys_are_distinct_from_plain_controls() {
+        let mut decoder = Decoder::default();
+        for (key, upper, plain) in [(104, 72, 8u8), (108, 76, 12)] {
+            let shifted = decoder.push(format!("\x1b[{key};6u").as_bytes());
+            assert_ne!(shifted, [plain]);
+            assert_eq!(
+                decoder.push(format!("\x1b[27;6;{upper}~").as_bytes()),
+                shifted
+            );
+            assert_eq!(
+                decoder.push(format!("\x1b[{key}:{upper};6:2u").as_bytes()),
+                shifted
+            );
+            assert!(
+                decoder
+                    .push(format!("\x1b[{key};6:3u").as_bytes())
+                    .is_empty()
+            );
+            assert_eq!(decoder.push(format!("\x1b[{key};5u").as_bytes()), [plain]);
+            assert_eq!(decoder.push(&[plain]), [plain]);
         }
     }
 

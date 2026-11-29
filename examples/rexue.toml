@@ -40,7 +40,7 @@ startup_command = ""
 disable_startup_command = false
 icon = ""
 
-# Worktrunk manages paths, branches, hooks and approvals.
+# New worktrees use .worktrees/<branch> under the main checkout.
 # Removing a worktree also closes its Rex sessions, tabs, panes and agents.
 # If the launching session belongs to it, switch to a remaining worktree
 # (or unrelated live session) before closing the launching session last.
@@ -54,7 +54,8 @@ icon = ""
 # Show unified tab icons and Rex program artwork for panes; character icons use a Nerd Font.
 # The bold green  current-item marker follows its text with two spaces, even when source icons are disabled.
 show_icons = true
-show_tabs = false # true: show tab rows between sessions and panes.
+show_tabs = false # Set true to group panes under their tabs.
+expand_all_on_start = true # Set false to open the session tree fully collapsed.
 prompt = "> "
 placeholder = "Filter Sessions..."
 pointer = "> "
@@ -74,6 +75,8 @@ up = ["up", "ctrl-k", "ctrl-p"]
 down = ["down", "ctrl-j", "ctrl-n"]
 half_page_up = ["ctrl-u"]
 half_page_down = ["ctrl-d"]
+expand = ["ctrl-alt-l"] # Expand a branch or enter its first child.
+collapse = ["ctrl-alt-h"] # Collapse a branch or return to its parent.
 toggle_preview = ["ctrl-o"]
 toggle_agents = ["@"] # Session picker: toggle agent status trees with heading icons, preserving the search.
 rename = ["ctrl-r"] # For example: ["ctrl-r", "alt-r", "f2"].

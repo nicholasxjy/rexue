@@ -1895,25 +1895,45 @@ fn worktree_switch_does_not_fail_when_repo_name_is_owned_by_another_checkout() {
     let fake = FakeRex::new();
     let repo = fake.dir.path().join("zed-bar.nvim");
     let previous = repo.join(".worktrees/wk-test");
-    fs::create_dir_all(&previous).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "--quiet", "-b", "main"])
+    let git_env = [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ];
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
             .arg(&repo)
-            .status()
-            .unwrap()
-            .success()
-    );
+            .args(args)
+            .envs(git_env)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    fs::create_dir(&repo).unwrap();
+    git(&["init", "--quiet", "-b", "main"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "fixture",
+    ]);
+    git(&[
+        "worktree",
+        "add",
+        "-b",
+        "wk-test",
+        previous.to_str().unwrap(),
+    ]);
     let live = fake.session("session:previous-full", "zed-bar_nvim", &previous);
     fake.json("sessions.json", json!({"sessions":[live.clone()]}));
-    let wt = fake.dir.path().join("fake wt");
-    executable(
-        &wt,
-        &format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'wt v0.81.0\\n'; else printf '%s\\n' {}; fi\n",
-            shell_quote(&json!({"action":"existing","path":repo}).to_string())
-        ),
-    );
     let config = fake.dir.path().join("worktree.toml");
     fs::write(&config, "git_namer_use_worktree_root=true\n").unwrap();
     let run = |extra: &[&str]| {
@@ -1925,7 +1945,7 @@ fn worktree_switch_does_not_fail_when_repo_name_is_owned_by_another_checkout() {
             .args(["worktree", "connect", "main", "--json", "--path"])
             .arg(&repo)
             .args(extra)
-            .env("REXUE_WT", &wt)
+            .envs(git_env)
             .env("REXUE_STATE_DIR", fake.dir.path().join("state"))
             .output()
             .unwrap()

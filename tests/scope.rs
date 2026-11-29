@@ -181,6 +181,29 @@ fn picker_tab_visibility_defaults_to_false_and_requires_a_boolean() {
 }
 
 #[test]
+fn picker_initial_expansion_defaults_to_true_and_requires_a_boolean() {
+    for text in [
+        "",
+        "strict_mode=true\n[tui]",
+        "strict_mode=true\n[tui]\nexpand_all_on_start=true",
+    ] {
+        assert!(load(text).unwrap().tui.expand_all_on_start);
+    }
+    assert!(
+        !load("strict_mode=true\n[tui]\nexpand_all_on_start=false")
+            .unwrap()
+            .tui
+            .expand_all_on_start
+    );
+    for value in ["''", "'false'", "0", "[]"] {
+        assert!(
+            load(&format!("[tui]\nexpand_all_on_start={value}")).is_err(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
 fn picker_keybindings_keep_defaults_and_override_individual_actions() {
     let defaults = load("strict_mode=true").unwrap();
     assert_eq!(defaults.tui.keybindings.keys("rename"), ["ctrl-r"]);
@@ -190,6 +213,8 @@ fn picker_keybindings_keep_defaults_and_override_individual_actions() {
     );
     assert_eq!(defaults.tui.keybindings.keys("select_2"), ["2"]);
     assert_eq!(defaults.tui.keybindings.keys("toggle_agents"), ["@"]);
+    assert_eq!(defaults.tui.keybindings.keys("expand"), ["ctrl-alt-l"]);
+    assert_eq!(defaults.tui.keybindings.keys("collapse"), ["ctrl-alt-h"]);
     assert_eq!(
         load("[tui.keybindings]")
             .unwrap()
@@ -206,8 +231,10 @@ fn picker_keybindings_keep_defaults_and_override_individual_actions() {
             .keys("toggle_agents")
             .is_empty()
     );
-    let configured = load("strict_mode=true\n[tui.keybindings]\nrename=['alt-r', 'f2']\ntoggle_agents=['alt-a']\ntoggle_preview=[]\nselect_2=['alt-2', 'f3']\naccept=['return']\n").unwrap();
+    let configured = load("strict_mode=true\n[tui.keybindings]\nrename=['alt-r', 'f2']\ntoggle_agents=['alt-a']\ntoggle_preview=[]\nexpand=['alt-l']\ncollapse=[]\nselect_2=['alt-2', 'f3']\naccept=['return']\n").unwrap();
     assert_eq!(configured.tui.keybindings.keys("toggle_agents"), ["alt-a"]);
+    assert_eq!(configured.tui.keybindings.keys("expand"), ["alt-l"]);
+    assert!(configured.tui.keybindings.keys("collapse").is_empty());
     assert_eq!(configured.tui.keybindings.keys("rename"), ["alt-r", "f2"]);
     assert!(configured.tui.keybindings.keys("toggle_preview").is_empty());
     assert_eq!(configured.tui.keybindings.keys("accept"), ["enter"]);
@@ -234,6 +261,9 @@ fn picker_keybindings_reject_invalid_keys_types_and_conflicts() {
         "rename=['ctrl-r:execute(touch INJECTED)']",
         "rename=['alt-r', 'alt-r']",
         "rename=['ctrl-x']",
+        "rename=['ctrl-alt-h']",
+        "rename=['ctrl-alt-backspace']",
+        "rename=['ctrl-alt-l']",
         "rename=['ctrl-m']",
         "accept=['enter', 'return']",
         "confirm_yes=['ctrl-i']",
@@ -248,6 +278,7 @@ fn picker_keybindings_reject_invalid_keys_types_and_conflicts() {
             "{settings}"
         );
     }
+    assert!(load("[tui.keybindings]\nrename=['alt-backspace']").is_ok());
     assert!(load("strict_mode=true\n[tui.keybindings]\nrenmae=['f2']").is_err());
     let ignored = load("[tui.keybindings]\nrenmae=['f2']").unwrap();
     assert_eq!(ignored.tui.keybindings.keys("rename"), ["ctrl-r"]);
@@ -262,8 +293,11 @@ fn picker_keybindings_reject_invalid_keys_types_and_conflicts() {
 fn editable_configuration_example_loads_with_keybinding_defaults() {
     let cfg = load(include_str!("../examples/rexue.toml")).unwrap();
     assert!(!cfg.tui.show_tabs);
+    assert!(cfg.tui.expand_all_on_start);
     assert_eq!(cfg.tui.keybindings.keys("rename"), ["ctrl-r"]);
     assert_eq!(cfg.tui.keybindings.keys("toggle_agents"), ["@"]);
+    assert_eq!(cfg.tui.keybindings.keys("expand"), ["ctrl-alt-l"]);
+    assert_eq!(cfg.tui.keybindings.keys("collapse"), ["ctrl-alt-h"]);
 }
 
 #[test]

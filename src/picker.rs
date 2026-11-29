@@ -1,4 +1,6 @@
 //! System-fzf picker. Display strings never serve as connection identities.
+mod navigation;
+mod tree;
 use crate::keybindings::Keybindings;
 use crate::keyboard::{Keyboard, copy_size, set_raw};
 use crate::model::{Entry, Source, alias_key, clean};
@@ -19,6 +21,7 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
+use tree::{TreeView, append_children, project_label};
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone)]
@@ -42,6 +45,7 @@ pub enum InitialFocus {
 pub struct PickerOptions {
     pub show_icons: bool,
     pub show_tabs: bool,
+    pub expand_all_on_start: bool,
     pub native_icons: bool,
     pub separator_aware: bool,
     pub prompt: String,
@@ -68,6 +72,7 @@ impl Default for PickerOptions {
         Self {
             show_icons: true,
             show_tabs: false,
+            expand_all_on_start: true,
             native_icons: false,
             separator_aware: false,
             prompt: "> ".into(),
@@ -96,6 +101,9 @@ impl Default for PickerOptions {
 // user data travels in FZF_QUERY or over the private socket, never shell source.
 const HELPER: &str = "\"$REXUE_PICKER_EXE\" __picker \"$REXUE_PICKER_SOCKET\"";
 const GROUP_ID: &str = "group";
+const PROJECT_ID: u64 = 1 << 63;
+// The reset distinguishes our numbered prefix from user-provided text.
+const NUMBER_PREFIX: &str = "\x1b[0m#";
 const SKIP_GROUP: &str = "row_id={1}; if test \"$row_id\" = group; then if test \"$FZF_POS\" = 1; then echo down; elif test \"$FZF_ACTION\" = up -o \"$FZF_ACTION\" = half-page-up -o \"$FZF_ACTION\" = page-up; then echo up; else echo down; fi; fi";
 const LIMIT: u64 = 32 * 1024 * 1024;
 type Fetch = Arc<Mutex<Box<dyn Fn() -> Result<Vec<Entry>> + Send>>>;
@@ -103,9 +111,14 @@ type Preview = Arc<dyn Fn(&Entry) -> Result<String> + Send + Sync>;
 
 struct Catalog {
     options: PickerOptions,
+    // Catalog order visits each parent before its descendants, including folded rows.
     entries: Vec<u64>,
     targets: BTreeMap<u64, Entry>,
-    branches: BTreeMap<u64, String>,
+    parents: BTreeMap<u64, u64>,
+    branches: BTreeSet<u64>,
+    expanded: BTreeSet<u64>,
+    search_folds: BTreeMap<u64, bool>,
+    preferred_match: Option<u64>,
     next_id: u64,
     revision: u64,
     rendered_rows: Option<(String, Vec<u8>)>,
@@ -114,15 +127,26 @@ struct Catalog {
     agents_only: bool,
     status: String,
     initial_focus: Option<InitialFocus>,
+    cursor_after_reload: Option<(String, u64)>,
     current_focus: Option<InitialFocus>,
     layout_ready: bool,
     loaded_icons: BTreeSet<&'static str>,
 }
 fn same_entry(a: &Entry, b: &Entry) -> bool {
     if a.session_id.is_some() && b.session_id.is_some() {
-        return a.session_id == b.session_id && a.target() == b.target();
+        return a.session_id == b.session_id
+            && match (a.block_id(), b.block_id()) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => a.window_id() == b.window_id(),
+                _ => false,
+            };
     }
-    a.source == b.source && a.name == b.name && a.path == b.path && a.session_id == b.session_id
+    a.source == b.source
+        && a.name == b.name
+        && a.path == b.path
+        && a.session_id == b.session_id
+        && a.window_id() == b.window_id()
+        && a.block_id() == b.block_id()
 }
 impl Catalog {
     fn new(mut options: PickerOptions, entries: Vec<Entry>) -> Self {
@@ -136,7 +160,11 @@ impl Catalog {
             options,
             entries: Vec::new(),
             targets: BTreeMap::new(),
-            branches: BTreeMap::new(),
+            parents: BTreeMap::new(),
+            branches: BTreeSet::new(),
+            expanded: BTreeSet::new(),
+            search_folds: BTreeMap::new(),
+            preferred_match: None,
             next_id: 0,
             revision: 0,
             rendered_rows: None,
@@ -144,30 +172,57 @@ impl Catalog {
             agents_only: false,
             status: String::new(),
             initial_focus: None,
+            cursor_after_reload: None,
             current_focus: None,
             layout_ready: false,
             loaded_icons: BTreeSet::new(),
         };
         state.replace(entries);
+        if state.options.expand_all_on_start && !state.options.worktree {
+            state.expanded.clone_from(&state.branches);
+        }
         state
     }
-    fn remember(&mut self, entry: Entry) -> u64 {
-        if let Some(id) = self
-            .targets
-            .iter()
-            .find_map(|(id, e)| same_entry(e, &entry).then_some(*id))
-        {
+    fn is_project(&self, id: u64) -> bool {
+        id & PROJECT_ID != 0 && self.targets.contains_key(&id)
+    }
+
+    fn is_branch(&self, id: u64) -> bool {
+        self.branches.contains(&id)
+    }
+
+    fn invalidate_rows(&mut self) {
+        self.revision += 1;
+        self.rendered_rows = None;
+        self.preferred_match = None;
+    }
+
+    fn remember(&mut self, entry: Entry, project: bool) -> u64 {
+        if let Some(id) = self.targets.iter().find_map(|(&id, existing)| {
+            let existing_project = id & PROJECT_ID != 0;
+            (existing_project == project
+                && if project {
+                    existing.path == entry.path
+                } else {
+                    same_entry(existing, &entry)
+                })
+            .then_some(id)
+        }) {
             self.targets.insert(id, entry);
             return id;
         }
-        let id = self.next_id;
+        let id = if project {
+            self.next_id | PROJECT_ID
+        } else {
+            self.next_id
+        };
         self.next_id += 1;
         self.targets.insert(id, entry);
         id
     }
+
     fn replace(&mut self, mut entries: Vec<Entry>) {
-        self.revision += 1;
-        self.rendered_rows = None;
+        self.invalidate_rows();
         if self.options.worktree {
             entries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
         } else {
@@ -184,13 +239,14 @@ impl Catalog {
                 }
             }
         }
-        let tree_sessions: Vec<_> = entries
+        let tree_sessions: BTreeSet<_> = entries
             .iter()
             .filter(|entry| !entry.tabs.is_empty())
             .filter_map(|entry| entry.session_id.clone())
             .collect();
-        self.entries.clear();
-        self.branches.clear();
+        let mut project_ids = BTreeMap::new();
+        let mut children = BTreeMap::<Option<u64>, Vec<u64>>::new();
+        self.parents.clear();
         for entry in entries {
             // Agents already appear in the session tree when its root is present.
             if entry.agent.is_some()
@@ -201,12 +257,19 @@ impl Catalog {
             {
                 continue;
             }
-            let id = self.remember(entry.clone());
-            self.entries.push(id);
-            let mut remaining_panes = entry.tabs.iter().map(|tab| tab.panes.len()).sum::<usize>();
-            for (index, tab) in entry.tabs.iter().enumerate() {
-                let last_tab = index + 1 == entry.tabs.len();
-                if self.options.show_tabs {
+            let project = entry.project.as_ref().filter(|_| !self.options.worktree);
+            let parent = project.map(|path| {
+                *project_ids.entry(path.clone()).or_insert_with(|| {
+                    let name = project_label(path);
+                    let id = self.remember(Entry::new(name, path, Source::Directory), true);
+                    children.entry(None).or_default().push(id);
+                    id
+                })
+            });
+            let id = self.remember(entry.clone(), false);
+            children.entry(parent).or_default().push(id);
+            for tab in &entry.tabs {
+                let pane_parent = if self.options.show_tabs {
                     let mut child = Entry::new(&tab.name, &entry.path, Source::Rex);
                     child.session_id = entry.session_id.clone();
                     child.window_id = Some(tab.window_id.clone());
@@ -214,62 +277,65 @@ impl Catalog {
                     if tab.is_agent {
                         child.agent_tab_indices.push(0);
                     }
-                    let id = self.remember(child);
-                    self.entries.push(id);
-                    self.branches
-                        .insert(id, if last_tab { "└── " } else { "├── " }.into());
-                }
-                for (index, pane) in tab.panes.iter().enumerate() {
-                    remaining_panes -= 1;
-                    let last_pane = if self.options.show_tabs {
-                        index + 1 == tab.panes.len()
-                    } else {
-                        remaining_panes == 0
-                    };
-                    let id = self.remember(pane.clone());
-                    self.entries.push(id);
-                    self.branches.insert(
-                        id,
-                        format!(
-                            "{}{}",
-                            if !self.options.show_tabs {
-                                ""
-                            } else if last_tab {
-                                "    "
-                            } else {
-                                "│   "
-                            },
-                            if last_pane {
-                                "└── "
-                            } else {
-                                "├── "
-                            }
-                        ),
-                    );
+                    let tab_id = self.remember(child, false);
+                    children.entry(Some(id)).or_default().push(tab_id);
+                    tab_id
+                } else {
+                    id
+                };
+                for pane in &tab.panes {
+                    let pane_id = self.remember(pane.clone(), false);
+                    children.entry(Some(pane_parent)).or_default().push(pane_id);
                 }
             }
         }
-        // Keep current IDs stable and retire targets that disappeared during refresh.
+        for (&parent, ids) in &children {
+            if let Some(parent) = parent {
+                self.parents.extend(ids.iter().map(|&id| (id, parent)));
+            }
+        }
+        self.entries.clear();
+        append_children(&children, None, &mut self.entries);
+        self.retain_entries();
+    }
+
+    fn retain_entries(&mut self) {
         let reachable: BTreeSet<_> = self.entries.iter().copied().collect();
         self.targets.retain(|id, _| reachable.contains(id));
+        self.parents.retain(|id, _| reachable.contains(id));
+        self.branches = self.parents.values().copied().collect();
+        self.expanded.retain(|id| reachable.contains(id));
+        self.search_folds.retain(|id, _| reachable.contains(id));
     }
+
     fn removed(&mut self, entry: &Entry) {
-        self.revision += 1;
-        self.rendered_rows = None;
+        self.invalidate_rows();
+        let mut removed = BTreeSet::new();
+        let mut remaining_parents = BTreeSet::new();
+        self.entries.retain(|id| {
+            let parent = self.parents.get(id);
+            if (*id & PROJECT_ID == 0 && same_entry(&self.targets[id], entry))
+                || parent.is_some_and(|parent| removed.contains(parent))
+            {
+                removed.insert(*id);
+                false
+            } else {
+                remaining_parents.extend(parent.copied());
+                true
+            }
+        });
         self.entries
-            .retain(|id| !same_entry(&self.targets[id], entry));
-        self.targets.retain(|_, target| !same_entry(target, entry));
+            .retain(|id| *id & PROJECT_ID == 0 || remaining_parents.contains(id));
+        self.retain_entries();
         // Retire an alias when its last matching row disappears.
-        if !self
-            .entries
+        let aliases: BTreeSet<_> = self
+            .options
+            .aliases
             .iter()
-            .any(|id| self.targets[id].name == entry.name)
-        {
-            self.options
-                .aliases
-                .retain(|_, alias| alias.target != entry.name);
-            self.targets.retain(|_, target| target.name != entry.name);
-        }
+            .filter(|(_, alias)| alias.target == entry.name && self.alias_id(alias).is_none())
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.options.aliases.retain(|key, _| !aliases.contains(key));
     }
 
     fn toggle_agents(&mut self) {
@@ -279,10 +345,11 @@ impl Catalog {
         self.auto_armed = false;
     }
 
-    fn store_rows(&mut self, revision: u64, query: &str, rows: Vec<u8>) {
+    fn store_rows(&mut self, revision: u64, query: &str, rows: Vec<u8>, preferred: Option<u64>) {
         // A slow filter may finish after a refresh or a newer query.
         if self.revision == revision && self.last_query == query {
             self.rendered_rows = Some((query.into(), rows));
+            self.preferred_match = preferred;
         }
     }
 
@@ -297,10 +364,13 @@ impl Catalog {
             .flatten()
     }
     fn alias_id(&self, alias: &Alias) -> Option<u64> {
-        self.entries
-            .iter()
-            .copied()
-            .find(|id| self.targets[id].name == alias.target)
+        self.entries.iter().copied().find(|&id| {
+            let entry = &self.targets[&id];
+            matches!(entry.source, Source::Rex | Source::Config)
+                && entry.window_id().is_none()
+                && entry.block_id().is_none()
+                && entry.name == alias.target
+        })
     }
     fn candidates(&self, query: &str) -> (Vec<u64>, String, bool) {
         if let Some(q) = self.alias_query(query) {
@@ -320,6 +390,7 @@ impl Catalog {
             return (prefix, String::new(), false);
         }
         if !self.options.worktree
+            && self.index_query(query).is_none()
             && let Some(alias) = self.options.aliases.get(&alias_key(query))
         {
             return (
@@ -369,14 +440,14 @@ impl Catalog {
         if columns == 0 {
             return Ok(rows);
         }
-        let Some(position) = self
+        let Some((id, _)) = self
             .current_focus
             .as_ref()
-            .and_then(|focus| self.initial_position(focus))
+            .and_then(|focus| self.visible_focus(focus, &rows))
         else {
             return Ok(rows);
         };
-        let prefix = format!("{}\t", self.entries[position]);
+        let prefix = format!("{id}\t");
         let list_width = preview_left.map_or(columns, |left| {
             left.saturating_sub(if self.options.preview_border == "none" {
                 0
@@ -418,6 +489,8 @@ impl Catalog {
         } else {
             &[
                 ("accept", "connect"),
+                ("expand", "expand"),
+                ("collapse", "collapse"),
                 ("cancel", "cancel"),
                 ("toggle_preview", "preview"),
                 (
@@ -428,8 +501,10 @@ impl Catalog {
                 ("remove", "remove"),
             ]
         };
+        let tree = !self.agents_only && !self.options.worktree && !self.parents.is_empty();
         let keys = actions
             .iter()
+            .filter(|(action, _)| tree || !matches!(*action, "expand" | "collapse"))
             .filter_map(|(action, label)| self.options.keybindings.hint(action, label))
             .collect::<Vec<_>>()
             .join(" · ");
@@ -521,10 +596,7 @@ impl Bridge {
                                 let mut s = state.lock().unwrap();
                                 if !s.options.native_icons { return Ok(Vec::new()); }
                                 if request.action == "icons-reset" { s.loaded_icons.clear(); }
-                                let icons: Vec<_> = s.targets.values().filter_map(|entry| {
-                                    entry.program.as_deref().or_else(|| entry.agent.as_ref().map(|a| a.app.as_str()))
-                                        .and_then(|program| crate::icons::icon(program).or_else(|| crate::icons::icon("shell")))
-                                }).collect();
+                                let icons: Vec<_> = s.targets.values().filter_map(native_program_icon).collect();
                                 let mut bytes = Vec::new();
                                 for icon in icons {
                                     if s.loaded_icons.insert(icon.name) { icon.transmit(&mut bytes); }
@@ -536,17 +608,17 @@ impl Bridge {
                                 state.lock().unwrap().toggle_agents();
                                 Ok(format!("reload({HELPER} rows)+transform-header({HELPER} status)").into_bytes())
                             }
+                            "accept" | "expand" | "collapse" => {
+                                let action = state.lock().unwrap().tree_action(&request.action, &request.query, request.id.as_deref());
+                                Ok(action.into_bytes())
+                            }
                             "initial" => {
                                 let mut s = state.lock().unwrap();
                                 // The start event runs before fzf knows its layout dimensions.
                                 if s.current_focus.is_some() && !s.layout_ready && request.columns > 0 {
                                     return Ok(format!("reload({HELPER} rows)").into_bytes());
                                 }
-                                // Consume once, even if the user started typing before load.
-                                // Subsequent query reloads and dialogs keep normal fzf focus.
-                                let focus = s.initial_focus.take();
-                                let position = focus.filter(|_| request.query.is_empty())
-                                    .and_then(|focus| s.initial_position(&focus));
+                                let position = s.load_position(&request.query);
                                 Ok(position.map_or_else(Vec::new, |i| format!("pos({})", i + 1).into_bytes()))
                             }
                             "loaded" => {
@@ -647,12 +719,22 @@ fn refresh(state: &Mutex<Catalog>, fetch: &Mutex<Box<dyn Fn() -> Result<Vec<Entr
     }
 }
 
+struct Row {
+    id: u64,
+    project: bool,
+    search: String,
+    display: String,
+    group: Option<(usize, String)>,
+}
+
 fn rows(state: &Mutex<Catalog>, query: &str) -> Result<Vec<u8>> {
-    let (input, pattern, fuzzy, separator_aware, numbered, groups, revision) = {
+    let (records, pattern, fuzzy, separator_aware, numbered, tree, revision) = {
         let mut s = state.lock().unwrap();
         if query != s.last_query {
             s.auto_armed = true;
             s.last_query = query.into();
+            s.search_folds.clear();
+            s.invalidate_rows();
         }
         if let Some((rendered_query, rows)) = &s.rendered_rows
             && rendered_query == query
@@ -661,11 +743,10 @@ fn rows(state: &Mutex<Catalog>, query: &str) -> Result<Vec<u8>> {
         }
         let (ids, pattern, fuzzy) = s.candidates(query);
         let options = &s.options;
-        let mut input = Vec::new();
-        let mut groups = BTreeMap::new();
+        let mut records = Vec::new();
         for id in ids {
             let entry = &s.targets[&id];
-            if s.agents_only {
+            let group = if s.agents_only {
                 let Some(agent) = &entry.agent else {
                     continue;
                 };
@@ -682,142 +763,192 @@ fn rows(state: &Mutex<Catalog>, query: &str) -> Result<Vec<u8>> {
                 } else {
                     label.into()
                 };
-                groups.insert(id.to_string(), (rank, heading));
-            }
-            let search = if options.worktree || entry.source == Source::Agent {
-                format!(
-                    "{} {}",
-                    clean(&entry.display_name()),
-                    clean(&entry.path.display().to_string())
-                )
+                Some((rank, heading))
             } else {
-                clean(&entry.name)
+                None
             };
-            let search = match &entry.pane_title {
-                Some(title) => format!("{search} {}", clean(title)),
-                None => search,
-            };
-            let search = if options.separator_aware {
-                normalize(&search)
-            } else {
-                search
-            };
-            let branch = if s.agents_only {
-                ""
-            } else {
-                s.branches.get(&id).map(String::as_str).unwrap_or("")
-            };
-            let display = display(entry, options);
-            if branch.is_empty() {
-                write!(input, "{id}\t{search}\t{display}\0")?;
-            } else {
-                write!(input, "{id}\t{search}\t\x1b[2m{branch}\x1b[22m{display}\0")?;
-            }
+            let project = s.is_project(id);
+            records.push(Row {
+                id,
+                project,
+                search: search_text(entry, project, options),
+                display: display(entry, options),
+                group,
+            });
         }
+        let tree = (fuzzy && !options.worktree && !s.agents_only && !s.parents.is_empty())
+            .then(|| TreeView::new(&s));
         (
-            input,
+            records,
             pattern,
             fuzzy,
             options.separator_aware,
-            !options.worktree && query.starts_with('#') && options.alias_filter_prefix != "#",
-            groups,
+            s.index_query(query).is_some(),
+            tree,
             s.revision,
         )
     };
-    // Use fzf itself for fuzzy matching and ordering. Keeping the visible finder
-    // disabled lets alias-only and index modes share exactly the same query box.
-    // --filter is a short-lived, noninteractive fzf process, with no terminal use.
-    let mut matched = if fuzzy && !pattern.is_empty() {
-        let pattern = if separator_aware {
-            normalize(&pattern)
-        } else {
-            pattern
-        };
-        let mut command = Command::new("fzf");
-        clean_fzf_env(&mut command)?;
-        let output = pipe_output(
-            command.args([
-                "--read0",
-                "--print0",
-                // Only the cleaned search column is matched; preserve display ANSI.
-                "--no-ansi",
-                "--delimiter=\t",
-                "--nth=2",
-                "--ignore-case",
-                "--tiebreak=index",
-                "--filter",
-                &pattern,
-            ]),
-            input,
-        )?;
-        match output.status.code() {
-            Some(0) | Some(1) => output.stdout,
-            _ => bail!(
-                "fzf filtering failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ),
-        }
+    let matches = if fuzzy && !pattern.is_empty() {
+        filter_rows(&records, &pattern, separator_aware)?
     } else {
-        input
+        (0..records.len()).collect()
     };
-    // Group after filtering so empty groups disappear and fuzzy order stays within each group.
-    if numbered || !groups.is_empty() {
-        let mut records: Vec<_> = std::str::from_utf8(&matched)?
-            .split_terminator('\0')
-            .collect();
-        if !groups.is_empty() {
-            records.sort_by_key(|row| groups[row.split('\t').next().unwrap()].0);
+    let mut visible = match &tree {
+        Some(tree) => tree.visible(&records, &matches, !query.is_empty()),
+        None => matches.clone(),
+    };
+    let actual: BTreeSet<_> = if numbered {
+        matches.iter().copied().collect()
+    } else {
+        BTreeSet::new()
+    };
+    let mut preferred = if tree.is_some() && !query.is_empty() && !numbered {
+        matches
+            .iter()
+            .find(|index| visible.binary_search(index).is_ok())
+            .map(|&index| records[index].id)
+    } else {
+        None
+    };
+    let last_children = tree
+        .as_ref()
+        .map(|tree| tree.last_children(visible.iter().map(|&index| records[index].id)));
+    if visible.iter().any(|&index| records[index].group.is_some()) {
+        // Group after filtering to preserve fuzzy order within each status.
+        visible.sort_by_key(|&index| records[index].group.as_ref().map(|group| group.0));
+    }
+    let mut output = Vec::new();
+    let mut previous_group = None;
+    let mut number = 0;
+    let count = visible.len();
+    for (position, &index) in visible.iter().enumerate() {
+        let row = &records[index];
+        if let Some(group) = &row.group
+            && previous_group != Some(group)
+        {
+            write!(
+                output,
+                "{GROUP_ID}\t\t\x1b[2m{}\x1b[22m\t{count}\0",
+                group.1
+            )?;
+            previous_group = Some(group);
         }
-        let mut output = Vec::new();
-        let mut previous_group = None;
-        let count = records.len();
-        for (i, row) in records.iter().enumerate() {
-            let mut fields = row.splitn(3, '\t');
-            let id = fields.next().unwrap();
-            let search = fields.next().unwrap();
-            let display = fields.next().unwrap();
-            let group = groups.get(id);
-            if let Some(group) = group
-                && previous_group != Some(group)
-            {
-                write!(
-                    output,
-                    "{GROUP_ID}\t\t\x1b[2m{}\x1b[22m\t{count}\0",
-                    group.1
-                )?;
-                previous_group = Some(group);
+        write!(output, "{}\t{}\t", row.id, row.search)?;
+        if !row.project && actual.contains(&index) {
+            number += 1;
+            if number == 1 && tree.is_some() {
+                preferred = Some(row.id);
             }
-            write!(output, "{id}\t{search}\t")?;
-            if numbered {
-                write!(output, "#{} ", i + 1)?;
-            }
-            if let Some(group) = group {
-                let last = records
-                    .get(i + 1)
-                    .is_none_or(|next| groups.get(next.split('\t').next().unwrap()) != Some(group));
-                let branch = if last { "└── " } else { "├── " };
-                write!(output, "\x1b[2m{branch}\x1b[22m")?;
-            }
-            write!(output, "{display}")?;
-            if group.is_some() {
-                write!(output, "\t{count}")?;
-            }
-            output.push(0);
+            write!(output, "{NUMBER_PREFIX}{number} ")?;
         }
-        matched = output;
+        if let Some(group) = &row.group {
+            let last = visible
+                .get(position + 1)
+                .is_none_or(|&next| records[next].group.as_ref() != Some(group));
+            let branch = if last { "└── " } else { "├── " };
+            write!(output, "\x1b[2m{branch}\x1b[22m")?;
+        } else if let Some((tree, last_children)) = tree.as_ref().zip(last_children.as_ref()) {
+            let prefix = tree.prefix(row.id, last_children);
+            if !prefix.is_empty() {
+                write!(output, "\x1b[2m{prefix}\x1b[22m")?;
+            }
+        }
+        write!(output, "{}", row.display)?;
+        if row.group.is_some() {
+            write!(output, "\t{count}")?;
+        }
+        output.push(0);
     }
     state
         .lock()
         .unwrap()
-        .store_rows(revision, query, matched.clone());
-    Ok(matched)
+        .store_rows(revision, query, output.clone(), preferred);
+    Ok(output)
+}
+
+fn search_text(entry: &Entry, project: bool, options: &PickerOptions) -> String {
+    let mut search = clean(&entry.display_name());
+    if project || options.worktree || matches!(entry.source, Source::Agent | Source::Worktree) {
+        let path = clean(&entry.path.display().to_string());
+        if !path.is_empty() && path != search {
+            search.push(' ');
+            search.push_str(&path);
+        }
+    }
+    for field in [&entry.pane_title, &entry.checkout_name]
+        .into_iter()
+        .flatten()
+    {
+        let field = clean(field);
+        if !field.is_empty() && field != search {
+            search.push(' ');
+            search.push_str(&field);
+        }
+    }
+    if options.separator_aware {
+        normalize(&search)
+    } else {
+        search
+    }
+}
+
+fn filter_rows(records: &[Row], pattern: &str, separator_aware: bool) -> Result<Vec<usize>> {
+    // Filter by the cleaned search column without sending styled text through fzf.
+    let mut input = Vec::new();
+    for (index, row) in records.iter().enumerate() {
+        write!(input, "{index}\t{}\0", row.search)?;
+    }
+    let normalized;
+    let pattern = if separator_aware {
+        normalized = normalize(pattern);
+        &normalized
+    } else {
+        pattern
+    };
+    let mut command = Command::new("fzf");
+    clean_fzf_env(&mut command)?;
+    let output = pipe_output(
+        command.args([
+            "--read0",
+            "--print0",
+            "--no-ansi",
+            "--delimiter=\t",
+            "--nth=2",
+            "--ignore-case",
+            "--tiebreak=index",
+            "--filter",
+            pattern,
+        ]),
+        input,
+    )?;
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        bail!(
+            "fzf filtering failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    std::str::from_utf8(&output.stdout)?
+        .split_terminator('\0')
+        .map(|row| {
+            let (index, _) = row.split_once('\t').context("invalid fzf match")?;
+            let index = index.parse::<usize>().context("invalid fzf match index")?;
+            if index >= records.len() {
+                bail!("fzf returned a match outside the input");
+            }
+            Ok(index)
+        })
+        .collect()
 }
 
 fn numbered_position(rows: &[u8], digit: usize) -> Option<usize> {
     rows.split(|byte| *byte == 0)
         .filter(|row| !row.is_empty())
         .enumerate()
-        .filter(|(_, row)| row.split(|byte| *byte == b'\t').next() != Some(GROUP_ID.as_bytes()))
+        .filter(|(_, row)| {
+            row.split(|byte| *byte == b'\t')
+                .nth(2)
+                .is_some_and(|display| display.starts_with(NUMBER_PREFIX.as_bytes()))
+        })
         .nth(digit.checked_sub(1)?)
         .map(|(index, _)| index + 1)
 }
@@ -885,7 +1016,7 @@ fn pipe_output(command: &mut Command, input: Vec<u8>) -> Result<Output> {
     }
     Ok(output)
 }
-fn check_fzf() -> Result<()> {
+fn check_fzf() -> Result<(u32, u32)> {
     let output = Command::new("fzf").arg("--version").output()
         .context("system fzf is required; install fzf and make it available on PATH (macOS: brew install fzf)")?;
     if !output.status.success() {
@@ -910,7 +1041,7 @@ fn check_fzf() -> Result<()> {
             version.trim()
         );
     }
-    Ok(())
+    Ok((parts[0], parts[1]))
 }
 fn finder(options: &PickerOptions, bridge: &Bridge, header: &str, query: &str) -> Result<Output> {
     let mut command = Command::new("fzf");
@@ -981,7 +1112,9 @@ fn finder(options: &PickerOptions, bridge: &Bridge, header: &str, query: &str) -
         ),
         ("remove", "print(remove)+accept"),
     ] {
-        let action_source = if !options.worktree && matches!(action, "accept" | "remove") {
+        let action_source = if !options.worktree && action == "accept" {
+            format!("transform({HELPER} accept {{1}})")
+        } else if !options.worktree && action == "remove" {
             row_action(fzf_action)
         } else {
             fzf_action.into()
@@ -996,6 +1129,13 @@ fn finder(options: &PickerOptions, bridge: &Bridge, header: &str, query: &str) -
             "print(create_worktree)+accept",
         );
     } else {
+        for action in ["expand", "collapse"] {
+            bindings.bind(
+                &mut command,
+                action,
+                &format!("transform({HELPER} {action} {{1}})"),
+            );
+        }
         bindings.bind(&mut command, "rename", &row_action("print(rename)+accept"));
         bindings.bind(
             &mut command,
@@ -1193,7 +1333,7 @@ fn confirm(entry: &Entry, bindings: &Keybindings) -> Result<bool> {
     let question = if entry.source == Source::Rex {
         "Kill this Rex session?"
     } else {
-        "Remove this worktree using Worktrunk? This also closes all associated Rex sessions, tabs, panes and agents."
+        "Remove this worktree? This also closes all associated Rex sessions, tabs, panes and agents."
     };
     let mut command = Command::new("fzf");
     clean_fzf_env(&mut command)?;
@@ -1343,7 +1483,7 @@ pub fn pick_with_create(
     initial_focus: impl FnOnce(&[Entry]) -> Option<InitialFocus>,
     options: PickerOptions,
 ) -> Result<Option<PickOutcome>> {
-    check_fzf()?;
+    let fzf_version = check_fzf()?;
     let _terminal = TerminalState::save();
     let (entries, status) = match fetch() {
         Ok(entries) => (entries, String::new()),
@@ -1355,6 +1495,7 @@ pub fn pick_with_create(
     let current_focus = initial_focus(&entries);
     let fetch: Fetch = Arc::new(Mutex::new(Box::new(fetch)));
     let mut options = options;
+    options.keybindings.set_fzf_version(fzf_version);
     options.native_icons = options.show_icons && !options.worktree && crate::icons::available();
     let mut query = options.query.clone();
     let mut catalog = Catalog::new(options.clone(), entries);
@@ -1389,7 +1530,7 @@ pub fn pick_with_create(
                 match create(&branch) {
                     Ok(entry) => return Ok(Some(PickOutcome::Created(entry))),
                     Err(error) => {
-                        // A hook may fail after wt has created the checkout.
+                        // Git can leave the checkout registered if post-checkout fails.
                         refresh(&state, &fetch);
                         state.lock().unwrap().status = format!("Create failed: {error:#}");
                     }
@@ -1417,6 +1558,10 @@ pub fn pick_with_create(
             return Ok(None);
         }
         let entry = target(&state, Some(&id))?;
+        if matches!(chosen.action, ChoiceAction::Rename | ChoiceAction::Remove) {
+            // Dialogs reopen fzf. Return to the same row if it survived the action.
+            state.lock().unwrap().cursor_after_reload = Some((query.clone(), id.parse()?));
+        }
         if chosen.action == ChoiceAction::Rename {
             if !entry.is_session() {
                 state.lock().unwrap().status = "Only live Rex sessions can be renamed".into();
@@ -1433,15 +1578,15 @@ pub fn pick_with_create(
             continue;
         }
         if chosen.action == ChoiceAction::Remove {
-            if (entry.window_id().is_some() || entry.block_id().is_some())
-                || !matches!(entry.source, Source::Rex | Source::Worktree)
-            {
-                state.lock().unwrap().status = if entry.source == Source::Agent {
+            if !entry.is_session() && !(options.worktree && entry.source == Source::Worktree) {
+                state.lock().unwrap().status = if entry.source == Source::Worktree {
+                    "Remove a checkout from the worktree picker"
+                } else if entry.source == Source::Agent {
                     "Agent rows cannot be removed; select their Rex session to close it"
                 } else if entry.window_id().is_some() || entry.block_id().is_some() {
                     "Tab and pane rows cannot be removed; select their Rex session to close it"
                 } else {
-                    "Configured sessions cannot be removed here; edit rexue.toml"
+                    "Select a live Rex session to close it"
                 }
                 .into();
             } else if confirm(&entry, &options.keybindings)? {
@@ -1452,10 +1597,19 @@ pub fn pick_with_create(
                         refresh(&state, &fetch);
                     }
                     Err(error) => {
-                        state.lock().unwrap().status = format!("Remove failed: {error:#}")
+                        let mut detail = format!("{error:#}");
+                        if entry.source == Source::Worktree {
+                            // The selected row already shows the full path. Keep Git’s reason visible.
+                            detail =
+                                detail.replace(entry.path.to_string_lossy().as_ref(), "checkout");
+                        }
+                        state.lock().unwrap().status = format!("Remove failed: {detail}");
                     }
                 }
             }
+            continue;
+        }
+        if entry.source == Source::Directory && state.lock().unwrap().is_project(id.parse()?) {
             continue;
         }
         return Ok(Some(PickOutcome::Selected(entry)));
@@ -1473,15 +1627,23 @@ fn normalize(text: &str) -> String {
         })
         .collect()
 }
+fn native_program_icon(entry: &Entry) -> Option<crate::icons::Icon> {
+    let program = entry
+        .agent
+        .as_ref()
+        .map(|agent| agent.app.as_str())
+        .or(entry.program.as_deref())?;
+    crate::icons::icon(program).or_else(|| crate::icons::icon("shell"))
+}
+
 fn display_icon(
     icon: &str,
     source: Source,
-    program: Option<&str>,
+    entry: Option<&Entry>,
     options: &PickerOptions,
 ) -> String {
     if options.native_icons
-        && let Some(icon) = program
-            .and_then(|program| crate::icons::icon(program).or_else(|| crate::icons::icon("shell")))
+        && let Some(icon) = entry.and_then(native_program_icon)
     {
         return icon.placeholder();
     }
@@ -1559,15 +1721,7 @@ fn display(entry: &Entry, options: &PickerOptions) -> String {
             } else {
                 entry.source.glyph()
             });
-        text.push_str(&display_icon(
-            icon,
-            entry.source,
-            entry
-                .program
-                .as_deref()
-                .or_else(|| entry.agent.as_ref().map(|a| a.app.as_str())),
-            options,
-        ));
+        text.push_str(&display_icon(icon, entry.source, Some(entry), options));
     }
     if options.worktree {
         text.push_str(&format!(
@@ -1576,13 +1730,21 @@ fn display(entry: &Entry, options: &PickerOptions) -> String {
             clean(&entry.path.display().to_string())
         ));
     } else {
-        if let Some(alias) = options.aliases.values().find(|a| a.target == entry.name) {
+        if matches!(entry.source, Source::Rex | Source::Config)
+            && entry.block_id().is_none()
+            && let Some(alias) = options.aliases.values().find(|a| a.target == entry.name)
+        {
             text.push_str(&format!("\x1b[2m[{}]\x1b[22m ", clean(&alias.alias)));
         }
         text.push_str(&match &entry.pane_title {
             Some(title) => display_title(title),
             None => clean(&entry.name),
         });
+        if entry.source == Source::Worktree {
+            text.push_str("  \x1b[2m(worktree)\x1b[22m");
+        } else if let Some(checkout) = &entry.checkout_name {
+            text.push_str(&format!("  \x1b[2m{}\x1b[22m", clean(checkout)));
+        }
         if let Some(agent) = &entry.agent {
             let status = match agent.state.as_str() {
                 "working" => "•••",
@@ -1595,7 +1757,7 @@ fn display(entry: &Entry, options: &PickerOptions) -> String {
                 text.push_str(&format!("  \x1b[2m[{status}]\x1b[22m"));
             }
         }
-        if entry.is_session() && entry.tabs.is_empty() {
+        if options.show_tabs && entry.is_session() && entry.tabs.is_empty() {
             for name in &entry.tab_names {
                 text.push_str(&format!(" [{}]", display_tab(name, options)));
             }
@@ -1779,20 +1941,24 @@ mod tests {
     fn late_row_results_cannot_restore_a_replaced_catalog_or_query() {
         let entry = Entry::new("alpha", "/project", Source::Directory);
         let state = Mutex::new(Catalog::new(PickerOptions::default(), vec![entry]));
-        let old_revision = state.lock().unwrap().revision;
         let old_rows = rows(&state, "alpha").unwrap();
         {
             let mut catalog = state.lock().unwrap();
+            let old_revision = catalog.revision;
             catalog.replace(Vec::new());
-            catalog.store_rows(old_revision, "alpha", old_rows.clone());
+            catalog.store_rows(old_revision, "alpha", old_rows.clone(), Some(42));
+            assert!(catalog.rendered_rows.is_none());
+            assert_eq!(catalog.preferred_match, None);
         }
         assert!(rows(&state, "alpha").unwrap().is_empty());
-        let current_revision = state.lock().unwrap().revision;
         rows(&state, "beta").unwrap();
-        state
-            .lock()
-            .unwrap()
-            .store_rows(current_revision, "alpha", old_rows);
+        {
+            let mut catalog = state.lock().unwrap();
+            let current_revision = catalog.revision;
+            catalog.store_rows(current_revision, "alpha", old_rows, Some(42));
+            assert_eq!(catalog.rendered_rows.as_ref().unwrap().0, "beta");
+            assert_eq!(catalog.preferred_match, None);
+        }
         assert!(rows(&state, "alpha").unwrap().is_empty());
     }
 
@@ -1865,6 +2031,8 @@ mod tests {
             show_icons: false,
             ..Default::default()
         };
+        assert_eq!(display(&entry, &options), "project");
+        options.show_tabs = true;
         options.aliases.insert(
             "p".into(),
             Alias {
@@ -1912,7 +2080,10 @@ mod tests {
             "agent_tab_indices": [1, 2]
         }))
         .unwrap();
-        let mut options = PickerOptions::default();
+        let mut options = PickerOptions {
+            show_tabs: true,
+            ..Default::default()
+        };
         assert_eq!(
             strip_ansi_escapes::strip_str(display(&entry, &options)),
             "  project [  zsh ~/Projects/rexue] [  Shell Agent] [  Fix picker]"
@@ -2142,6 +2313,18 @@ mod tests {
         assert!(
             display(&entry, &options)
                 .starts_with(&crate::icons::icon("shell").unwrap().placeholder())
+        );
+        entry.program = Some("node".into());
+        entry.agent = Some(crate::model::Agent {
+            app: "antigravity".into(),
+            state: "running".into(),
+            session_name: "project".into(),
+            window_id: "window:tab".into(),
+            block_id: "block:pane".into(),
+        });
+        assert!(
+            display(&entry, &options)
+                .starts_with(&crate::icons::icon("agy").unwrap().placeholder())
         );
         options.show_icons = false;
         assert_eq!(display(&entry, &options), "Claude in a custom tab title");
@@ -2406,6 +2589,26 @@ mod tests {
         assert!(!rows(&state, "").unwrap().contains(&b'\n'));
     }
 
+    fn tree_rows(state: &Mutex<Catalog>, query: &str) -> Vec<(u64, String)> {
+        String::from_utf8(rows(state, query).unwrap())
+            .unwrap()
+            .split_terminator('\0')
+            .map(|row| {
+                let mut fields = row.splitn(3, '\t');
+                let id = fields.next().unwrap().parse().unwrap();
+                let display = strip_ansi_escapes::strip_str(fields.nth(1).unwrap());
+                (id, display)
+            })
+            .collect()
+    }
+
+    fn tree_row_ids(state: &Mutex<Catalog>, query: &str) -> Vec<u64> {
+        tree_rows(state, query)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     #[test]
     fn session_tree_keeps_tab_and_pane_order_identity_and_search_context() {
         let session: Entry = serde_json::from_value(serde_json::json!({
@@ -2430,6 +2633,7 @@ mod tests {
             },
             vec![agent, session.clone()],
         ));
+        let ids = state.lock().unwrap().entries.clone();
         let text = String::from_utf8(rows(&state, "").unwrap()).unwrap();
         let fields: Vec<_> = text
             .split('\0')
@@ -2441,12 +2645,16 @@ mod tests {
             .iter()
             .map(|row| strip_ansi_escapes::strip_str(row[2]))
             .collect();
-        assert_eq!(visible[0], "  project");
-        assert_eq!(visible[1], "├──   Shell cwd");
-        assert!(visible[2].starts_with("│   └── "));
-        assert_eq!(visible[3], "└──   Agents task");
-        assert_eq!(visible[4], "    └── 󰚩  Own task  [•••]");
-        assert_eq!(visible[2], "│   └──   zsh cwd");
+        assert_eq!(
+            visible,
+            [
+                "▾   project",
+                "├── ▾   Shell cwd",
+                "│   └──   zsh cwd",
+                "└── ▾   Agents task",
+                "    └── 󰚩  Own task  [•••]",
+            ]
+        );
         for (row, expected) in fields.iter().zip([
             "session:full",
             "window:first",
@@ -2456,7 +2664,6 @@ mod tests {
         ]) {
             assert_eq!(target(&state, Some(row[0])).unwrap().target(), expected);
         }
-        let ids = state.lock().unwrap().entries.clone();
         let mut renamed = serde_json::to_value(session).unwrap();
         renamed["tabs"][0]["name"] = "Renamed".into();
         state
@@ -2464,13 +2671,19 @@ mod tests {
             .unwrap()
             .replace(vec![serde_json::from_value(renamed).unwrap()]);
         assert_eq!(state.lock().unwrap().entries, ids);
+        assert_eq!(
+            tree_rows(&state, "working"),
+            [
+                (ids[0], "▾   project".into()),
+                (ids[3], "└── ▾   Agents task".into()),
+                (ids[4], "    └── 󰚩  Own task  [•••]".into()),
+            ]
+        );
+        assert_eq!(state.lock().unwrap().preferred_match, Some(ids[4]));
         let filtered = String::from_utf8(rows(&state, "working").unwrap()).unwrap();
-        assert_eq!(filtered.split('\0').filter(|s| !s.is_empty()).count(), 1);
         assert!(!filtered.contains("block:agent")); // IDs stay behind the row protocol.
         assert!(filtered.contains("[working]"));
         assert!(filtered.contains("Own | task"));
-        let numbered = String::from_utf8(rows(&state, "#").unwrap()).unwrap();
-        assert!(strip_ansi_escapes::strip_str(numbered).contains("#4 └──   Agents task"));
     }
 
     #[test]
@@ -2498,6 +2711,7 @@ mod tests {
             },
             vec![agent, session.clone()],
         ));
+        let ids = state.lock().unwrap().entries.clone();
         let text = String::from_utf8(rows(&state, "").unwrap()).unwrap();
         let fields: Vec<_> = text
             .split('\0')
@@ -2511,7 +2725,7 @@ mod tests {
         assert_eq!(
             visible,
             [
-                "project",
+                "▾ project",
                 "├── Shell",
                 "├── Same title  [•••]",
                 "└── Same title  [Blocked]"
@@ -2527,13 +2741,12 @@ mod tests {
             assert_eq!(selected.target(), expected);
             assert_eq!(selected.window_id(), window);
         }
-        let ids = state.lock().unwrap().entries.clone();
         let old_revision = state.lock().unwrap().revision;
         state.lock().unwrap().toggle_agents();
         state
             .lock()
             .unwrap()
-            .store_rows(old_revision, "", text.clone().into_bytes());
+            .store_rows(old_revision, "", text.clone().into_bytes(), None);
         let filtered = String::from_utf8(rows(&state, "").unwrap()).unwrap();
         let agent_ids: Vec<_> = filtered
             .split('\0')
@@ -2567,16 +2780,362 @@ mod tests {
         session.tabs[1].name = "Renamed".into();
         state.lock().unwrap().replace(vec![session.clone()]);
         assert_eq!(state.lock().unwrap().entries, ids);
-        let filtered = String::from_utf8(rows(&state, "blocked").unwrap()).unwrap();
         assert_eq!(
-            filtered.split('\0').filter(|row| !row.is_empty()).count(),
-            1
+            tree_rows(&state, "blocked"),
+            [
+                (ids[0], "▾ project".into()),
+                (ids[3], "└── Same title  [Blocked]".into()),
+            ]
         );
-        assert!(filtered.starts_with(&format!("{}\t", ids[3])));
         session.tabs.clear();
         state.lock().unwrap().replace(vec![session]);
         assert_eq!(state.lock().unwrap().entries, [ids[0]]);
         assert!(target(&state, Some(&ids[3].to_string())).is_err());
+    }
+
+    #[test]
+    fn project_tree_groups_by_full_path_with_stable_ids_and_depth_first_order() {
+        let session = |name: &str, project: &str| {
+            let mut entry = Entry::new(name, "/checkout", Source::Rex);
+            entry.session_id = Some(format!("session:{name}"));
+            entry.project = Some(project.into());
+            entry
+        };
+        let first = session("First", "/left/shared");
+        let second = session("Second", "/right/shared");
+        let third = session("Third", "/left/shared");
+        let unknown = session("Unknown", "");
+        let state = Mutex::new(Catalog::new(
+            PickerOptions {
+                show_icons: false,
+                expand_all_on_start: false,
+                ..Default::default()
+            },
+            vec![
+                first.clone(),
+                second.clone(),
+                third.clone(),
+                unknown.clone(),
+            ],
+        ));
+        let [
+            left,
+            first_id,
+            third_id,
+            right,
+            second_id,
+            other,
+            unknown_id,
+        ] = state.lock().unwrap().entries.clone().try_into().unwrap();
+        for (id, path) in [
+            (left, "/left/shared"),
+            (right, "/right/shared"),
+            (other, ""),
+        ] {
+            assert_ne!(id & PROJECT_ID, 0);
+            assert_eq!(
+                target(&state, Some(&id.to_string())).unwrap().path,
+                Path::new(path)
+            );
+        }
+        for id in [first_id, third_id, second_id, unknown_id] {
+            assert_eq!(id & PROJECT_ID, 0);
+        }
+        assert_eq!(
+            tree_rows(&state, ""),
+            [
+                (left, "▸ /left/shared".into()),
+                (right, "▸ /right/shared".into()),
+                (other, "▸ Other sessions".into()),
+            ]
+        );
+        assert_eq!(tree_row_ids(&state, "'/right/shared"), [right]);
+        {
+            let mut catalog = state.lock().unwrap();
+            catalog.expanded.extend([left, right, other]);
+            catalog.replace(vec![second.clone(), third, unknown, first]);
+        }
+        assert_eq!(
+            tree_rows(&state, ""),
+            [
+                (right, "▾ /right/shared".into()),
+                (second_id, "└── Second".into()),
+                (left, "▾ /left/shared".into()),
+                (third_id, "├── Third".into()),
+                (first_id, "└── First".into()),
+                (other, "▾ Other sessions".into()),
+                (unknown_id, "└── Unknown".into()),
+            ]
+        );
+        state.lock().unwrap().replace(vec![second]);
+        assert_eq!(
+            tree_rows(&state, ""),
+            [
+                (right, "▾ /right/shared".into()),
+                (second_id, "└── Second".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_search_overrides_are_query_local_and_prefer_the_first_visible_fzf_match() {
+        let session: Entry = serde_json::from_value(serde_json::json!({
+            "name": "Workspace", "project": "/repos/demo", "path": "/checkouts/run",
+            "checkout_name": "feature/topic", "source": "rex", "session_id": "session:full",
+            "tabs": [
+                {"name": "Earlier", "window_id": "window:earlier", "panes": [
+                    {"name": "xneedlex", "source": "rex", "session_id": "session:full", "window_id": "window:earlier", "block_id": "block:earlier"}
+                ]},
+                {"name": "Best", "window_id": "window:best", "panes": [
+                    {"name": "needle", "source": "rex", "session_id": "session:full", "window_id": "window:best", "block_id": "block:best"}
+                ]},
+                {"name": "Other", "window_id": "window:other", "panes": [
+                    {"name": "unused", "source": "rex", "session_id": "session:full", "window_id": "window:other", "block_id": "block:other"}
+                ]}
+            ]
+        })).unwrap();
+        let state = Mutex::new(Catalog::new(
+            PickerOptions {
+                show_icons: false,
+                show_tabs: true,
+                expand_all_on_start: false,
+                ..Default::default()
+            },
+            vec![session],
+        ));
+        let [
+            project,
+            session,
+            earlier_tab,
+            earlier_pane,
+            best_tab,
+            best_pane,
+            other_tab,
+            other_pane,
+        ] = state.lock().unwrap().entries.clone().try_into().unwrap();
+        assert_eq!(tree_row_ids(&state, ""), [project]);
+        assert_eq!(
+            tree_rows(&state, "'feature/topic"),
+            [
+                (project, "▾ /repos/demo".into()),
+                (session, "└── ▸ Workspace  feature/topic".into()),
+            ]
+        );
+        assert_eq!(
+            tree_row_ids(&state, "needle"),
+            [
+                project,
+                session,
+                earlier_tab,
+                earlier_pane,
+                best_tab,
+                best_pane,
+            ]
+        );
+        assert_eq!(state.lock().unwrap().preferred_match, Some(best_pane));
+        {
+            let mut catalog = state.lock().unwrap();
+            catalog.expanded.insert(project);
+            catalog
+                .search_folds
+                .extend([(session, true), (best_tab, false)]);
+            catalog.invalidate_rows();
+        }
+        assert_eq!(
+            tree_row_ids(&state, "needle"),
+            [
+                project,
+                session,
+                earlier_tab,
+                earlier_pane,
+                best_tab,
+                other_tab,
+            ]
+        );
+        assert_eq!(state.lock().unwrap().preferred_match, Some(earlier_pane));
+        {
+            let mut catalog = state.lock().unwrap();
+            catalog.search_folds.insert(session, false);
+            catalog.invalidate_rows();
+        }
+        assert_eq!(tree_row_ids(&state, "needle"), [project, session]);
+        assert_eq!(state.lock().unwrap().preferred_match, None);
+        assert_eq!(
+            tree_row_ids(&state, "unused"),
+            [project, session, other_tab, other_pane]
+        );
+        assert!(state.lock().unwrap().search_folds.is_empty());
+        {
+            let mut catalog = state.lock().unwrap();
+            catalog.search_folds.insert(session, false);
+            catalog.invalidate_rows();
+        }
+        assert_eq!(
+            tree_rows(&state, ""),
+            [
+                (project, "▾ /repos/demo".into()),
+                (session, "└── ▸ Workspace  feature/topic".into()),
+            ]
+        );
+        let catalog = state.lock().unwrap();
+        assert!(catalog.search_folds.is_empty());
+        assert_eq!(catalog.preferred_match, None);
+    }
+
+    #[test]
+    fn tree_refresh_keeps_surviving_folds_and_removal_retires_empty_projects() {
+        let first: Entry = serde_json::from_value(serde_json::json!({
+            "name": "First", "project": "/repos/demo", "source": "rex", "session_id": "session:first",
+            "tabs": [{"name": "Shell", "window_id": "window:first", "panes": [
+                {"name": "Pane", "source": "rex", "session_id": "session:first", "window_id": "window:first", "block_id": "block:first"}
+            ]}]
+        })).unwrap();
+        let mut second = Entry::new("Second", "/checkouts/second", Source::Rex);
+        second.session_id = Some("session:second".into());
+        second.project = first.project.clone();
+        let state = Mutex::new(Catalog::new(
+            PickerOptions {
+                show_tabs: true,
+                ..Default::default()
+            },
+            vec![first.clone(), second.clone()],
+        ));
+        let [project, first_id, tab, pane, second_id] =
+            state.lock().unwrap().entries.clone().try_into().unwrap();
+        assert_eq!(
+            tree_row_ids(&state, ""),
+            [project, first_id, tab, pane, second_id]
+        );
+        {
+            let mut catalog = state.lock().unwrap();
+            let focus = InitialFocus::Session {
+                id: "session:first".into(),
+                window_id: Some("window:first".into()),
+                block_id: Some("block:first".into()),
+            };
+            catalog.initial_focus = Some(focus);
+            assert_eq!(catalog.load_position(""), Some(1));
+            assert!(
+                catalog
+                    .tree_action("collapse", "", Some(&first_id.to_string()))
+                    .starts_with("reload(")
+            );
+        }
+        assert_eq!(tree_row_ids(&state, "Pane"), [project, first_id, tab, pane]);
+        {
+            let mut catalog = state.lock().unwrap();
+            catalog.search_folds.insert(tab, false);
+            catalog.invalidate_rows();
+        }
+        assert_eq!(tree_row_ids(&state, "Pane"), [project, first_id, tab]);
+        let mut renamed = first.clone();
+        renamed.name = "Renamed".into();
+        let remaining = second.clone();
+        let fetch: Fetch = Arc::new(Mutex::new(Box::new(move || {
+            Ok(vec![remaining.clone(), renamed.clone()])
+        })));
+        refresh(&state, &fetch);
+        assert_eq!(tree_row_ids(&state, "Pane"), [project, first_id, tab]);
+        assert_eq!(
+            target(&state, Some(&first_id.to_string())).unwrap().name,
+            "Renamed"
+        );
+        assert_eq!(tree_row_ids(&state, ""), [project, second_id, first_id]);
+
+        rows(&state, "Pane").unwrap();
+        {
+            let mut catalog = state.lock().unwrap();
+            catalog.search_folds.insert(tab, false);
+            catalog.removed(&first);
+            assert_eq!(catalog.expanded, BTreeSet::from([project]));
+            assert!(catalog.search_folds.is_empty());
+        }
+        assert!(tree_row_ids(&state, "Pane").is_empty());
+        assert_eq!(tree_row_ids(&state, ""), [project, second_id]);
+        for id in [first_id, tab, pane] {
+            assert!(target(&state, Some(&id.to_string())).is_err());
+        }
+        state.lock().unwrap().removed(&second);
+        assert!(tree_row_ids(&state, "").is_empty());
+        assert!(target(&state, Some(&project.to_string())).is_err());
+    }
+
+    #[test]
+    fn tree_aliases_are_flat_and_numbering_prefers_actual_non_project_rows() {
+        let live: Entry = serde_json::from_value(serde_json::json!({
+            "name": "Live", "project": "/repos/Needle", "source": "rex", "session_id": "session:live",
+            "tabs": [{"name": "Needle tab", "window_id": "window:live", "panes": [
+                {"name": "Needle pane", "pane_title": "needle-marker", "source": "rex", "session_id": "session:live", "window_id": "window:live", "block_id": "block:live"}
+            ]}]
+        })).unwrap();
+        let mut directory = Entry::new("Live", "/directory", Source::Directory);
+        directory.project = live.project.clone();
+        let mut worktree = Entry::new("Live", "/unopened", Source::Worktree);
+        worktree.project = live.project.clone();
+        let options = PickerOptions {
+            show_icons: false,
+            show_tabs: true,
+            aliases: [
+                ("live", "Live"),
+                ("project", "Needle"),
+                ("tab", "Needle tab"),
+                ("pane", "Needle pane"),
+            ]
+            .into_iter()
+            .map(|(alias, target)| {
+                (
+                    alias.into(),
+                    Alias {
+                        alias: alias.into(),
+                        target: target.into(),
+                        auto_connect: false,
+                    },
+                )
+            })
+            .collect(),
+            ..Default::default()
+        };
+        let state = Mutex::new(Catalog::new(options, vec![directory, worktree, live]));
+        let [project, directory, worktree, live, tab, pane] =
+            state.lock().unwrap().entries.clone().try_into().unwrap();
+        assert_eq!(tree_rows(&state, "/"), [(live, "[live] Live".into())]);
+        assert_eq!(tree_rows(&state, "live"), [(live, "[live] Live".into())]);
+        assert_eq!(state.lock().unwrap().preferred_match, None);
+        assert_eq!(
+            tree_rows(&state, "#'needle-marker"),
+            [
+                (project, "▾ /repos/Needle".into()),
+                (live, "└── ▾ [live] Live".into()),
+                (tab, "    └── ▾ Needle tab".into()),
+                (pane, "#1         └── needle-marker".into()),
+            ]
+        );
+        assert_eq!(state.lock().unwrap().preferred_match, Some(pane));
+        let numbered = rows(&state, "#'needle-marker").unwrap();
+        assert_eq!(numbered_position(&numbered, 1), Some(4));
+        assert_eq!(numbered_position(&numbered, 2), None);
+        assert_eq!(
+            tree_rows(&state, "#'Needle"),
+            [
+                (project, "▾ /repos/Needle".into()),
+                (live, "└── ▾ [live] Live".into()),
+                (tab, "#1     └── ▾ Needle tab".into()),
+                (pane, "#2         └── needle-marker".into()),
+            ]
+        );
+        assert_eq!(state.lock().unwrap().preferred_match, Some(tab));
+        assert_eq!(
+            tree_rows(&state, "#"),
+            [
+                (project, "▾ /repos/Needle".into()),
+                (directory, "#1 ├── Live".into()),
+                (worktree, "#2 ├── Live  (worktree)".into()),
+                (live, "#3 └── ▾ [live] Live".into()),
+                (tab, "#4     └── ▾ Needle tab".into()),
+                (pane, "#5         └── needle-marker".into()),
+            ]
+        );
+        assert_eq!(state.lock().unwrap().preferred_match, Some(directory));
     }
 
     #[test]

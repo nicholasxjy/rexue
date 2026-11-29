@@ -13,6 +13,8 @@ pub(crate) const DEFAULT_BINDINGS: &[(&str, &[&str])] = &[
     ("half_page_down", &["ctrl-d"]),
     ("toggle_preview", &["ctrl-o"]),
     ("toggle_agents", &["@"]),
+    ("expand", &["ctrl-alt-l"]),
+    ("collapse", &["ctrl-alt-h"]),
     ("rename", &["ctrl-r"]),
     ("remove", &["ctrl-x"]),
     ("refresh", &["ctrl-r"]),
@@ -35,14 +37,24 @@ pub(crate) const DEFAULT_BINDINGS: &[(&str, &[&str])] = &[
     ),
 ];
 
+// fzf has no Ctrl+Shift+letter events. The relay sends Alt plus a reserved
+// Unicode noncharacter so ordinary shortcuts and query text stay independent.
+pub(crate) const SHIFTED_CONTROLS: [(&str, char, char); 2] = [
+    ("ctrl-shift-h", 'h', '\u{fdd0}'),
+    ("ctrl-shift-l", 'l', '\u{fdd1}'),
+];
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "BTreeMap<String, Vec<String>>")]
-pub struct Keybindings(BTreeMap<String, Vec<String>>);
+pub struct Keybindings {
+    actions: BTreeMap<String, Vec<String>>,
+    bind_ctrl_alt_h_as_backspace: bool,
+}
 
 impl Default for Keybindings {
     fn default() -> Self {
-        Self(
-            DEFAULT_BINDINGS
+        Self {
+            actions: DEFAULT_BINDINGS
                 .iter()
                 .map(|(action, keys)| {
                     (
@@ -51,7 +63,8 @@ impl Default for Keybindings {
                     )
                 })
                 .collect(),
-        )
+            bind_ctrl_alt_h_as_backspace: false,
+        }
     }
 }
 
@@ -61,7 +74,7 @@ impl TryFrom<BTreeMap<String, Vec<String>>> for Keybindings {
     fn try_from(overrides: BTreeMap<String, Vec<String>>) -> Result<Self> {
         let mut bindings = Self::default();
         for (action, keys) in overrides {
-            let Some(slot) = bindings.0.get_mut(&action) else {
+            let Some(slot) = bindings.actions.get_mut(&action) else {
                 bail!("unknown keybinding action {action:?}");
             };
             *slot = keys
@@ -95,7 +108,7 @@ impl TryFrom<BTreeMap<String, Vec<String>>> for Keybindings {
 
 impl Keybindings {
     pub fn keys(&self, action: &str) -> &[String] {
-        &self.0[action]
+        &self.actions[action]
     }
 
     pub(crate) fn picker_actions(worktree: bool) -> Vec<&'static str> {
@@ -112,7 +125,7 @@ impl Keybindings {
         if worktree {
             actions.extend(["refresh", "create_worktree"]);
         } else {
-            actions.extend(["rename", "toggle_agents"]);
+            actions.extend(["rename", "toggle_agents", "expand", "collapse"]);
             actions.extend(
                 DEFAULT_BINDINGS
                     .iter()
@@ -134,6 +147,24 @@ impl Keybindings {
         ]
     }
 
+    pub(crate) fn set_fzf_version(&mut self, version: (u32, u32)) {
+        // fzf 0.66 decodes Esc + Ctrl-H as ctrl-alt-backspace but binds ctrl-alt-h to a different event.
+        self.bind_ctrl_alt_h_as_backspace = version == (0, 66);
+    }
+
+    fn fzf_binding(&self, key: &str, action: &str) -> String {
+        if let Some((_, _, proxy)) = SHIFTED_CONTROLS.iter().find(|(name, _, _)| *name == key) {
+            format!("--bind=alt-{proxy}:{action}")
+        } else {
+            let key = if self.bind_ctrl_alt_h_as_backspace && key == "ctrl-alt-h" {
+                "ctrl-alt-backspace"
+            } else {
+                key
+            };
+            format!("--bind={key}:{action}")
+        }
+    }
+
     // Remove the managed default actions before applying the complete resolved map.
     // Printable keys return to text entry when their shortcut is removed.
     pub(crate) fn reset(&self, command: &mut Command, actions: &[&str]) {
@@ -147,14 +178,14 @@ impl Keybindings {
                 } else {
                     "ignore".into()
                 };
-                command.arg(format!("--bind={key}:{action}"));
+                command.arg(self.fzf_binding(key, &action));
             }
         }
     }
 
     pub(crate) fn bind(&self, command: &mut Command, action: &str, fzf_action: &str) {
         for key in self.keys(action) {
-            command.arg(format!("--bind={key}:{fzf_action}"));
+            command.arg(self.fzf_binding(key, fzf_action));
         }
     }
 
@@ -186,8 +217,9 @@ fn canonical_key(key: &str) -> Option<String> {
         "return" | "ctrl-m" => "enter",
         "ctrl-i" => "tab",
         "shift-tab" => "btab",
-        "bs" | "bspace" | "ctrl-h" => "backspace",
-        "alt-bs" | "alt-bspace" | "ctrl-alt-h" => "alt-backspace",
+        "bs" | "bspace" => "backspace",
+        "alt-bs" | "alt-bspace" => "alt-backspace",
+        "ctrl-alt-backspace" => "ctrl-alt-h",
         "ctrl-bs" | "ctrl-bspace" => "ctrl-backspace",
         "del" => "delete",
         "pgup" => "page-up",
@@ -196,6 +228,9 @@ fn canonical_key(key: &str) -> Option<String> {
         "ctrl-_" => "ctrl-/",
         _ => key,
     };
+    if SHIFTED_CONTROLS.iter().any(|(name, _, _)| *name == key) {
+        return Some(key.to_owned());
+    }
     let literal = |value: &str| {
         value.chars().count() == 1
             && value
@@ -261,13 +296,40 @@ fn canonical_key(key: &str) -> Option<String> {
         },
         |base| (base.len() == 1 && base.as_bytes()[0].is_ascii_lowercase()) || base == "backspace",
     );
-    let alt = key
-        .strip_prefix("alt-")
-        .is_some_and(|base| literal(base) || ["enter", "space", "backspace"].contains(&base));
+    let alt = key.strip_prefix("alt-").is_some_and(|base| {
+        (literal(base)
+            && !SHIFTED_CONTROLS
+                .iter()
+                .any(|(_, _, proxy)| base.starts_with(*proxy)))
+            || ["enter", "space", "backspace"].contains(&base)
+    });
     let function = key
         .strip_prefix('f')
         .and_then(|number| number.parse::<u8>().ok())
         .is_some_and(|number| (1..=12).contains(&number) && key == format!("f{number}"));
     (literal(key) || named.contains(&key) || modified_navigation || control || alt || function)
         .then(|| key.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_alt_h_binds_the_event_reported_by_each_fzf_version() {
+        let mut bindings = Keybindings::default();
+        for (minor, key) in [
+            (63, "ctrl-alt-h"),
+            (66, "ctrl-alt-backspace"),
+            (67, "ctrl-alt-h"),
+        ] {
+            bindings.set_fzf_version((0, minor));
+            let mut command = Command::new("fzf");
+            bindings.bind(&mut command, "collapse", "ignore");
+            assert_eq!(
+                command.get_args().next().unwrap(),
+                format!("--bind={key}:ignore").as_str()
+            );
+        }
+    }
 }

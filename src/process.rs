@@ -11,7 +11,15 @@ use wait_timeout::ChildExt;
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 
 pub fn output(command: &mut Command, timeout: Duration) -> Result<Output> {
-    Capture::start(command, timeout, false)?.finish(None)
+    Capture::start(command, timeout, false)?.finish(None, None)
+}
+
+pub(crate) fn output_allowing_exit(
+    command: &mut Command,
+    timeout: Duration,
+    exit: i32,
+) -> Result<Output> {
+    Capture::start(command, timeout, false)?.finish(None, Some(exit))
 }
 
 struct Capture {
@@ -86,7 +94,7 @@ impl Capture {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
-    fn finish(mut self, reply: Option<Vec<u8>>) -> Result<Output> {
+    fn finish(mut self, reply: Option<Vec<u8>>, allowed_exit: Option<i32>) -> Result<Output> {
         if let Some(reply) = reply {
             let mut stdin = self
                 .child
@@ -135,7 +143,12 @@ impl Capture {
             stderr,
         };
         self.child.take();
-        if !result.status.success() {
+        if !result.status.success()
+            && result
+                .status
+                .code()
+                .is_none_or(|code| Some(code) != allowed_exit)
+        {
             let message = String::from_utf8_lossy(&result.stderr);
             bail!(
                 "{} failed (exit {}): {}",
@@ -166,7 +179,7 @@ impl Exchange {
             .recv_timeout(capture.left())
             .with_context(|| format!("{} handshake timed out", capture.label))??;
         if prelude.is_empty() {
-            capture.finish(None)?;
+            capture.finish(None, None)?;
             bail!("process exited without a handshake");
         }
         if prelude.len() > MAX_OUTPUT {
@@ -176,42 +189,37 @@ impl Exchange {
     }
 
     pub fn finish(self, reply: Vec<u8>) -> Result<Output> {
-        self.0.finish(Some(reply))
+        self.0.finish(Some(reply), None)
     }
 }
-/// Run a Worktrunk mutation with its native hook/approval UI on the terminal.
-/// stdout stays machine-readable; a file avoids blocking hooks on a full pipe.
-/// No --yes/--no-hooks flags are inserted and stdin is inherited deliberately.
-pub fn interactive_text(command: &mut Command) -> Result<String> {
-    use std::io::{Seek, SeekFrom};
-    let mut stdout = tempfile::tempfile()?;
+
+/// Keep hook input on the terminal and route both output streams to diagnostics.
+pub(crate) fn terminal(command: &mut Command) -> Result<()> {
+    use std::os::fd::AsFd;
+
+    let label = format!("{:?}", command.get_program());
+    let diagnostics = std::io::stderr().as_fd().try_clone_to_owned()?;
     let mut child = command
         .stdin(Stdio::inherit())
+        .stdout(Stdio::from(diagnostics))
         .stderr(Stdio::inherit())
-        .stdout(Stdio::from(stdout.try_clone()?))
         .spawn()
-        .context("could not start Worktrunk; is wt installed and on PATH?")?;
+        .with_context(|| format!("could not start {label}; is it installed and on PATH?"))?;
     let status = match child.wait_timeout(Duration::from_secs(15 * 60))? {
         Some(status) => status,
         None => {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("Worktrunk timed out after 15 minutes");
+            bail!("{label} timed out after 15 minutes");
         }
     };
     if !status.success() {
         bail!(
-            "Worktrunk failed (exit {}); see diagnostics on stderr",
+            "{label} failed (exit {}); see diagnostics on stderr",
             status.code().unwrap_or(130)
         );
     }
-    if stdout.metadata()?.len() > MAX_OUTPUT as u64 {
-        bail!("Worktrunk output exceeded {} MiB", MAX_OUTPUT / 1024 / 1024);
-    }
-    stdout.seek(SeekFrom::Start(0))?;
-    let mut text = String::new();
-    stdout.read_to_string(&mut text)?;
-    Ok(text)
+    Ok(())
 }
 
 fn kill_group(pid: u32, child: &mut std::process::Child) {

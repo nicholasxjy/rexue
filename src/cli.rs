@@ -4,7 +4,7 @@ use crate::{
     model::{Entry, Source},
     picker,
     session::{ConnectOptions, ListOptions, Manager},
-    worktree::{RemoveOptions, Selection, Worktrees},
+    worktree::{RemoveOptions, Selection, Worktrees, checkout_target},
 };
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, builder::TypedValueParser};
@@ -68,7 +68,7 @@ pub enum Commands {
     /// Switch this Rex client to its previous session.
     #[command(alias = "L")]
     Last,
-    /// Manage branch worktrees with Worktrunk and connect their Rex sessions.
+    /// Manage Git worktrees and connect their Rex sessions.
     #[command(alias = "wt")]
     Worktree {
         #[command(subcommand)]
@@ -205,9 +205,10 @@ impl RepoArgs {
 }
 #[derive(Debug, Subcommand)]
 pub enum WorktreeCommand {
-    /// Create a branch and worktree using Worktrunk configuration (no Rex session).
+    /// Create a new branch and worktree under .worktrees/ without opening Rex.
     Create {
         branch: String,
+        /// Start the branch at this revision (defaults to the selected checkout’s HEAD).
         #[arg(short = 'b', long)]
         base: Option<String>,
         #[command(flatten)]
@@ -251,16 +252,19 @@ pub enum WorktreeCommand {
         #[arg(short = 'q', long)]
         query: Option<String>,
     },
-    /// Remove a worktree using Worktrunk protections and close its Rex sessions.
+    /// Remove a worktree and close its Rex sessions. Keeps the branch by default.
     #[command(aliases=["rm","r"])]
     Remove {
         target: String,
         #[command(flatten)]
         repo: RepoArgs,
+        /// Permit removal of a worktree with uncommitted changes.
         #[arg(long, action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_parser = parse_bool, default_value_t = false)]
         force: bool,
+        /// Also delete the local branch, including unmerged commits.
         #[arg(short = 'D', long, conflicts_with = "no_delete_branch", action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_parser = parse_bool, default_value_t = false)]
         force_delete: bool,
+        /// Keep the local branch (the default).
         #[arg(long, action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_parser = parse_bool, default_value_t = false)]
         no_delete_branch: bool,
         #[arg(long, action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_parser = parse_bool, default_value_t = false)]
@@ -369,7 +373,7 @@ fn pick_session(manager: Manager, args: PickerArgs, detach: bool) -> Result<()> 
                 .context()
                 .ok()
                 .and_then(|context| context["block_id"].as_str().map(str::to_owned));
-            fetch.list(&ListOptions {
+            fetch.picker_entries(&ListOptions {
                 picker_block,
                 ..opts.clone()
             })
@@ -471,6 +475,11 @@ fn picker_options_for(
                 .iter()
                 .filter_map(|wildcard| wildcard.icon.as_deref()),
         )
+        .chain(
+            cfg.worktree
+                .iter()
+                .filter_map(|worktree| worktree.icon.as_deref()),
+        )
         .chain(cfg.icons.values().map(|source| source.icon.as_str()))
         .map(|icon| {
             unicode_width::UnicodeWidthStr::width(
@@ -483,6 +492,7 @@ fn picker_options_for(
     Ok(picker::PickerOptions {
         show_icons: args.icons.unwrap_or(cfg.tui.show_icons),
         show_tabs: cfg.tui.show_tabs,
+        expand_all_on_start: cfg.tui.expand_all_on_start,
         separator_aware: args.separator_aware.unwrap_or(cfg.separator_aware),
         prompt: args
             .prompt
@@ -679,7 +689,7 @@ fn worktree_command(manager: Manager, command: WorktreeCommand, detach: bool) ->
                 worktrees.prepare(&selection, &target, false, None)?
             } else {
                 let current = worktrees.current(&selection)?;
-                worktrees.prepare(&selection, &current.path.to_string_lossy(), false, None)?
+                worktrees.prepare(&selection, checkout_target(&current.path)?, false, None)?
             };
             let c = manager.connect_path(
                 &prepared.path,
@@ -718,9 +728,11 @@ fn worktree_command(manager: Manager, command: WorktreeCommand, detach: bool) ->
                     no_delete_branch,
                 },
             )?;
-            if json {
-                out(&serde_json::to_string_pretty(&result)?)?;
-            }
+            let output = if json {
+                out(&serde_json::to_string_pretty(&result)?)
+            } else {
+                Ok(())
+            };
             if let Some(removal) = removal {
                 manager.complete_worktree_removal(
                     removal,
@@ -729,6 +741,10 @@ fn worktree_command(manager: Manager, command: WorktreeCommand, detach: bool) ->
                         ..Default::default()
                     },
                 )?;
+            }
+            output?;
+            if let Some(error) = result[0]["error"].as_str() {
+                bail!("worktree removed: {error}");
             }
         }
         WorktreeCommand::Picker {
@@ -760,7 +776,7 @@ fn worktree_command(manager: Manager, command: WorktreeCommand, detach: bool) ->
                     Ok(Worktrees::new(&fetch_cfg)
                         .list(&fetch_selection)?
                         .iter()
-                        .map(|e| e.entry())
+                        .map(|worktree| worktree.entry())
                         .collect())
                 },
                 move |e| preview.preview(e),
@@ -787,7 +803,7 @@ fn worktree_command(manager: Manager, command: WorktreeCommand, detach: bool) ->
                 let path = match outcome {
                     picker::PickOutcome::Selected(entry) => {
                         worktrees
-                            .prepare(&selection, &entry.path.to_string_lossy(), false, None)?
+                            .prepare(&selection, checkout_target(&entry.path)?, false, None)?
                             .path
                     }
                     picker::PickOutcome::Created(entry) => entry.path,

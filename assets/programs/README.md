@@ -9,3 +9,13 @@ swift scripts/extract_rex_icons.swift '/Applications/Rex Beta.app/Contents/Resou
 ```
 
 The exporter reads the enclosing Rex app bundle for the default terminal icon as well as the program icon bundle. Keep the sorted inventory in `src/icons.rs` in sync when Rex adds or removes assets. Unit tests check PNG dimensions, names and terminal placeholder width.
+
+## Agent artwork
+
+The refresh command above writes Rex artwork to `assets/programs/`, including its native `antigravity.png`. The agent picker artwork lives in `assets/agents/` outside that refresh directory.
+
+- `assets/agents/aider.png` uses the 48×48 frame of the official Aider website favicon (Apache-2.0). Rexue converted it from ICO to PNG with identical pixels. [Pinned Aider favicon](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/aider/website/assets/icons/favicon.ico) · [Aider license](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/LICENSE.txt)
+- `assets/agents/antigravity.png` uses LobeHub's multicolor Antigravity mark (MIT). [Pinned siu-project SVG](https://github.com/nicholasxjy/siu-project/blob/634ae5d5422784fa9d649ee75115910af9b78136/resources/agents/antigravity.svg) · [LobeHub source SVG](https://github.com/lobehub/lobe-icons/blob/ea434b96e75813517b377825e01c0df61dee8836/packages/static-svg/icons/antigravity-color.svg)
+- `assets/agents/claude-code.png` uses LobeHub's Claude Code mascot (MIT). [Pinned siu-project SVG](https://github.com/nicholasxjy/siu-project/blob/634ae5d5422784fa9d649ee75115910af9b78136/resources/agents/claudecode.svg) · [LobeHub source SVG](https://github.com/lobehub/lobe-icons/blob/ea434b96e75813517b377825e01c0df61dee8836/packages/static-svg/icons/claudecode-color.svg)
+
+The two LobeHub marks were rasterized with `rsvg-convert` and centered at up to 40×40 on 48×48 light neutral tiles (`#f9f9f9`) with 7px corner radii. [LobeHub license](https://github.com/lobehub/lobe-icons/blob/ea434b96e75813517b377825e01c0df61dee8836/LICENSE) · [Bundled third-party license texts](../../THIRD_PARTY_LICENSES)

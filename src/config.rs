@@ -1,4 +1,4 @@
-//! Configuration for Rex sessions and Worktrunk repositories.
+//! Configuration for Rex sessions and Git repositories.
 use crate::keybindings::{DEFAULT_BINDINGS, Keybindings};
 use crate::model::{Entry, Source};
 use anyhow::{Context, Result, bail};
@@ -117,7 +117,7 @@ fn nonempty(value: Option<&String>) -> Option<&String> {
     value.filter(|value| !value.is_empty())
 }
 
-/// Repository registration for the global picker. Worktrunk owns lifecycle config.
+/// Repository registration for the global picker.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorktreeConfig {
@@ -130,6 +130,7 @@ pub struct WorktreeConfig {
 pub struct TuiConfig {
     pub show_icons: bool,
     pub show_tabs: bool,
+    pub expand_all_on_start: bool,
     pub prompt: String,
     pub placeholder: String,
     pub pointer: String,
@@ -146,6 +147,7 @@ impl Default for TuiConfig {
         Self {
             show_icons: true,
             show_tabs: false,
+            expand_all_on_start: true,
             prompt: "> ".into(),
             placeholder: "Filter Sessions...".into(),
             pointer: "> ".into(),
@@ -680,6 +682,7 @@ fn check_unknown_keys(value: &mut toml::Value, kind: &str, strict: bool) -> Resu
         "tui" => &[
             "show_icons",
             "show_tabs",
+            "expand_all_on_start",
             "prompt",
             "placeholder",
             "pointer",
