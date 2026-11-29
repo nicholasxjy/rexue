@@ -130,7 +130,7 @@ pub struct WorktreeConfig {
 pub struct TuiConfig {
     pub show_icons: bool,
     pub show_tabs: bool,
-    pub expand_all_on_start: bool,
+    pub expand_all_on_start: Option<bool>,
     pub prompt: String,
     pub placeholder: String,
     pub pointer: String,
@@ -147,7 +147,7 @@ impl Default for TuiConfig {
         Self {
             show_icons: true,
             show_tabs: false,
-            expand_all_on_start: true,
+            expand_all_on_start: None,
             prompt: "> ".into(),
             placeholder: "Filter Sessions...".into(),
             pointer: "> ".into(),

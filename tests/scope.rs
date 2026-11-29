@@ -181,20 +181,21 @@ fn picker_tab_visibility_defaults_to_false_and_requires_a_boolean() {
 }
 
 #[test]
-fn picker_initial_expansion_defaults_to_true_and_requires_a_boolean() {
-    for text in [
-        "",
-        "strict_mode=true\n[tui]",
-        "strict_mode=true\n[tui]\nexpand_all_on_start=true",
+fn picker_initial_expansion_distinguishes_omitted_and_explicit_booleans() {
+    for (text, expected) in [
+        ("", None),
+        ("strict_mode=true\n[tui]", None),
+        (
+            "strict_mode=true\n[tui]\nexpand_all_on_start=true",
+            Some(true),
+        ),
+        (
+            "strict_mode=true\n[tui]\nexpand_all_on_start=false",
+            Some(false),
+        ),
     ] {
-        assert!(load(text).unwrap().tui.expand_all_on_start);
+        assert_eq!(load(text).unwrap().tui.expand_all_on_start, expected);
     }
-    assert!(
-        !load("strict_mode=true\n[tui]\nexpand_all_on_start=false")
-            .unwrap()
-            .tui
-            .expand_all_on_start
-    );
     for value in ["''", "'false'", "0", "[]"] {
         assert!(
             load(&format!("[tui]\nexpand_all_on_start={value}")).is_err(),
@@ -293,7 +294,7 @@ fn picker_keybindings_reject_invalid_keys_types_and_conflicts() {
 fn editable_configuration_example_loads_with_keybinding_defaults() {
     let cfg = load(include_str!("../examples/rexue.toml")).unwrap();
     assert!(!cfg.tui.show_tabs);
-    assert!(cfg.tui.expand_all_on_start);
+    assert_eq!(cfg.tui.expand_all_on_start, None);
     assert_eq!(cfg.tui.keybindings.keys("rename"), ["ctrl-r"]);
     assert_eq!(cfg.tui.keybindings.keys("toggle_agents"), ["@"]);
     assert_eq!(cfg.tui.keybindings.keys("expand"), ["ctrl-alt-l"]);

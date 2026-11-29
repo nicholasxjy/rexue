@@ -76,7 +76,7 @@ impl Catalog {
         };
         if self.agents_only
             || rendered_query != query
-            || (!self.is_project(id) && !self.parents.contains_key(&id))
+            || (!self.is_branch(id) && !self.parents.contains_key(&id))
         {
             return String::new();
         }
@@ -150,7 +150,7 @@ mod tests {
         let mut catalog = Catalog::new(
             PickerOptions {
                 show_tabs: true,
-                expand_all_on_start: false,
+                expand_all_on_start: Some(false),
                 ..Default::default()
             },
             vec![session],

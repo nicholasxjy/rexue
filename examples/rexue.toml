@@ -55,7 +55,9 @@ icon = ""
 # The bold green  current-item marker follows its text with two spaces, even when source icons are disabled.
 show_icons = true
 show_tabs = false # Set true to group panes under their tabs.
-expand_all_on_start = true # Set false to open the session tree fully collapsed.
+# Panes start folded, with one program icon per pane after the session title.
+# Set true to expand every branch or false to collapse every branch.
+# expand_all_on_start = true
 prompt = "> "
 placeholder = "Filter Sessions..."
 pointer = "> "

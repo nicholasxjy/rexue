@@ -45,7 +45,7 @@ pub enum InitialFocus {
 pub struct PickerOptions {
     pub show_icons: bool,
     pub show_tabs: bool,
-    pub expand_all_on_start: bool,
+    pub expand_all_on_start: Option<bool>,
     pub native_icons: bool,
     pub separator_aware: bool,
     pub prompt: String,
@@ -72,7 +72,7 @@ impl Default for PickerOptions {
         Self {
             show_icons: true,
             show_tabs: false,
-            expand_all_on_start: true,
+            expand_all_on_start: None,
             native_icons: false,
             separator_aware: false,
             prompt: "> ".into(),
@@ -178,8 +178,16 @@ impl Catalog {
             loaded_icons: BTreeSet::new(),
         };
         state.replace(entries);
-        if state.options.expand_all_on_start && !state.options.worktree {
-            state.expanded.clone_from(&state.branches);
+        if !state.options.worktree {
+            for (child, parent) in &state.parents {
+                if state
+                    .options
+                    .expand_all_on_start
+                    .unwrap_or_else(|| state.targets[child].block_id().is_none())
+                {
+                    state.expanded.insert(*parent);
+                }
+            }
         }
         state
     }
@@ -1700,46 +1708,56 @@ fn current_marker(text: &str, width: usize) -> String {
     format!("{text}\x1b[0m  {ICON}")
 }
 
+fn entry_icon(entry: &Entry, options: &PickerOptions) -> String {
+    let icon = entry
+        .icon
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            options
+                .glyphs
+                .get(entry.source.as_str())
+                .map(String::as_str)
+        })
+        .unwrap_or(if entry.is_session() {
+            ""
+        } else {
+            entry.source.glyph()
+        });
+    display_icon(icon, entry.source, Some(entry), options)
+}
+
 fn display(entry: &Entry, options: &PickerOptions) -> String {
     if entry.window_id().is_some() && entry.block_id().is_none() {
         return display_tab(&entry.name, options);
     }
     let mut text = String::new();
     if options.show_icons {
-        let icon = entry
-            .icon
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                options
-                    .glyphs
-                    .get(entry.source.as_str())
-                    .map(String::as_str)
-            })
-            .unwrap_or(if entry.is_session() {
-                ""
-            } else {
-                entry.source.glyph()
-            });
-        text.push_str(&display_icon(icon, entry.source, Some(entry), options));
+        text.push_str(&entry_icon(entry, options));
+    }
+    if !options.worktree
+        && matches!(entry.source, Source::Rex | Source::Config)
+        && entry.block_id().is_none()
+        && let Some(alias) = options.aliases.values().find(|a| a.target == entry.name)
+    {
+        text.push_str(&format!("\x1b[2m[{}]\x1b[22m ", clean(&alias.alias)));
+    }
+    text.push_str(&match &entry.pane_title {
+        Some(title) if !options.worktree => display_title(title),
+        _ => clean(&entry.name),
+    });
+    if options.show_icons {
+        for pane in entry.tabs.iter().flat_map(|tab| &tab.panes) {
+            text.push(' ');
+            text.push_str(entry_icon(pane, options).trim_end_matches(' '));
+        }
     }
     if options.worktree {
         text.push_str(&format!(
-            "{}  \x1b[2m{}\x1b[22m",
-            clean(&entry.name),
+            "  \x1b[2m{}\x1b[22m",
             clean(&entry.path.display().to_string())
         ));
     } else {
-        if matches!(entry.source, Source::Rex | Source::Config)
-            && entry.block_id().is_none()
-            && let Some(alias) = options.aliases.values().find(|a| a.target == entry.name)
-        {
-            text.push_str(&format!("\x1b[2m[{}]\x1b[22m ", clean(&alias.alias)));
-        }
-        text.push_str(&match &entry.pane_title {
-            Some(title) => display_title(title),
-            None => clean(&entry.name),
-        });
         if entry.source == Source::Worktree {
             text.push_str("  \x1b[2m(worktree)\x1b[22m");
         } else if let Some(checkout) = &entry.checkout_name {
@@ -2267,8 +2285,15 @@ mod tests {
 
     #[test]
     fn fuzzy_filter_keeps_native_image_placeholder_colors() {
-        let mut entry = Entry::new("needle", "/project", Source::Rex);
-        entry.program = Some("pi".into());
+        let entry: Entry = serde_json::from_value(serde_json::json!({
+            "name": "needle", "source": "rex", "session_id": "session:full", "checkout_name": "main",
+            "tabs": [{"name": "Editors", "window_id": "window:editors", "panes": [
+                {"name": "first", "source": "rex", "block_id": "block:one", "program": "nvim"},
+                {"name": "second", "source": "rex", "block_id": "block:two", "program": "nvim"}
+            ]}, {"name": "Tools", "window_id": "window:tools", "panes": [
+                {"name": "third", "source": "rex", "block_id": "block:three", "program": "pi"}
+            ]}]
+        })).unwrap();
         let state = Mutex::new(Catalog::new(
             PickerOptions {
                 native_icons: true,
@@ -2277,8 +2302,10 @@ mod tests {
             vec![entry],
         ));
         let text = String::from_utf8(rows(&state, "needle").unwrap()).unwrap();
-        assert!(text.contains(&crate::icons::icon("pi").unwrap().placeholder()));
-        assert!(text.starts_with("0\tneedle\t"));
+        let vim = crate::icons::icon("neovim").unwrap().placeholder();
+        let pi = crate::icons::icon("pi").unwrap().placeholder();
+        assert!(text.contains(&format!("needle {vim}{vim}{}  \x1b[2mmain", pi.trim_end())));
+        assert!(text.starts_with("0\tneedle main\t"));
     }
 
     #[test]
@@ -2629,6 +2656,7 @@ mod tests {
         let state = Mutex::new(Catalog::new(
             PickerOptions {
                 show_tabs: true,
+                expand_all_on_start: Some(true),
                 ..Default::default()
             },
             vec![agent, session.clone()],
@@ -2648,7 +2676,7 @@ mod tests {
         assert_eq!(
             visible,
             [
-                "▾   project",
+                "▾   project  󰚩",
                 "├── ▾   Shell cwd",
                 "│   └──   zsh cwd",
                 "└── ▾   Agents task",
@@ -2674,7 +2702,7 @@ mod tests {
         assert_eq!(
             tree_rows(&state, "working"),
             [
-                (ids[0], "▾   project".into()),
+                (ids[0], "▾   project  󰚩".into()),
                 (ids[3], "└── ▾   Agents task".into()),
                 (ids[4], "    └── 󰚩  Own task  [•••]".into()),
             ]
@@ -2712,6 +2740,14 @@ mod tests {
             vec![agent, session.clone()],
         ));
         let ids = state.lock().unwrap().entries.clone();
+        assert_eq!(tree_rows(&state, ""), [(ids[0], "▸ project".into())]);
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .tree_action("expand", "", Some(&ids[0].to_string()))
+                .starts_with("reload(")
+        );
         let text = String::from_utf8(rows(&state, "").unwrap()).unwrap();
         let fields: Vec<_> = text
             .split('\0')
@@ -2808,7 +2844,7 @@ mod tests {
         let state = Mutex::new(Catalog::new(
             PickerOptions {
                 show_icons: false,
-                expand_all_on_start: false,
+                expand_all_on_start: Some(false),
                 ..Default::default()
             },
             vec![
@@ -2898,7 +2934,7 @@ mod tests {
             PickerOptions {
                 show_icons: false,
                 show_tabs: true,
-                expand_all_on_start: false,
+                expand_all_on_start: Some(false),
                 ..Default::default()
             },
             vec![session],
@@ -3004,7 +3040,7 @@ mod tests {
             state.lock().unwrap().entries.clone().try_into().unwrap();
         assert_eq!(
             tree_row_ids(&state, ""),
-            [project, first_id, tab, pane, second_id]
+            [project, first_id, tab, second_id]
         );
         {
             let mut catalog = state.lock().unwrap();

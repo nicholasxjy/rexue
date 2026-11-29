@@ -204,6 +204,7 @@ else:
     print('unexpected fixture command: '+repr(a),file=sys.stderr);sys.exit(91)
 ''')
         config = 'strict_mode=true\n[tui]\nshow_tabs=true\npreview=true\npreview_min_width=50\n[[session]]\nname=' + json.dumps(name, ensure_ascii=False) + '\npath=' + json.dumps(str(root)) + '\nalias="Ä"\nalias_auto_connect=true\n'
+        expanded_config = config.replace('[tui]\n', '[tui]\nexpand_all_on_start=true\n', 1)
         cfg.write_text(config)
         base = ['--rex-bin', str(rex), '--detach', '-C', str(cfg)]
 
@@ -270,6 +271,7 @@ else:
 
         tree_arguments = ['picker', '--icons=false']
         tree_env = {'HOME': str(root.resolve()), 'REXUE_STATE_DIR': str(root/'tree-state')}
+        cfg.write_text(expanded_config)
         before = len((root/'rex-calls.jsonl').read_text().splitlines())
         text = run_case('project-tree-fold-enter-and-connect-tab', tree_arguments, project_navigation, env_extra=tree_env)
         assert re.search(r'session:first\r?\nREXUE_TTY_REPORT=', text), text[-2000:]
@@ -404,6 +406,7 @@ else:
                  lambda s: (s.expect('AGENT_PREVIEW_block:second'), s.send(b'\r')))
         calls = [json.loads(line) for line in (root/'rex-calls.jsonl').read_text().splitlines()[before:]]
         assert ['focus', '-s', 'session:agents', 'block:second'] in calls, calls
+        cfg.write_text(expanded_config)
         before = len((root/'rex-calls.jsonl').read_text().splitlines())
         def current_session_with_pane_marker(s):
             s.expect('7/7')
@@ -538,24 +541,7 @@ else:
         calls = [json.loads(line) for line in (root/'rex-calls.jsonl').read_text().splitlines()[before:]]
         assert ['focus', '-s', 'session:agents', 'block:shell'] in calls, calls
 
-        def session_agent_titles(s, icons):
-            s.resize(240, 30)
-            s.expect('7/7')
-            s.expect('AGENT_PREVIEW_block:shell')
-            if icons:
-                s.expect('├── ▾   Shell title')
-                s.expect('└── ▾   Agents · Agent title · Other pane title')
-            else:
-                s.expect('├── ▾ Shell title')
-                s.expect('└── ▾ Agents · Agent title · Other pane title')
-                assert all(icon not in s.text() for icon in ('', '', '󰚩')), s.text()
-            s.send(b'\x1b')
-        run_case('session-only-agent-tab-titles-and-icons', ['picker', '--rex'],
-                 lambda s: session_agent_titles(s, True))
-        run_case('session-tab-icons-can-be-disabled', ['picker', '--rex', '--icons=false'],
-                 lambda s: session_agent_titles(s, False))
-
-        def toggle_agents(s, key=b'@', total=5):
+        def toggle_agents(s, key=b'@', total=2):
             s.expect(f'{total}/{total}')
             s.expect('AGENT_PREVIEW_block:shell')
             s.send(key)
@@ -635,17 +621,20 @@ else:
         run_case('toggle-agents-custom-binding', ['picker'], lambda s: toggle_agents(s, key=b'\x1ba'))
         cfg.write_text(config.replace('show_tabs=true\n', '', 1) + '\n[tui.keybindings]\ntoggle_agents=[]\n')
         run_case('toggle-agents-disabled-restores-literal-at-input', ['picker'],
-                 lambda s: (s.expect('5/5'), s.send(b'@'), s.expect('0/0'), s.send(b'\x1b')))
+                 lambda s: (s.expect('2/2'), s.send(b'@'), s.expect('0/0'), s.send(b'\x1b')))
         cfg.write_text(config.replace('show_tabs=true\n', '', 1))
         def panes_without_tabs(s):
             s.resize(240, 30)
-            s.expect('5/5')
+            s.expect('2/2')
+            s.expect('>  └── ▸ [Ä] agent-project')
+            s.expect('AGENT_PREVIEW_block:shell')
+            send_expect(s, ctrl_alt_l, '5/5')
             s.expect('├── Shell title')
             s.expect('├── Agent title  [•••]')
             s.expect('└── Other pane title  [Blocked]')
-            s.expect('AGENT_PREVIEW_block:shell')
-            s.send(b'\x1b[B' * 3)
-            s.expect('AGENT_PREVIEW_block:second')
+            send_expect(s, ctrl_alt_h, '2/2')
+            send_expect(s, ctrl_alt_l, '5/5')
+            send_expect(s, down * 3, 'AGENT_PREVIEW_block:second')
             s.send(b'\r')
         before = len((root/'rex-calls.jsonl').read_text().splitlines())
         run_case('default-hidden-tabs-flatten-panes-across-tabs', ['picker', '--rex', '--agents', '--icons=false'], panes_without_tabs)
@@ -1031,10 +1020,41 @@ confirm_no = ['alt-n', 'alt-c']
         finally:
             s.close()
         (root/'fixture.json').write_text(json.dumps({'name': name, 'path': str(repo)}))
-        before_calls = len((root/'rex-calls.jsonl').read_text().splitlines())
 
-        main_worktree_args = ['picker', "--query='feature/scoped"]
         main_worktree_env = {**env, 'REXUE_STATE_DIR': str(root/'main-worktree-state')}
+
+        def default_tab_tree(s, icons):
+            s.resize(240, 30)
+            s.expect('5/5')
+            s.expect('AGENT_PREVIEW_block:shell')
+            tab_icon = '  ' if icons else ''
+            s.expect('├── ▸ ' + tab_icon + 'Shell title')
+            s.expect('└── ▸ ' + tab_icon + 'Agents · Agent title · Other pane title')
+            s.expect('feature/scoped  (worktree)')
+            if icons:
+                # One Rex shell and two agent panes, in discovery order before the checkout label.
+                s.expect('agent-project  󰚩 󰚩  main')
+            else:
+                s.expect('agent-project  main')
+                assert all(icon not in s.text() for icon in ('', '', '󰚩', '')), s.text()
+            offset = len(s.capture)
+            s.send(ctrl_alt_l)
+            s.until(lambda: re.search(r'> +[│ ]*├── ▸ ' + re.escape(tab_icon + 'Shell title'), s.text(offset)),
+                    'expand did not move from the session to its first tab')
+            send_expect(s, ctrl_alt_l, '6/6')
+            s.expect('└── ' + tab_icon + 'Shell title')
+            send_expect(s, ctrl_alt_h, '5/5')
+            s.send(b'\x1b')
+
+        (root/'agents-mode').touch()
+        for icons in [True, False]:
+            run_case('default-project-tree-with-folded-panes-icons-' + str(icons),
+                     ['picker', '--icons=' + str(icons).lower()], lambda s: default_tab_tree(s, icons),
+                     env_extra=main_worktree_env)
+        (root/'agents-mode').unlink()
+
+        before_calls = len((root/'rex-calls.jsonl').read_text().splitlines())
+        main_worktree_args = ['picker', "--query='feature/scoped"]
         selected_worktree = '>  └──   feature/scoped'
 
         def reject_removal_then_open(s):

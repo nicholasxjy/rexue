@@ -32,7 +32,7 @@ rexue connect app            # Resolve a session name or configured alias.
 rexue last                   # Return to the previous session.
 ```
 
-The picker groups sessions and worktrees by project. The tree opens fully expanded with the current session selected. Set `expand_all_on_start = false` in `[tui]` to start with only the top-level rows visible. Set `show_tabs = true` to group panes under their tabs. Search reaches inside collapsed projects and shows each match in context. `picker --agents` shows a flat agent list. [Picker settings](docs/CONFIGURATION.md#picker-settings)
+The picker groups sessions and worktrees by project. Projects start expanded. Sessions and worktrees show one program icon per pane after their titles, with the panes themselves folded. The current session starts selected. Set `[tui].show_tabs = true` to show tab rows with their panes folded. Set `[tui].expand_all_on_start` to `true` to expand every branch or `false` to collapse every branch. Search reaches inside collapsed projects and shows each match in context. `picker --agents` shows a flat agent list. [Picker settings](docs/CONFIGURATION.md#picker-settings)
 
 **Enter** toggles a project, opens a worktree, or focuses a session, tab or pane. **Ctrl+Alt+L** expands or enters a branch, and **Ctrl+Alt+H** collapses it or returns to its parent. **Esc** cancels, **Ctrl+J/K** moves, **Ctrl+O** toggles preview, **@** toggles agent panes, **Ctrl+R** renames a session and **Ctrl+X** closes a session after confirmation. [Keybindings](docs/CONFIGURATION.md#keybindings)
 
