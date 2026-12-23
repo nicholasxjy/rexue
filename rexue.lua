@@ -1,0 +1,391 @@
+-- Rexue runs on the Rex server that owns the local terminal and its files.
+local fs = rex.fs
+local home = assert(fs.realpath(fs.home_dir()))
+local store = home .. "/.rex/worktrees"
+local terminal = "com.superlogical.terminal"
+
+local function check(value, message)
+  if not value then error(message, 0) end
+  return value
+end
+
+local function basename(path)
+  return path:match("([^/]+)/?$")
+end
+
+local function parent(path)
+  return path:match("^(.+)/[^/]+$") or "/"
+end
+
+local function roots(config)
+  -- Only one setting, with double-quoted paths. Decode strings as data, never Lua.
+  local text = check(fs.read(config))
+  local lines = {}
+  for line in text:gmatch("[^\r\n]+") do
+    if not line:match("^%s*#") then lines[#lines + 1] = line end
+  end
+  local array = table.concat(lines, "\n"):match("^%s*projects%s*=%s*(%[.*%])%s*$")
+  local paths = array and rex.json.decode((array:gsub(",%s*%]$", "]")))
+  check(type(paths) == "table", 'Expected projects = ["~/projects"] in ' .. config)
+  local result = {}
+  for _, path in ipairs(paths) do
+    check(type(path) == "string" and not path:find("%z"), "Invalid project root in " .. config)
+    if path == "~" then path = home end
+    if path:sub(1, 2) == "~/" then path = home .. path:sub(2) end
+    check(path:sub(1, 1) == "/", "Use an absolute path or ~/ in " .. config)
+    result[#result + 1] = path:gsub("/+$", "")
+  end
+  return result
+end
+
+local function git_args(dir, ...)
+  return { "git", "-C", dir, ... }
+end
+
+local function git(dir, ...)
+  local r = check(rex.exec(git_args(dir, ...)))
+  check(r.ok, r.stderr ~= "" and r.stderr or "Git failed in " .. dir)
+  return r.stdout
+end
+
+local function top(dir)
+  return (git(dir, "rev-parse", "--show-toplevel"):gsub("\n$", ""))
+end
+
+local function projects(config)
+  local items, seen, pending = {}, {}, {}
+  local function collect()
+    local p = table.remove(pending, 1)
+    local r = check(p.job:wait())
+    if r.ok and r.stdout == p.path .. "\n" then
+      items[#items + 1] = { id = p.path, title = p.title, subtitle = p.path, icon = "folder" }
+    end
+  end
+  for _, root in ipairs(roots(config)) do
+    local entries, err = fs.list(root == "" and "/" or root)
+    if not entries then rex.log("warn", "Rexue: " .. err) end
+    for _, entry in ipairs(entries or {}) do
+      local path = root .. "/" .. entry.name
+      if entry.kind == "directory" and fs.exists(path .. "/.git") then
+        path = fs.realpath(path)
+        if path and not seen[path] then
+          seen[path] = true
+          pending[#pending + 1] = {
+            path = path, title = (basename(root) or "") .. "/" .. entry.name,
+            job = check(rex.exec.start(git_args(path, "rev-parse", "--show-toplevel"))),
+          }
+          if #pending == 6 then collect() end
+        end
+      end
+    end
+  end
+  while #pending > 0 do collect() end
+  table.sort(items, function(a, b)
+    if a.title == b.title then return a.id < b.id end
+    return a.title < b.title
+  end)
+  return items
+end
+
+local function pick(title, items)
+  check(#items <= 2000, "Too many items for the Rex picker (limit 2000): " .. title)
+  local id, why, detail = rex.ui.pick{ title = title, items = items }
+  if not id and why ~= "cancelled" then error(detail or why, 0) end
+  return id
+end
+
+local function shell(path)
+  return rex.layout.block{ flavor = terminal .. ".shell", options = { cwd = path } }
+end
+
+local function open_project(config, ctx)
+  check(ctx.client_id and not ctx.server, "Open Projects from a local Rex client")
+  local items = projects(config)
+  check(#items > 0, "No Git projects found. Check " .. config)
+  local path = pick("Projects", items)
+  if not path then return end
+  for _, item in ipairs(items) do
+    if item.id == path then
+      check(fs.realpath(path) == path and top(path) == path, "Project has moved. Open Projects again.")
+      local created, err = rex.call("session.create", {
+        label = item.title, initial_windows = { { layout = shell(path) } },
+      })
+      if not created then error("Check Rex for " .. item.title .. " before retrying. " .. err, 0) end
+      rex.client.queue("session.select", { session_id = created.session_id })
+      return created
+    end
+  end
+  error("Unknown project selection", 0)
+end
+
+-- Parse Git's NUL-delimited records. The first record is the main checkout.
+local function registry(dir)
+  local raw = git(dir, "worktree", "list", "--porcelain", "-z")
+  local list, by_path, row = {}, {}, nil
+  for field in raw:gmatch("([^%z]+)%z") do
+    local key, value = field:match("^(%S+) ?(.*)$")
+    if key == "worktree" then
+      row = { path = value }
+      list[#list + 1], by_path[value] = row, row
+    elseif row then
+      row[key] = value
+    end
+  end
+  check(list[1] and not list[1].bare, "A non-bare Git repository is required")
+  return { main = list[1].path, list = list, by_path = by_path }
+end
+
+-- Inspect only same-named candidates when resolving a storage collision.
+local function bucket(config, main)
+  local name = basename(main)
+  local prefix = basename(parent(main))
+  local key = name
+  for _, root in ipairs(roots(config)) do
+    local other = fs.realpath(root .. "/" .. name)
+    if other and other ~= main and fs.exists(other .. "/.git") then
+      local r = check(rex.exec(git_args(other, "rev-parse", "--show-toplevel")))
+      if r.ok and r.stdout == other .. "\n" then
+        check(prefix and prefix ~= basename(parent(other)), "Ambiguous project roots for " .. name)
+        key = prefix .. "-" .. name
+      end
+    end
+  end
+  return store .. "/" .. key
+end
+
+local function ensure_bucket(dir)
+  for _, path in ipairs({ home .. "/.rex", store, dir }) do
+    if not fs.exists(path) then check(fs.mkdir(path)) end
+    check(fs.realpath(path) == path and fs.stat(path).kind == "directory", "Unsafe directory: " .. path)
+  end
+end
+
+local function view(sid)
+  return check(rex.session.view{ session_id = sid })
+end
+
+local function process(sid, bid)
+  return check(rex.call("block.method", { session_id = sid, block_id = bid, method = "process" }))
+end
+
+local function current(ctx)
+  check(ctx.client_id and ctx.session_id and ctx.block_id and not ctx.server, "Open Worktrees from a local terminal")
+  local b = check(rex.session.describe_block{ session_id = ctx.session_id, block_id = ctx.block_id }).block
+  local host = check(rex.call("server.status")).host_id
+  check(b.creator_name == terminal and b.host_id == host, "Worktrees requires a local terminal")
+  local p = process(ctx.session_id, ctx.block_id)
+  local cwd = check(p.foreground and p.foreground.cwd, "Cannot read the terminal working directory")
+  local dir = top(cwd)
+  local repo = registry(dir)
+  repo.host, repo.here = host, check(repo.by_path[dir], "Checkout is no longer registered")
+  return repo
+end
+
+local function same_checkout(repo, row)
+  local fresh = registry(repo.main)
+  local now = fresh.by_path[row.path]
+  check(fresh.main == repo.main and now and now.HEAD == row.HEAD and now.branch == row.branch
+    and now.locked == row.locked and not now.prunable and fs.realpath(row.path) == row.path
+    and top(row.path) == row.path and registry(row.path).main == repo.main,
+    "Checkout changed. Reopen Worktrees.")
+end
+
+local function blocks(window)
+  local result = {}
+  for _, layer in ipairs(window.layers or {}) do
+    for _, b in ipairs(layer.blocks or {}) do result[#result + 1] = b end
+  end
+  return result
+end
+
+local function inside(cwd, path)
+  return cwd == path or cwd:sub(1, #path + 1) == path .. "/"
+end
+
+-- Recompute association from live directories, including subdirectories. A renamed
+-- tab still matches. A terminal that has left the checkout no longer belongs to it.
+local function matches(repo, sid, path)
+  local found, snapshot = {}, view(sid)
+  for _, window in ipairs(snapshot.windows or {}) do
+    local panes = blocks(window)
+    for _, b in ipairs(panes) do
+      if b.host_id == repo.host and b.creator_name == terminal then
+        local p = process(sid, b.block_id)
+        local fg = p.foreground
+        local cwd = fg and fg.cwd and fs.realpath(fg.cwd)
+        if cwd and inside(cwd, path) and top(cwd) == path then
+          found[#found + 1] = { session = sid, window = window.window_id, block = b.block_id,
+            pid = fg.pid, name = fg.name, panes = #panes, windows = #snapshot.windows }
+          break
+        end
+      end
+    end
+  end
+  return found
+end
+
+-- The app can still display the previous tab even after the server changed
+-- active_window_id. Wait for the invoking client's reply to session.select.
+local function show_tab(sid, wid)
+  local shown, err = rex.client.perform{
+    action = "session.select", args = { session_id = sid, window_id = wid },
+  }
+  if not shown then error("Tab is open. Select it manually (" .. wid .. "). " .. err, 0) end
+end
+
+local function open_tab(repo, sid, path, created)
+  local found = not created and matches(repo, sid, path)
+  if found and #found > 0 then
+    local focused = check(rex.session.focus_block{ session_id = sid, block_id = found[1].block })
+    show_tab(sid, found[1].window)
+    return focused
+  end
+  local tab, err = rex.session.new_window{
+    session_id = sid, window_label = basename(path), layout = shell(path), focus = true,
+  }
+  if not tab then
+    local prefix = created and ("Worktree created at " .. path .. ". ") or ""
+    error(prefix .. "Tab creation unconfirmed. Check Worktrees before retrying. " .. err, 0)
+  end
+  show_tab(sid, tab.window_id)
+  return tab
+end
+
+local function create(config, ctx, repo)
+  local name, why, detail = rex.ui.input{
+    title = "New Worktree", placeholder = "New branch from current HEAD", confirm = "Create",
+  }
+  if not name and why == "cancelled" then return end
+  check(name, detail or why)
+  check(name ~= "" and name ~= "HEAD" and not name:find("[/\\%c]") and name:sub(1, 1) ~= "-",
+    "Use one directory name and a valid new branch name")
+  local ref = "refs/heads/" .. name
+  local valid = check(rex.exec(git_args(repo.main, "check-ref-format", ref)))
+  check(valid.ok, "Invalid branch name: " .. name)
+  local here = repo.here
+  check(here.HEAD and here.HEAD:find("[^0]"), "Commit to the current branch before creating a worktree")
+  check(current(ctx).here.path == here.path, "The invoking terminal changed checkout. Reopen Worktrees.")
+  same_checkout(repo, here)
+  local dir = bucket(config, repo.main)
+  ensure_bucket(dir)
+  local path = dir .. "/" .. name
+  for _, entry in ipairs(check(fs.list(dir))) do
+    check(entry.name ~= name, "Path already exists: " .. path)
+  end
+  check(not fs.exists(path), "Path already exists: " .. path)
+  -- A failing post-checkout hook can leave a registered checkout behind.
+  local result = check(rex.exec(git_args(repo.main, "worktree", "add", "-b", name, "--", path, here.HEAD),
+    { timeout = 20 }))
+  local added = registry(repo.main).by_path[path]
+  if not result.ok then
+    local state = added and "Worktree registered. Inspect it in Worktrees before continuing: "
+      or "Check the branch and directory before retrying: "
+    error("Git worktree add did not finish successfully. " .. state .. path .. "\n" .. result.stderr, 0)
+  end
+  check(added and added.branch == ref and fs.realpath(path) == path,
+    "Git completed but the new checkout could not be verified. Inspect " .. path)
+  return open_tab(repo, ctx.session_id, path, true)
+end
+
+local shells = { bash = true, zsh = true, sh = true, fish = true, nu = true, dash = true, ksh = true }
+
+local function close_target(repo, sid, path)
+  local target
+  local sessions = check(rex.call("session.list"))
+  for _, session in ipairs(sessions.sessions or {}) do
+    for _, tab in ipairs(matches(repo, session.session_id, path)) do
+      check(not target, "Multiple tabs use this worktree. Close the extra tabs first.")
+      target = tab
+    end
+  end
+  if target then
+    check(target.session == sid, "This worktree is open in another session")
+    check(target.panes == 1 and target.windows > 1, "Move extra panes or open another tab before deleting")
+    check(shells[target.name], "Return to a supported shell or close the worktree tab before deleting")
+  end
+  return target
+end
+
+local function still_same_tab(sid, tab, path)
+  local snapshot = view(sid)
+  for _, w in ipairs(snapshot.windows or {}) do
+    if w.window_id == tab.window then
+      local panes = blocks(w)
+      if #snapshot.windows < 2 or #panes ~= 1 or panes[1].block_id ~= tab.block then return false end
+      local fg = process(sid, tab.block).foreground
+      return fg and fg.pid == tab.pid and fg.name == tab.name and (not fg.cwd or inside(fg.cwd, path))
+    end
+  end
+  return false
+end
+
+local function remove(config, ctx, repo)
+  local sid, dir = ctx.session_id, bucket(config, repo.main)
+  local items = {}
+  for _, row in ipairs(repo.list) do
+    if row.path ~= repo.main and parent(row.path) == dir and not row.locked and not row.prunable then
+      items[#items + 1] = { id = row.path, title = basename(row.path), subtitle = row.path, icon = "branch" }
+    end
+  end
+  check(#items > 0, "No unlocked managed worktrees to delete")
+  local path = pick("Delete Worktree", items)
+  if not path then return end
+  local row = check(repo.by_path[path], "Unknown checkout")
+  check(path ~= repo.main and parent(path) == dir and not row.locked and not row.prunable,
+    "Only unlocked managed worktrees can be removed")
+  local tab = close_target(repo, sid, path)
+  local answer = pick("Delete " .. basename(path) .. "?", {
+    { id = "cancel", title = "Cancel", subtitle = path },
+    { id = "delete", title = tab and "Delete worktree and close tab" or "Delete worktree (no open tab)",
+      subtitle = path, detail = "Keep branch" },
+  })
+  if answer ~= "delete" then return end
+  check(current(ctx).here.path == repo.here.path, "The invoking terminal changed checkout. Reopen Worktrees.")
+  check(bucket(config, repo.main) == dir and fs.realpath(dir) == dir, "Managed directory changed")
+  same_checkout(repo, row)
+  local now = close_target(repo, sid, path)
+  check((not tab and not now) or (tab and now and tab.window == now.window and tab.block == now.block
+    and tab.pid == now.pid), "Tabs changed. Reopen Worktrees.")
+  local removed = check(rex.exec(git_args(repo.main, "worktree", "remove", "--", path), { timeout = 20 }))
+  local registered = registry(repo.main).by_path[path]
+  if not removed.ok then
+    local state = registered and "Worktree still registered. " or "Worktree no longer registered. "
+    error(state .. "No tabs closed. Inspect " .. path .. "\n" .. removed.stderr, 0)
+  end
+  check(not registered and not fs.exists(path),
+    "Removal could not be verified. Check Git and the directory before retrying.")
+  if tab then
+    local message = "Worktree deleted. Check the tab manually: " .. tab.window
+    check(still_same_tab(sid, tab, path), message)
+    local closed, err = rex.session.close_window{ session_id = sid, window_id = tab.window }
+    if not closed then error(message .. ". " .. err, 0) end
+  end
+  pick("Worktree deleted", { { id = "ok", title = basename(path), subtitle = path, detail = "Branch kept" } })
+end
+
+local function worktrees(config, ctx)
+  local repo = current(ctx)
+  local items = {
+    { id = "new", title = "New Worktree", icon = "plus" },
+    { id = "delete", title = "Delete Worktree", icon = "gear" },
+  }
+  for _, row in ipairs(repo.list) do
+    local title = row.branch and row.branch:gsub("^refs/heads/", "") or "Detached HEAD"
+    local detail = row.prunable and "Missing" or row.locked and "Locked" or row == repo.here and "Current"
+      or row.path == repo.main and "Main" or nil
+    items[#items + 1] = { id = row.path, title = title, subtitle = row.path, icon = "branch", detail = detail }
+  end
+  local choice = pick("Worktrees · " .. basename(repo.main), items)
+  if not choice then return end
+  if choice == "new" then return create(config, ctx, repo) end
+  if choice == "delete" then return remove(config, ctx, repo) end
+  same_checkout(repo, check(repo.by_path[choice], "Unknown checkout"))
+  return open_tab(repo, ctx.session_id, choice)
+end
+
+return function(config)
+  rex.action{ name = "rexue_projects", title = "Projects", category = "Rexue",
+    run = function(ctx) return open_project(config, ctx) end }
+  rex.action{ name = "rexue_worktrees", title = "Worktrees", category = "Rexue",
+    run = function(ctx) return worktrees(config, ctx) end }
+end

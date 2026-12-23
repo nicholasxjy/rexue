@@ -1,0 +1,5 @@
+-- Add this block to Rex's init.lua with both Rexue files beside it.
+do
+  local dir = rex.fs.script_dir()
+  dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml")
+end

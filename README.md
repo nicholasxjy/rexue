@@ -1,82 +1,65 @@
-# rexue
+# Rexue
 
-An **fzf picker for Rex sessions, coding agents, and Git worktrees**. Connect to a project once; later visits reuse its session. Verified on macOS.
+Open a Git project in a new Rex session and manage its worktrees in tabs. Rexue adds **Projects** and **Worktrees** to the Rex Command Palette.
 
-![Rex session picker](assets/s.png)
+Rexue runs as one Lua file in Rex. It needs Git on the local Rex server's PATH and a Rex client with [Custom UI](https://www.superlogical.com/rex/docs/customize/custom-ui). Tested on macOS with Rex Server 1.1.0-preview.2, Rex for Mac 1.0.2-snapshot.2516 and Git 2.98.0. This version uses `rex.fs`, `rex.exec.start` and the native picker. Older Rex builds may lack these APIs.
 
 ## Install
 
-Install and open [Rex](https://www.superlogical.com/rex/docs/installation), then run inside a Rex terminal:
+From this checkout, copy the module and initial settings beside Rex's `init.lua`. The commands below use the default config directory and preserve existing settings. If you use `REX_CONFIG`, use its parent directory instead.
 
 ```sh
-brew install rust fzf
-cargo install --locked rexue
+dir="${XDG_CONFIG_HOME:-$HOME/.config}/rex"
+mkdir -p "$dir"
+cp rexue.lua "$dir/"
+cp -n examples/rexue.toml "$dir/"
 ```
 
-Requires Rust **1.90+**, fzf **0.63+**, and a C compiler (`xcode-select --install` on macOS). Worktree commands also require `git` in `PATH` (`brew install git`).
+Add the following to `init.lua` once. If the file doesn't exist, copy [examples/init.lua](examples/init.lua) to `$dir/init.lua`.
 
-- If `rexue` is not found, add `export PATH="$HOME/.cargo/bin:$PATH"` to `~/.zshrc` and reopen the terminal.
-- To install from a local checkout: `cargo install --locked --path .`.
-
-## Use
-
-```sh
-rexue                        # Open the picker
-rexue list                   # List live sessions
-rexue list --agents          # List running agents
-rexue connect ~/Projects/app # Create or reuse a session
-rexue connect app            # Resolve a session name or alias
-rexue last                   # Return to the previous session
+```lua
+do
+  local dir = rex.fs.script_dir()
+  dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml")
+end
 ```
 
-### Picker
+Run `rex config check` and then `rex config reload`. Open the Command Palette from the Rex tab bar and search for **Projects** or **Worktrees** in the Rexue category. To find your shortcut, look for `client.palette.toggle` in `rex keymap`. The action names for custom bindings are `rexue_projects` and `rexue_worktrees`.
 
-- **Tree view**: Groups live sessions and worktrees by project (expanded by default, current session selected). Sessions and worktrees display one program icon per pane after their titles, with panes folded. Search reaches inside collapsed branches and shows matches in context.
-- **Customization**: Set `[tui].show_tabs = true` to show tab rows, or `[tui].expand_all_on_start` to `true`/`false` to expand/collapse all branches on open. Run `rexue picker --agents` for a flat agent list. See [Picker settings](docs/CONFIGURATION.md#picker-settings).
-- **Shortcuts**:
-  - `Enter`: toggle project, open worktree, or focus session/tab/pane
-  - `Ctrl+Alt+L` / `Ctrl+Alt+H`: expand or enter branch / collapse or return to parent
-  - `Ctrl+J` / `Ctrl+K`: move down / up
-  - `Ctrl+O`: toggle preview · `@`: toggle agent view · `Ctrl+R`: rename · `Ctrl+X`: close (with confirmation) · `Esc`: cancel
-  - See [Keybindings](docs/CONFIGURATION.md#keybindings).
+When upgrading from the old command-line tool, remove its picker bindings and use the new settings below. The two actions need no separate executable. To uninstall, remove the registration block and reload the config. Existing checkouts and branches stay in place.
 
-### Worktrees
+## Projects
 
-Run inside a Git repository or pass `--path ~/Projects/app`:
-
-```sh
-rexue worktree picker
-rexue worktree create feature/widgets
-rexue worktree connect feature/widgets
-rexue worktree remove feature/widgets
-```
-
-Rexue discovers existing checkouts via Git and places new checkouts under `.worktrees/<branch>` in the main worktree. Removing a checkout closes its Rex sessions while keeping the branch so `connect` can reopen it later. See [Worktrees](docs/CONFIGURATION.md#worktrees).
-
-Use `--client NAME` when multiple Rex clients are connected. Run `rexue <command> --help` for options and `rexue completion --help` for shell completions.
-
-## Configure
-
-Configuration is optional. Save to `~/.config/rexue/rexue.toml` (or `$XDG_CONFIG_HOME/rexue/rexue.toml`), or override with `-C PATH`:
+Edit `rexue.toml` beside the module. Rexue reads it at invocation time. It accepts a single `projects` array with double-quoted absolute or home-relative paths. The array can span lines and have a trailing comma. Put comments on separate lines.
 
 ```toml
-strict_mode = true
-
-[[session]]
-name = "app"
-path = "~/Projects/app"
-alias = "a"
-
-[tui]
-preview = true
+projects = ["~/.config", "~/projects"]
 ```
 
-Run `rexue connect a`. Add `startup_command` to run a command on creation, or `[[worktree]]` with a repository `path` to register it for worktree commands. Repositories from `[[session]]` and `[[worktree]]` appear in the picker before their first session opens. See the [example config](examples/rexue.toml) and [configuration reference](docs/CONFIGURATION.md).
+Each root contributes its immediate children that are Git checkout roots. For example, `~/.config/nvim` appears as **.config/nvim** and `~/projects/app` as **projects/app**. An ordinary directory, a bare repository and a repository two levels down are excluded. Unreadable roots are skipped with a log warning. Aliases to the same physical checkout appear once. The subtitle shows the full path.
 
-For global Rex shortcuts, merge [Alt+S: floating picker](examples/rex-picker-floating.lua) or [Cmd+Shift+P: new tab](examples/rex-picker.lua) into [Rex's `init.lua`](https://www.superlogical.com/rex/docs/customize/config), then run `rex config check && rex config reload`.
+Choosing an item creates a fresh session named after its title and displays it in the calling client. Reopening the same project creates another session. Escape cancels a prompt. The native picker accepts up to 2,000 entries.
 
-## Development
+## Worktrees
 
-See [Rust checks](docs/VERIFICATION.md#rust-checks), [interactive acceptance](docs/VERIFICATION.md#interactive-picker-acceptance), and [performance measurements](docs/VERIFICATION.md#startup-and-idle-performance).
+Run **Worktrees** from a local terminal in the repository, a linked checkout or a subdirectory. The foreground process's current directory determines which checkout is active. The list comes from Git and includes checkouts outside Rexue's storage.
 
-[MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES)
+- **Choose a checkout** to focus a tab using it in this session or open a new tab there. Matching uses live terminal directories and Git checkout roots. Renaming a tab is safe. Changing out of a checkout releases its association.
+- **New Worktree** creates a new branch from the invoking checkout's HEAD. Enter one valid branch and directory name, such as `login`. Slashes and existing names are rejected. Rexue opens and selects the new tab in the same session.
+- **Delete Worktree** lists eligible checkouts. Review the full path and confirm. Rexue runs `git worktree remove` without force, keeps the branch, closes the matching tab and shows a completion message. Dismiss it with Return or Escape.
+
+New checkouts live at `~/.rex/worktrees/<project_name>/<worktree_name>`. If two configured roots contain an `app` repository, their folders become, for example, `projects-app` and `work-app`. Ambiguous root names block creation. Changing the roots never moves existing checkouts. A checkout outside the current managed directory remains available to open and can be removed with Git.
+
+### Safety and recovery
+
+The main checkout, external paths, locked entries and missing checkouts are excluded from deletion. Git protects modified and untracked files. Back up ignored files you need before deleting a worktree.
+
+Rexue checks open tabs across local sessions before removal. If multiple tabs use the checkout, close the extras yourself. A tab in another session, a split tab, the last tab in a session or a foreground program other than a recognized shell also blocks removal. If no matching tab is open, confirmation explicitly says so. No other tabs are closed.
+
+If Git registered a worktree but a hook or tab creation failed, inspect the checkout and choose it in **Worktrees** to open it. If Rex refuses `session.select`, select the existing tab manually and check the client's Remote Control setting. After a timeout, check the session list and `git worktree list` before retrying. If Git removed the checkout but Rex could not verify or close its tab, the error identifies the tab to inspect.
+
+## Verification
+
+Run `python3 tests/acceptance.py` on macOS with Rex, Git and Python 3.10+ installed. The suite starts a private Rex server with a temporary HOME, config, socket and state directory. It exercises real Git repositories and real Rex sessions, tabs and terminal directories. The test driver supplies picker answers and records client selection requests.
+
+For the client check, register the two actions in a test configuration and use a disposable repository. Open **Projects**, select the project, then run **Worktrees → New Worktree**. Check the selected tab in the app, its working directory and `git worktree list --porcelain`. Select the checkout again to verify reuse. Delete it through **Worktrees**, verify the completion prompt, and check that the original tab and the branch remain.
