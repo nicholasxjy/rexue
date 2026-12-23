@@ -44,7 +44,12 @@ register{
         for _, item in ipairs(prompt.items) do
           if item.id == choice then found = true end
         end
-        assert(found, "Missing choice " .. choice .. " in " .. rex.json.encode(prompt.items))
+        if not found and prompt.allow_other then
+          if type(choice) == "string" then choice = { text = choice } end
+          assert(type(choice.text) == "string")
+        else
+          assert(found, "Missing choice " .. tostring(choice) .. " in " .. rex.json.encode(prompt.items))
+        end
       end
       if i == args.change_at then
         if args.change == "lock" then

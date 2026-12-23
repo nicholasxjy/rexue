@@ -92,6 +92,12 @@ class Rexue(unittest.TestCase):
         return w["window_id"], w["focused_block_id"]
 
     def ready(self, bid, path):
+        # Login scripts can briefly change the foreground process after the shell
+        # first reports a cwd. Wait until this private terminal executes input.
+        marker = str(time.monotonic_ns())
+        self.rex("send", "--submit", "-b", bid, "printf 'rexue-ready-%s\\n' " + marker, raw=True)
+        self.wait(lambda: "rexue-ready-" + marker in self.rex("capture", "-b", bid, "--trim", raw=True))
+
         def cwd():
             p = json.loads(self.rex("block", "call", "-b", bid, "process", raw=True))
             return (p.get("foreground") or {}).get("cwd") == str(path)
@@ -153,15 +159,53 @@ class Rexue(unittest.TestCase):
         self.invoke(path)
         self.assertEqual(self.focus()[1], bid)
         self.assertEqual(len(self.snapshot()["windows"]), 2)
-        self.invoke("delete", path, "cancel")
+        cancelled = self.invoke("delete", path, "cancel")
+        self.assertEqual(len(cancelled["prompts"]), 3)
         self.assertTrue(path.exists())
-        result = self.invoke("delete", path, "delete", bid=bid)
+        result = self.invoke("delete", path, "back", path, "delete", bid=bid)
         self.assertEqual(result["prompts"][-1]["title"], "Worktree deleted")
         self.assertFalse(path.exists())
         self.assertNotIn(str(path), self.git("worktree", "list", "--porcelain"))
         self.git("show-ref", "--verify", "refs/heads/" + name)
         self.assertEqual(self.focus(), orig)
         self.assertEqual(len(self.snapshot()["windows"]), 1)
+
+    def test_back_from_new_and_empty_delete(self):
+        before = self.focus()
+        for back in ("back", False):
+            prompts = self.invoke("new", back, "delete", back)["prompts"]
+            self.assertEqual([p["title"] for p in prompts], [
+                "Worktrees · app", "New Worktree", "Worktrees · app", "Delete Worktree", "Worktrees · app",
+            ])
+            self.assertTrue(prompts[1]["allow_other"])
+            for step in (1, 3):
+                self.assertEqual(prompts[step]["items"][0]["title"], "← Back to Worktrees")
+            self.assertEqual(self.focus(), before)
+            self.assertEqual(len(self.snapshot()["windows"]), 1)
+            self.assertFalse(self.bucket.exists())
+            self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
+
+        # A typed name is a different response from selecting the Back row.
+        result = self.invoke("new", "back", "new", {"text": "back"})
+        self.ready(result["created"]["block_ids"][0], self.bucket / "back")
+        self.assertEqual(len(self.snapshot()["windows"]), 2)
+
+    def test_back_from_confirmation_refreshes_targets(self):
+        path = self.bucket / "topic"
+        bid = self.create("topic")
+        for back in ("back", False):
+            prompts = self.invoke("delete", path, back, back)["prompts"]
+            self.assertEqual([p["title"] for p in prompts], [
+                "Worktrees · app", "Delete Worktree", "Delete topic?", "Delete Worktree", "Worktrees · app",
+            ])
+            self.assertEqual(prompts[2]["items"][0]["title"], "← Back to Delete Worktree")
+            self.assertTrue(path.is_dir())
+            self.assertEqual(self.focus()[1], bid)
+        prompts = self.invoke("delete", path, "back", "back", change="lock", change_at=3,
+                              main=self.main, path=path)["prompts"]
+        self.assertEqual([row["id"] for row in prompts[3]["items"]], ["back"])
+        self.assertTrue(path.is_dir())
+        self.assertEqual(self.focus()[1], bid)
 
     def test_nested_checkout_and_collisions(self):
         self.repo(".config/app")
@@ -189,7 +233,7 @@ class Rexue(unittest.TestCase):
         external = self.home / "external"
         self.git("worktree", "add", "-q", "--detach", external)
         items = self.invoke("delete")["prompts"][1]["items"]
-        self.assertEqual([x["id"] for x in items], [str(path)])
+        self.assertEqual([x["id"] for x in items], [str(path), "back"])
         self.assertIn(str(external), [x["id"] for x in self.invoke()["prompts"][0]["items"]])
         for filename in ("untracked", "tracked"):
             (path / filename).write_text("must survive")
@@ -201,7 +245,9 @@ class Rexue(unittest.TestCase):
             else:
                 self.git("restore", "tracked", cwd=path)
         self.invoke("delete", path, "delete", change="lock", change_at=3, path=path, main=self.main, failure="Checkout changed")
-        self.invoke("delete", failure="No unlocked")
+        empty = self.invoke("delete", "back")["prompts"][1]["items"]
+        self.assertEqual([item["id"] for item in empty], ["back"])
+        self.assertIn("No unlocked", empty[0]["subtitle"])
         self.git("worktree", "unlock", path)
         extra = self.rex("window", "new", "work", "-s", self.sid, "-c", path)["block_ids"][0]
         self.ready(extra, path)

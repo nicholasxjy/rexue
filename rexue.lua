@@ -87,11 +87,15 @@ local function projects(config)
   return items
 end
 
-local function pick(title, items)
-  check(#items <= 2000, "Too many items for the Rex picker (limit 2000): " .. title)
-  local id, why, detail = rex.ui.pick{ title = title, items = items }
+local function prompt(options)
+  check(#options.items <= 2000, "Too many items for the Rex picker (limit 2000): " .. options.title)
+  local id, why, detail = rex.ui.pick(options)
   if not id and why ~= "cancelled" then error(detail or why, 0) end
   return id
+end
+
+local function pick(title, items)
+  return prompt{ title = title, items = items }
 end
 
 local function shell(path)
@@ -251,12 +255,7 @@ local function open_tab(repo, sid, path, created)
   return tab
 end
 
-local function create(config, ctx, repo)
-  local name, why, detail = rex.ui.input{
-    title = "New Worktree", placeholder = "New branch from current HEAD", confirm = "Create",
-  }
-  if not name and why == "cancelled" then return end
-  check(name, detail or why)
+local function create(config, ctx, repo, name)
   check(name ~= "" and name ~= "HEAD" and not name:find("[/\\%c]") and name:sub(1, 1) ~= "-",
     "Use one directory name and a valid new branch name")
   local ref = "refs/heads/" .. name
@@ -319,26 +318,31 @@ local function still_same_tab(sid, tab, path)
   return false
 end
 
-local function remove(config, ctx, repo)
-  local sid, dir = ctx.session_id, bucket(config, repo.main)
+local function choose_removal(repo, dir)
   local items = {}
   for _, row in ipairs(repo.list) do
     if row.path ~= repo.main and parent(row.path) == dir and not row.locked and not row.prunable then
       items[#items + 1] = { id = row.path, title = basename(row.path), subtitle = row.path, icon = "branch" }
     end
   end
-  check(#items > 0, "No unlocked managed worktrees to delete")
-  local path = pick("Delete Worktree", items)
-  if not path then return end
+  items[#items + 1] = { id = "back", title = "← Back to Worktrees",
+    subtitle = #items == 0 and "No unlocked managed worktrees to delete" or nil }
+  return pick("Delete Worktree", items)
+end
+
+local function remove(config, ctx, repo, dir, path)
+  local sid = ctx.session_id
   local row = check(repo.by_path[path], "Unknown checkout")
   check(path ~= repo.main and parent(path) == dir and not row.locked and not row.prunable,
     "Only unlocked managed worktrees can be removed")
   local tab = close_target(repo, sid, path)
   local answer = pick("Delete " .. basename(path) .. "?", {
-    { id = "cancel", title = "Cancel", subtitle = path },
+    { id = "back", title = "← Back to Delete Worktree", subtitle = path },
+    { id = "cancel", title = "Cancel" },
     { id = "delete", title = tab and "Delete worktree and close tab" or "Delete worktree (no open tab)",
       subtitle = path, detail = "Keep branch" },
   })
+  if not answer or answer == "back" then return "back" end
   if answer ~= "delete" then return end
   check(current(ctx).here.path == repo.here.path, "The invoking terminal changed checkout. Reopen Worktrees.")
   check(bucket(config, repo.main) == dir and fs.realpath(dir) == dir, "Managed directory changed")
@@ -363,8 +367,7 @@ local function remove(config, ctx, repo)
   pick("Worktree deleted", { { id = "ok", title = basename(path), subtitle = path, detail = "Branch kept" } })
 end
 
-local function worktrees(config, ctx)
-  local repo = current(ctx)
+local function choose_worktree(repo)
   local items = {
     { id = "new", title = "New Worktree", icon = "plus" },
     { id = "delete", title = "Delete Worktree", icon = "gear" },
@@ -375,12 +378,40 @@ local function worktrees(config, ctx)
       or row.path == repo.main and "Main" or nil
     items[#items + 1] = { id = row.path, title = title, subtitle = row.path, icon = "branch", detail = detail }
   end
-  local choice = pick("Worktrees · " .. basename(repo.main), items)
-  if not choice then return end
-  if choice == "new" then return create(config, ctx, repo) end
-  if choice == "delete" then return remove(config, ctx, repo) end
-  same_checkout(repo, check(repo.by_path[choice], "Unknown checkout"))
-  return open_tab(repo, ctx.session_id, choice)
+  return pick("Worktrees · " .. basename(repo.main), items)
+end
+
+local function worktrees(config, ctx)
+  local deleting = false
+  while true do
+    -- Re-read Git and the invoking terminal on each return to a list.
+    local repo = current(ctx)
+    if deleting then
+      local dir = bucket(config, repo.main)
+      local path = choose_removal(repo, dir)
+      if not path or path == "back" then
+        deleting = false
+      elseif remove(config, ctx, repo, dir, path) ~= "back" then
+        return
+      end
+    else
+      local choice = choose_worktree(repo)
+      if not choice then return end
+      if choice == "new" then
+        local answer = prompt{
+          title = "New Worktree", placeholder = "New branch from current HEAD", confirm = "Create",
+          allow_other = true, items = { { id = "back", title = "← Back to Worktrees" } },
+        }
+        -- Rex returns typed names as { text = ... }, even for a branch named 'back'.
+        if type(answer) == "table" then return create(config, ctx, repo, answer.text) end
+      elseif choice == "delete" then
+        deleting = true
+      else
+        same_checkout(repo, check(repo.by_path[choice], "Unknown checkout"))
+        return open_tab(repo, ctx.session_id, choice)
+      end
+    end
+  end
 end
 
 return function(config)
