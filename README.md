@@ -24,7 +24,7 @@ do
 end
 ```
 
-Run `rex config check` and then `rex config reload`. Open the Command Palette from the Rex tab bar and search for **Projects**, **Worktrees**, **Diff**, or **Agents** in the Rexue category. To find your shortcut, look for `client.palette.toggle` in `rex keymap`. The action names for custom bindings are `rexue_projects`, `rexue_worktrees`, `rexue_diff`, and `rexue_agents`.
+Run `rex config check` and then `rex config reload`. Open the Command Palette from the Rex tab bar and search for **Projects**, **Worktrees**, **Diff**, **Agents**, **Agents (Session)**, or **Agents (All)** in the Rexue category. To find your shortcut, look for `client.palette.toggle` in `rex keymap`. The action names for custom bindings are `rexue_projects`, `rexue_worktrees`, `rexue_diff`, `rexue_agents`, `rexue_agents_session`, and `rexue_agents_all`.
 
 If you only want **Projects** and **Worktrees**, omit `{ diff = true, agents = true }` and the plugin files. You can also enable `diff = true` or `agents = true` independently and copy only the corresponding `rexue_diff*.lua` or `rexue_agents.lua` files.
 When upgrading from the old command-line tool, remove its picker bindings and use the new settings below. The actions need no separate executable. To uninstall, remove the registration block and reload the config. Existing checkouts and branches stay in place.
@@ -87,14 +87,19 @@ The file list is capped at 2,000 entries and shows a persistent truncation notic
 
 ## Agents
 
-Run **Agents** (`rexue_agents`) to open a live dashboard (`rexue.agents.view`, registered via `rex.plugin` from `rexue_agents.lua`) tracking AI coding CLIs in the current session.
+Rexue registers three live dashboard commands backed by `rexue.agents.view` (registered via `rex.plugin` from `rexue_agents.lua`):
 
-- **Open behavior**: Singleton per session. First open creates a **right split pane** in the current tab (falling back to a new tab if invoked without a splittable block). Running **Agents** again focuses and selects the existing panel.
+- **Agents** (`rexue_agents`): shows AI coding CLIs in the **current tab** (default).
+- **Agents (Session)** (`rexue_agents_session`): shows AI coding CLIs across the **current session**.
+- **Agents (All)** (`rexue_agents_all`): shows AI coding CLIs across **all sessions**.
+
+- **Open behavior**: Every invocation opens a new **right split pane** in the current tab (falling back to a new tab if invoked without a splittable block). Repeating a command always opens another pane, and each tab can open its own Agents pane.
+- **Scope display**: The header shows the scope (`Tab`, `Session`, or `All sessions`) and matching empty message. Tab-scoped panes omit redundant tab labels on cards/rows; session-scoped panes show the tab label; all-sessions panes show `session · tab` (when named) and include `session_id` in the `d` detail view.
 - **Sort order**: Flat urgency order: `blocked` > `error` > `working` > `done` > `idle` > `unknown`, ties broken by `updated_at` descending, then full `block_id` ascending.
 - **Lifecycle**: `done` stays visible with an unread badge until you jump to it (`Enter`) or dismiss it (`x`). Normal exit (back to shell or pane closed) removes the row automatically. Exiting in `error` state or with a non-zero exit code keeps a dismissible error entry until cleared with `x` (bounded cap).
 - **Keys**:
   - Use `←` / `→` or `h` / `l` to step through members, and `↑` / `↓` to move between card rows. `j` / `k` still select the next or previous member. The selection follows the full `block_id` across redraws.
-  - `Enter`: recheck live `rex.session.view`, clear unread state, and focus/select the target pane while keeping the Agents panel open (vanished panes are handled safely)
+  - `Enter`: recheck live `rex.session.view`, clear unread state, and focus/select the target pane (including switching sessions for **Agents (All)**) while keeping the Agents panel open (vanished panes are handled safely)
   - `d` toggles the selected member’s process ID, block ID, full working directory and status details in the Message pane.
   - `x`: dismiss the selected unread `done` or exited `error` entry
   - `r`: refresh immediately
@@ -128,9 +133,9 @@ Status updates are driven by Rex events (`terminal.program_status_changed`, `ter
 
 Run `python3 tests/acceptance.py` on macOS with Rex, Git and Python 3.10+ installed. The suite starts a private Rex server with a temporary HOME, config, socket and state directory (copying `rexue.lua`, `rexue_diff*.lua`, `rexue_agents.lua`, `examples/init.lua`, `examples/rexue.toml`, and `tests/driver.lua`). It exercises real Git repositories, real Rex sessions, tabs, splits, Lua block plugins (**Diff** and **Agents**), terminal directories, and fake PTY CLI fixtures (all 6 CLIs, child-subprocess survival, spoofed OSC 7501 rejection, urgency sorting, L1/L3 fusion, lifecycle, narrow/wide `capture`, jump/dismiss/drawer, pixel bee indicators, and teardown). The test driver supplies picker answers and records client selection requests.
 
-For the client check, register all four actions and both plugins (`rexue_diff` and `rexue_agents`) in a test configuration and use a disposable repository containing modified, staged, deleted, renamed, untracked, binary, and CJK-named files plus multi-hunk unchanged stretches.
+For the client check, register all six actions and both plugins (`rexue_diff` and `rexue_agents`) in a test configuration and use a disposable repository containing modified, staged, deleted, renamed, untracked, binary, and CJK-named files plus multi-hunk unchanged stretches.
 
 1. Open **Projects**, select the project, then run **Worktrees → New Worktree**. Check that **← Back to Worktrees** returns without creating a branch or tab. Enter **New Worktree** again and create a checkout. Check the selected tab in the app, its working directory and `git worktree list --porcelain`. Select the checkout again to verify reuse. Delete it through **Worktrees**, verify the completion prompt, and check that the original tab and the branch remain.
 2. Run **Diff** inside the repository. Verify the pane opens as a right split with grouped sections (`Staged Changes`, `Changes`, `Untracked Files`). Toggle `m` (grouped/combined), `t` (tree/flat), `b` (sidebar), `v` (auto/sbs/unified) and `z` (expand/collapse all folds). Resize below 100 diff columns to verify auto-unified fallback. Invoke **Diff** again to verify focus and refresh reuse.
 3. In a wide side-by-side view, check a file with an insertion before a replacement. Verify continuous line numbers, a sloped band joining the offset lines, word highlights and accurate `[` / `]` navigation. Press `c` and compare both palettes, including CJK and tab alignment. The bands use terminal block characters, so their edges depend on the client's font and cell size.
-4. Open **Agents** in a tab and verify the right split. Invoke it from another tab and confirm that it reuses the same panel. With several agents, try 55, 56, 84 and 112 columns and check for one, two, three and four roster columns. Compare the bees in both themes. Navigate across and down, resize with the last member selected and check that Activity and Message follow the selection. Toggle `d` for details, rename the target tab and press `Enter` to jump to it. Use `x` to clear an unread completion or exited error and `q` to close the board.
+4. Open **Agents** in a tab and verify the right split only shows agents in that tab. Run **Agents** again in the same tab and in another tab to confirm repeated invocations always open a new pane. Run **Agents (Session)** to verify all agents in the current session appear with tab labels, and **Agents (All)** to verify agents across sessions appear with session labels and cross-session `Enter` jumping works. With several agents, try 55, 56, 84 and 112 columns and check for one, two, three and four roster columns. Compare the bees in both themes. Navigate across and down, resize with the last member selected and check that Activity and Message follow the selection. Toggle `d` for details, rename the target tab and press `Enter` to jump to it. Use `x` to clear an unread completion or exited error and `q` to close the board.
