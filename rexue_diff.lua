@@ -3,6 +3,8 @@
 
 local plugin_dir = rex.fs.script_dir()
 local git_mod = dofile(plugin_dir .. "/rexue_diff_git.lua")
+local sbs = dofile(plugin_dir .. "/rexue_diff_sbs.lua")
+local syntax = dofile(plugin_dir .. "/rexue_diff_syntax.lua")
 -- rex.exec is a callable table in Rex's luablock VM, and rex.time_left() returns seconds.
 git_mod.configure{
   exec = function(argv, opts) return rex.exec(argv, opts) end,
@@ -23,8 +25,74 @@ local function basename(path)
   return (path and path:match("([^/]+)/?$")) or path or ""
 end
 
-local function make_palettes()
+local DARK_BG, LIGHT_BG = "#151a21", "#fafafc"
+
+-- Build these styles once. The syntax foreground survives both the row tint
+-- and the stronger background on the words that changed.
+local function code_palette(dark)
   local S = rex.tui.style
+  local colors = dark and {
+    plain = "#e1e6ee", keyword = "#ff938b", constant = "#8ad9fa", type = "#8ad9fa",
+    func = "#90baff", number = "#d7b5ff", string = "#a8dfa0", comment = "#a5b3c4",
+    number_fg = "#96a4b6", rule = "#303846", focus = "#82baff",
+    ctx = DARK_BG, change = "#213651", add = "#163930", del = "#48282e",
+    word = "#375a84", edge = { change = "#84afff", add = "#68cfad", del = "#ff8c88" },
+  } or {
+    plain = "#252932", keyword = "#bf3028", constant = "#046b93", type = "#046b93",
+    func = "#1056cf", number = "#6034ac", string = "#1b7024", comment = "#666f80",
+    number_fg = "#8993a4", rule = "#e8ebf0", focus = "#2364d9",
+    ctx = LIGHT_BG, change = "#d9e4f7", add = "#d8e9e4", del = "#f9dfdf",
+    word = "#b9ceee", edge = { change = "#497ace", add = "#22876b", del = "#cc413b" },
+  }
+  local function tokens(bg)
+    local result = {}
+    for _, role in ipairs({"plain", "keyword", "constant", "type", "func", "number", "string", "comment"}) do
+      result[role] = S{ fg = colors[role], bg = bg, italic = role == "comment" }
+    end
+    return result
+  end
+  local p = {}
+  local word = tokens(colors.word)
+  for _, kind in ipairs({"ctx", "change", "add", "del"}) do
+    local bg, fg = colors[kind], colors.edge[kind]
+    local base = tokens(bg)
+    local line = {
+      text = base.plain,
+      style = function(role, hl) return hl and word[role] or base[role] end,
+      number = S{ fg = colors.number_fg, bg = bg },
+      cursor = S{ fg = colors.focus, bg = bg, bold = true },
+      rule = S{ fg = kind == "ctx" and colors.rule or bg, bg = bg },
+      edge = S{ fg = fg or colors.rule, bg = bg },
+    }
+    if fg then
+      line.stat = S{ fg = fg, bg = colors.ctx }
+      line.shades, line.cells = {}, {}
+      -- Nine coverage levels for the antialiased edges of a connector.
+      for i = 0, 8 do
+        local rgb = "#"
+        for j = 2, 6, 2 do
+          local a = tonumber(colors.ctx:sub(j, j+1), 16)
+          local b = tonumber(bg:sub(j, j+1), 16)
+          local c = tonumber(fg:sub(j, j+1), 16)
+          local tint = b + (c - b) * 0.18
+          rgb = rgb .. string.format("%02x", math.floor(a + (tint - a) * i / 8 + 0.5))
+        end
+        line.shades[i] = rgb
+      end
+      line.symbol = S{ fg = fg, bg = line.shades[8], bold = true }
+    end
+    p[kind] = line
+  end
+  return p
+end
+
+local function make_palettes()
+  -- A pane can use a different palette from the surrounding terminal.
+  local background = DARK_BG
+  local function S(opts)
+    opts.bg = opts.bg or background
+    return rex.tui.style(opts)
+  end
   local dark = {
     hdr = S{ fg = "#e6edf3", bg = "#1f242c", bold = true },
     hdr_dim = S{ fg = "#8b949e", bg = "#1f242c" },
@@ -48,7 +116,7 @@ local function make_palettes()
     del = S{ fg = "#ffd6d8", bg = "#2c1416" },
     del_hl = S{ fg = "#ffffff", bg = "#78262b", bold = true },
     del_sign = S{ fg = "#f85149", bg = "#2c1416", bold = true },
-    empty = S{ fg = "#3d444d", bg = "#13171e" },
+    code = code_palette(true),
     fold = S{ fg = "#8b949e", bg = "#1b222c" },
     fold_focus = S{ fg = "#e6edf3", bg = "#263344", bold = true },
     notice = S{ fg = "#d29922", bg = "#251f11" },
@@ -71,6 +139,7 @@ local function make_palettes()
     help_key = S{ fg = "#79c0ff", bg = "#1b222c", bold = true },
     help_title = S{ fg = "#ffffff", bg = "#253142", bold = true },
   }
+  background = LIGHT_BG
   local light = {
     hdr = S{ fg = "#1f2328", bg = "#eaeef2", bold = true },
     hdr_dim = S{ fg = "#57606a", bg = "#eaeef2" },
@@ -94,7 +163,7 @@ local function make_palettes()
     del = S{ fg = "#5b1218", bg = "#ffebe9" },
     del_hl = S{ fg = "#3c090d", bg = "#ffcecb", bold = true },
     del_sign = S{ fg = "#cf222e", bg = "#ffebe9", bold = true },
-    empty = S{ fg = "#d0d7de", bg = "#f6f8fa" },
+    code = code_palette(false),
     fold = S{ fg = "#57606a", bg = "#eef2f6" },
     fold_focus = S{ fg = "#1f2328", bg = "#dbe7f5", bold = true },
     notice = S{ fg = "#9a6700", bg = "#fff8c5" },
@@ -122,9 +191,14 @@ end
 
 local palettes = make_palettes()
 
-local function get_palette(frame)
-  if frame and frame.dark == false then return palettes.light end
-  return palettes.dark
+local function get_palette(self, frame)
+  -- Some Rex builds omit frame.dark. Let the user choose per pane there too.
+  local scheme = self.state.scheme or (frame.dark == false and "light" or "dark")
+  if scheme ~= self.cache.scheme then
+    self.cache.scheme = scheme
+    self.cache.tree_ver = (self.cache.tree_ver or 0) + 1
+  end
+  return palettes[scheme]
 end
 
 local function text_width(s)
@@ -151,18 +225,11 @@ local function render_sliced_spans(spans, fallback_text, start_col, max_cols, ba
   return { base_style(txt) }, used or 0
 end
 
-local function fmt_stats(add, del)
-  local parts = {}
-  if add and add > 0 then parts[#parts + 1] = "+" .. tostring(add) end
-  if del and del > 0 then parts[#parts + 1] = "-" .. tostring(del) end
-  return table.concat(parts, " ")
-end
-
 local function fmt_stats_spans(p, add, del, binary)
   if binary then return { p.stat_dim("bin") } end
   local out = {}
   if add and add > 0 then out[#out + 1] = p.stat_add("+" .. tostring(add)) end
-  if add and add > 0 and del and del > 0 then out[#out + 1] = " " end
+  if add and add > 0 and del and del > 0 then out[#out + 1] = p.stat_dim(" ") end
   if del and del > 0 then out[#out + 1] = p.stat_del("-" .. tostring(del)) end
   if #out == 0 then return "" end
   return out
@@ -243,6 +310,7 @@ local function rebuild_tree(self, prefer_key)
 end
 
 local function rebuild_view(self, layout, preserve_scroll)
+  self.cache.sbs = nil
   local diff_data = self.cache.active_diff
   if not diff_data then
     self.cache.view_rows = {}
@@ -255,6 +323,13 @@ local function rebuild_view(self, layout, preserve_scroll)
   local folds = self.cache.expanded_folds[diff_data.entry.key] or {}
   local view_rows, hunks = git_mod.build_view_rows(diff_data, layout, folds)
   self.cache.view_rows = view_rows or {}
+  -- Expanded folds may include numbers with more digits than any hunk.
+  local max_line = 1
+  for _, row in ipairs(self.cache.view_rows) do
+    max_line = math.max(max_line, row.old_ln or 0, row.new_ln or 0)
+  end
+  self.cache.gutter_width = math.max(3, #tostring(max_line))
+  if layout == "sbs" then self.cache.sbs = sbs.build(self.cache.view_rows) end
   self.cache.view_hunks = hunks or {}
   self.cache.view_mode_built = layout
   local total = #self.cache.view_rows
@@ -422,7 +497,31 @@ local function current_hunk_index(self)
   return active, #hunks
 end
 
+local function current_change(self)
+  local blocks = self.cache.sbs.blocks
+  local cur = self.cache.diff_cursor or 1
+  local index = 1
+  for i, block in ipairs(blocks) do
+    if block.first > cur then break end
+    index = i
+  end
+  return index, #blocks
+end
+
 local function jump_hunk(self, delta)
+  if self.cache.sbs and #self.cache.sbs.blocks > 0 then
+    local index, count = current_change(self)
+    local blocks = self.cache.sbs.blocks
+    local cur = self.cache.diff_cursor or 1
+    if delta > 0 and cur >= blocks[index].first then
+      index = index % count + 1
+    elseif delta < 0 and cur <= blocks[index].first then
+      index = (index - 2) % count + 1
+    end
+    self.cache.diff_cursor = blocks[index].first
+    ensure_cursor_visible(self)
+    return
+  end
   local hunks = self.cache.view_hunks or {}
   if #hunks == 0 then return end
   local cur = self.cache.diff_cursor or 1
@@ -529,6 +628,65 @@ local function toggle_tree_row(self, row, force_state)
   return true
 end
 
+-- The header and body use the same split, including on odd-width frames.
+local function split_widths(w)
+  local gap = math.min(w, w >= 120 and 8 or w >= 90 and 6 or w >= 40 and 4 or 1)
+  local left = math.floor((w - gap) / 2)
+  return left, gap, w - left - gap
+end
+
+local function draw_sbs_header(self, hdr, p, right_w)
+  local data, entry = self.cache.repo_data, current_entry(self)
+  local code = p.code
+  local main, dim = code.ctx.text, code.ctx.number
+  hdr:fill(main)
+  if hdr.width > right_w then
+    local side
+    side, hdr = hdr:cut_left(hdr.width - right_w)
+    local label = basename(self.state.repo) .. (data.branch and " (" .. data.branch .. ")" or "")
+    side:print(1, 1, p.hdr(rex.text.pad(rex.text.truncate(" " .. label, side.width), side.width)))
+  end
+
+  local left_w, gap, right = split_widths(right_w)
+  local ll, rl = entry.left_label or "Old", entry.right_label or "New"
+  local hash = ll == "HEAD" and data.head and (" · " .. data.head:sub(1, 7)) or ""
+  local path = entry.orig_path and (entry.orig_path .. " → " .. entry.path) or entry.path
+  local prefix = " " .. ll
+  if text_width(prefix .. hash) + 6 > left_w then hash = "" end
+  local avail = left_w - text_width(prefix .. hash) - 2
+  if avail > 1 and text_width(path) > avail then
+    path = "…" .. rex.text.truncate_left(path, avail - 1)
+  end
+  local name = avail > 0 and "  " .. rex.text.truncate_left(path, avail) or ""
+  if left_w > 0 then
+    hdr:print(1, 1, main(rex.text.truncate(prefix, left_w)), dim(hash .. name))
+  end
+
+  local i, total = current_change(self)
+  local count = total > 0 and (i .. " / " .. total .. "  ") or ""
+  local stats = self.cache.active_diff.stats or {}
+  local add, del = entry.add or stats.add or 0, entry.del or stats.del or 0
+  local plus = add > 0 and ("+" .. add .. " ") or ""
+  local minus = del > 0 and ("-" .. del .. " ") or ""
+  local mode = self.state.layout_pref == "auto" and "auto·sbs" or "sbs"
+  local tag = "  " .. mode .. " "
+  local warning = data.truncated and ("truncated(" .. MAX_FILES .. "+) ") or ""
+  local room = right - text_width(rl) - 2
+  local keys = total > 0 and "  [ ]  p n" or ""
+  if text_width(count .. plus .. minus .. keys .. tag .. warning) <= room - 6 then
+    tag = keys .. tag
+  end
+  if text_width(count .. plus .. minus .. tag .. warning) > room then count = "" end
+  if text_width(plus .. minus .. tag .. warning) > room then plus, minus = "", "" end
+  if text_width(tag .. warning) > right then tag = "" end
+  local label_room = right - text_width(count .. plus .. minus .. tag .. warning)
+  if label_room > 1 then
+    local pad = math.min(7, math.max(1, label_room - text_width(rl) - 1))
+    hdr:print(left_w + gap + pad + 1, 1, main(rex.text.truncate(rl, label_room - pad)))
+  end
+  hdr:print_right(1, dim(count), code.add.stat(plus), code.del.stat(minus), dim(tag), p.notice(warning))
+end
+
 local function draw_header(self, hdr, p, right_w)
   hdr:fill(p.hdr)
   local w = hdr.width
@@ -631,6 +789,8 @@ local function draw_file_list(self, pane, p)
   local focus_tag = (self.state.focus == "files") and "F" or "D"
   local ver = (self.cache.tree_ver or 0)
   local lst = pane:list{
+    style = p.ctx,
+    selected_style = p.fold_focus,
     columns = {
       { width = 2 },
       { width = "auto" },
@@ -683,17 +843,6 @@ local function draw_diff_subheader(self, sub, p, layout)
     local text = " " .. path_str .. "  [" .. ll .. " → " .. rl .. "]"
     sub:print(1, 1, p.sub_hi(rex.text.truncate(text, math.max(1, sub.width))))
   end
-end
-
-local function gutter_width(diff_data)
-  local max_ln = 1
-  if diff_data and diff_data.lines then
-    for _, ln in ipairs(diff_data.lines) do
-      if ln.old_ln and ln.old_ln > max_ln then max_ln = ln.old_ln end
-      if ln.new_ln and ln.new_ln > max_ln then max_ln = ln.new_ln end
-    end
-  end
-  return math.max(3, #tostring(max_ln))
 end
 
 local function draw_unified_row(line_frame, p, r, gw, is_cur, hscroll)
@@ -761,103 +910,135 @@ local function draw_unified_row(line_frame, p, r, gw, is_cur, hscroll)
   )
 end
 
-local function draw_sbs_half(line_frame, x0, half_w, p, ln_num, side_kind, text, spans, gw, hscroll)
-  if half_w <= 0 then return end
-  if side_kind == "empty" then
-    local filler = string.rep("·", half_w)
-    line_frame:print(x0, 1, p.empty(filler))
-    return
+local fractions = { "▁", "▂", "▃", "▄", "▅", "▆", "▇" }
+
+-- Approximate two smooth curves with the foreground/background of fractional
+-- block characters. Average four samples across a cell to soften steep edges.
+local function ribbon_cell(style, top, bottom, y)
+  local edge = (top[2] + top[3]) / 2 - y
+  if edge <= 0 then edge = (bottom[2] + bottom[3]) / 2 - y end
+  local split = math.max(1, math.min(7, math.floor(edge * 8 + 0.5)))
+  local mid = split / 8
+  local upper, lower = 0, 0
+  for k = 1, 4 do
+    local a, b = top[k] - y, bottom[k] - y
+    upper = upper + math.max(0, math.min(mid, b) - math.max(0, a))
+    lower = lower + math.max(0, math.min(1, b) - math.max(mid, a))
   end
-  local row_st, hl_st, sign_st, g_st, sign_ch
-  if side_kind == "add" then
-    row_st, hl_st, sign_st, g_st, sign_ch = p.add, p.add_hl, p.add_sign, p.gutter_add, "+"
-  elseif side_kind == "del" then
-    row_st, hl_st, sign_st, g_st, sign_ch = p.del, p.del_hl, p.del_sign, p.gutter_del, "-"
-  else
-    row_st, hl_st, sign_st, g_st, sign_ch = p.ctx, p.ctx, p.gutter, p.gutter, " "
+  local hi = math.floor(upper * 2 / mid + 0.5)
+  local lo = math.floor(lower * 2 / (1 - mid) + 0.5)
+  if hi == 0 and lo == 0 then return nil end
+  local key = hi * 9 + lo
+  if not style.cells[key] then
+    style.cells[key] = rex.tui.style{ fg = style.shades[lo], bg = style.shades[hi] }
   end
-  local num_s = pad_num(ln_num, gw)
-  local prefix_w = gw + 1 + 2 -- num + space + "+ "
-  local code_w = math.max(0, half_w - prefix_w)
-  local sliced, used_cols = render_sliced_spans(spans, text, hscroll, code_w, row_st, hl_st)
-  local out_parts = { g_st(num_s), row_st(" "), sign_st(sign_ch .. " ") }
-  for _, sp in ipairs(sliced) do
-    out_parts[#out_parts + 1] = sp
-  end
-  local rem = half_w - prefix_w - used_cols
-  if rem > 0 then out_parts[#out_parts + 1] = row_st(string.rep(" ", rem)) end
-  line_frame:print(x0, 1, unpack(out_parts))
+  return style.cells[key](hi == lo and " " or fractions[8 - split])
 end
 
-local function draw_sbs_row(line_frame, p, r, gw, is_cur, hscroll)
-  local w = line_frame.width
-  local kind = r.kind
-  if kind == "fold" then
-    local st = is_cur and p.fold_focus or p.fold
-    line_frame:fill(st)
-    local label = r.text or r.label or ("⋯ " .. tostring(r.count or 0) .. " unchanged lines ⋯")
-    if is_cur then label = "▸ " .. label else label = "  " .. label end
-    local lpad = math.max(1, math.floor((w - text_width(label)) / 2))
-    line_frame:print(lpad, 1, st(rex.text.truncate(label, w)))
-    return
-  end
-  if kind == "meta" then
-    local sep = 3 -- " │ "
-    local half = math.floor((w - sep) / 2)
-    local right_w = w - half - sep
-    local blank = string.rep(" ", gw)
-    if r.old_text then
-      local ltext = rex.text.truncate(blank .. " " .. r.old_text, half)
-      local lpad = math.max(0, half - text_width(ltext))
-      line_frame:print(1, 1, p.fold(ltext .. string.rep(" ", lpad)))
-    else
-      line_frame:print(1, 1, p.empty(string.rep("·", half)))
+local function draw_ribbons(gap, code, blocks, old_skip, new_skip)
+  local w, h = gap.width, gap.height
+  local top, bottom = {}, {}
+  for _, block in ipairs(blocks) do
+    local a, b = block.a - old_skip, block.b - new_skip
+    local c, d = block.c - old_skip, block.d - new_skip
+    if a >= h and b >= h then break end
+    if c > 0 or d > 0 then
+      local style = code[block.kind]
+      for x = 1, w do
+        for k = 1, 4 do
+          local t = (x - 1 + (k - 0.5) / 4) / w
+          t = t * t * (3 - 2 * t)
+          top[k], bottom[k] = a + (b - a) * t, c + (d - c) * t
+        end
+        local first = math.max(0, math.floor(math.min(top[1], top[4])))
+        local last = math.min(h, math.ceil(math.max(bottom[1], bottom[4])))
+        for y = first, last - 1 do
+          local cell = ribbon_cell(style, top, bottom, y)
+          if cell then gap:print(x, y + 1, cell) end
+        end
+      end
+      local added = block.kind == "add"
+      local y = added and b or a
+      if y >= 0 and y < h then
+        local mark = added and "+" or block.kind == "del" and "−" or "»"
+        gap:print(added and w or 1, y + 1, style.symbol(mark))
+      end
     end
-    if is_cur then
-      line_frame:print(1 + half, 1, p.cursor_mark("▎"), p.border("│"), p.border(" "))
-    else
-      line_frame:print(1 + half, 1, p.border(" │ "))
-    end
-    if r.new_text then
-      local rtext = rex.text.truncate(blank .. " " .. r.new_text, right_w)
-      local rpad = math.max(0, right_w - text_width(rtext))
-      line_frame:print(1 + half + sep, 1, p.fold(rtext .. string.rep(" ", rpad)))
-    else
-      line_frame:print(1 + half + sep, 1, p.empty(string.rep("·", right_w)))
-    end
-    return
   end
-  if kind == "notice" or kind == "header" then
-    local st = kind == "notice" and p.notice or p.sub
-    line_frame:fill(st)
-    line_frame:print(1, 1, st(rex.text.truncate(" " .. (r.text or ""), w)))
-    return
-  end
+end
 
-  local sep = 3 -- " │ "
-  local half = math.floor((w - sep) / 2)
-  local right_w = w - half - sep
-  local lk, rk
-  if kind == "change" then
-    lk, rk = "del", "add"
-  elseif kind == "del" then
-    lk, rk = "del", "empty"
-  elseif kind == "add" then
-    lk, rk = "empty", "add"
-  else
-    lk, rk = "ctx", "ctx"
+local function draw_column(self, body, p, indices, skip, old, gw)
+  local w = body.width
+  if w == 0 then return end
+  local diff = self.cache
+  local entry = current_entry(self)
+  local path = old and entry.orig_path or entry.path
+  local code = p.code
+  local cursor = self.state.focus == "diff" and diff.diff_cursor
+  -- Leave room for the inner line-number gutter, rule and margin.
+  local gutter_w = math.min(gw + 3, math.max(0, w - 2))
+  local code_w = math.max(0, w - gutter_w - 2)
+  for y = 1, math.min(body.height, #indices - skip) do
+    local idx = indices[skip + y]
+    local row = diff.view_rows[idx]
+    local selected = idx == cursor
+    local line
+    line, body = body:cut_top(1)
+    local kind = row.kind
+    if kind == "fold" then
+      local st = selected and p.fold_focus or p.fold
+      local label = (selected and "▸ " or "") .. row.text
+      line:fill(st)
+      line:print(math.max(1, math.floor((w - text_width(label)) / 2)), 1, st(rex.text.truncate(label, w)))
+    elseif kind == "header" or kind == "notice" then
+      local st = kind == "notice" and p.notice or p.sub
+      line:fill(st)
+      line:print(1, 1, st(rex.text.truncate(" " .. row.text, w)))
+    else
+      local st = code[kind] or code.ctx
+      local text = old and row.old_text or row.new_text
+      local num = old and row.old_ln or row.new_ln
+      local spans = old and row.old_spans or row.new_spans
+      line:fill(st.text)
+      if gutter_w >= 4 then
+        local number = selected and st.cursor or st.number
+        local rule = selected and st.cursor("▎") or st.rule("│")
+        local label = number(" " .. pad_num(num, gutter_w - 3) .. " ")
+        if old then
+          line:print(w - gutter_w + 1, 1, rule, label)
+        else
+          line:print(1, 1, label, rule)
+        end
+      end
+      local x = old and 2 or gutter_w + 2
+      if kind == "meta" and code_w > 0 then
+        line:print(x, 1, p.fold(rex.text.truncate(text or "", code_w)))
+      elseif code_w > 0 and text and text ~= "" then
+        local parts = syntax.paint(path, text, spans, diff.hscroll or 0, code_w, git_mod, st.style)
+        if #parts > 0 then line:print(x, 1, unpack(parts)) end
+      end
+      if kind == "add" or kind == "del" or kind == "change" then
+        if not old or kind == "del" then line:print(old and 1 or w, 1, st.edge("▎")) end
+      end
+    end
   end
-  draw_sbs_half(line_frame, 1, half, p, r.old_ln, lk, r.old_text, r.old_spans, gw, hscroll)
-  if is_cur then
-    line_frame:print(1 + half, 1, p.cursor_mark("▎"), p.border("│"), p.border(" "))
-  else
-    line_frame:print(1 + half, 1, p.border(" │ "))
-  end
-  draw_sbs_half(line_frame, 1 + half + sep, right_w, p, r.new_ln, rk, r.new_text, r.new_spans, gw, hscroll)
+end
+
+local function draw_sbs(self, body, p, gw)
+  local model = self.cache.sbs
+  local old_skip, new_skip = sbs.offsets(model, self.cache.diff_scroll, self.cache.diff_cursor, body.height)
+  local left_w, gap_w = split_widths(body.width)
+  body:fill(p.code.ctx.text)
+  local left, rest = body:cut_left(left_w)
+  local gap, right = rest:cut_left(gap_w)
+  draw_column(self, left, p, model.left, old_skip, true, gw)
+  draw_column(self, right, p, model.right, new_skip, false, gw)
+  draw_ribbons(gap, p.code, model.blocks, old_skip, new_skip)
 end
 
 local function draw_diff_body(self, body, p, layout)
   self.cache.last_diff_h = body.height
+  ensure_cursor_visible(self)
   local diff_data = self.cache.active_diff
   if not diff_data then
     local msg = self.cache.error_msg or "Select a file to inspect its diff"
@@ -870,7 +1051,12 @@ local function draw_diff_body(self, body, p, layout)
     body:print(2, 2, p.stat_dim(msg))
     return
   end
-  local gw = gutter_width(diff_data)
+  local gw = self.cache.gutter_width
+  -- A file-level notice (e.g. a binary file) spans the whole diff.
+  if layout == "sbs" and not (#rows == 1 and rows[1].kind == "notice") then
+    draw_sbs(self, body, p, gw)
+    return
+  end
   local scr = math.max(1, self.cache.diff_scroll or 1)
   local cur = self.cache.diff_cursor or 1
   local is_diff_focus = self.state.focus == "diff"
@@ -883,11 +1069,7 @@ local function draw_diff_body(self, body, p, layout)
     local r = rows[idx]
     if r then
       local is_cur = is_diff_focus and (idx == cur)
-      if layout == "sbs" then
-        draw_sbs_row(ln, p, r, gw, is_cur, hscroll)
-      else
-        draw_unified_row(ln, p, r, gw, is_cur, hscroll)
-      end
+      draw_unified_row(ln, p, r, gw, is_cur, hscroll)
     end
   end
 end
@@ -896,7 +1078,7 @@ local function draw_help(body, p)
   local items = {
     { "Tab", "Switch focus between file list and diff" },
     { "j / k / ↑ / ↓", "Move selection or scroll diff" },
-    { "] / [", "Next / previous hunk" },
+    { "] / [", "Next / previous change (unified: hunk)" },
     { "n / p  (} / {)", "Next / previous file" },
     { "Enter / Space", "Open file or toggle group / dir / fold" },
     { "z / f", "Expand / collapse all unchanged regions" },
@@ -904,6 +1086,7 @@ local function draw_help(body, p)
     { "t", "Toggle Tree / Flat file list" },
     { "b", "Show / hide left file sidebar" },
     { "v", "Cycle layout: auto → sbs → unified" },
+    { "c", "Switch light / dark colors" },
     { "h / l  (H / L)", "Horizontal scroll 4 cols (16 cols)" },
     { "0", "Reset horizontal scroll" },
     { "r", "Refresh repository status and diff" },
@@ -956,7 +1139,7 @@ local function draw_footer(self, foot, p)
     foot:hints{
       { key = "Tab", label = "files" },
       { key = "j/k", label = "scroll" },
-      { key = "]/[", label = "hunk" },
+      { key = "]/[", label = self.cache.sbs and "change" or "hunk" },
       { key = "n/p", label = "file" },
       { key = "↵", label = "fold" },
       { key = "z", label = "folds" },
@@ -1033,6 +1216,10 @@ local function handle_key(self, ev)
   if ch == "b" then
     self.state.show_sidebar = not self.state.show_sidebar
     if not self.state.show_sidebar then self.state.focus = "diff" end
+    return true
+  end
+  if ch == "c" then
+    self.state.scheme = self.cache.scheme == "light" and "dark" or "light"
     return true
   end
   if ch == "v" then
@@ -1310,7 +1497,8 @@ rex.block_type{
     return handle_key(self, ev)
   end,
   draw = function(self, frame)
-    local p = get_palette(frame)
+    local p = get_palette(self, frame)
+    frame:fill(p.ctx)
     local fw, fh = frame.width, frame.height
     self.cache.last_width = fw
     self.cache.last_height = fh
@@ -1328,11 +1516,18 @@ rex.block_type{
     end
 
     local hdr, body = frame:cut_top(1)
-    local foot
-    body, foot = body:cut_bottom(1)
-
-    draw_header(self, hdr, p, right_w)
-    draw_footer(self, foot, p)
+    local compact = layout == "sbs" and right_w >= 50 and current_entry(self)
+      and self.cache.active_diff and not self.cache.active_diff.error and not self.cache.error_msg
+    if compact then
+      draw_sbs_header(self, hdr, p, right_w)
+    else
+      draw_header(self, hdr, p, right_w)
+    end
+    if show_side or not compact or self.cache.status_msg or self.cache.help then
+      local foot
+      body, foot = body:cut_bottom(1)
+      draw_footer(self, foot, p)
+    end
 
     if self.cache.help then
       draw_help(body, p)
@@ -1351,8 +1546,11 @@ rex.block_type{
       end
     end
 
-    local sub_hdr, diff_body = right_pane:cut_top(1)
-    draw_diff_subheader(self, sub_hdr, p, layout)
-    draw_diff_body(self, diff_body, p, layout)
+    if not compact then
+      local sub_hdr
+      sub_hdr, right_pane = right_pane:cut_top(1)
+      draw_diff_subheader(self, sub_hdr, p, layout)
+    end
+    draw_diff_body(self, right_pane, p, layout)
   end,
 }

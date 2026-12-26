@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -21,6 +22,7 @@ class RexueBase(unittest.TestCase):
         self.env.update(HOME=str(home), LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.endpoint = "unix://" + str(home / "test.sock")
         for f in ("rexue.lua", "rexue_diff.lua", "rexue_diff_git.lua",
+                  "rexue_diff_syntax.lua", "rexue_diff_sbs.lua",
                   "examples/init.lua", "examples/rexue.toml", "tests/driver.lua"):
             shutil.copy(ROOT / f, home)
         self.settings = home / "rexue.toml"
@@ -779,6 +781,128 @@ class RexueDiff(RexueBase):
         self.send_keys(diff_bid, "r")
         ref_info = self.wait_info(diff_bid, lambda d: d.get("refresh_count", 0) > before_ref and d.get("file_count") == 3)
         self.assertEqual(ref_info["file_count"], 3)
+
+    def test_sbs_independent_gutters_and_offset_word_edits(self):
+        short = ["use std::fmt;", "const TIMEOUT: u64 = 1200;", "fn dispatch() {}"]
+        long = [short[0], "// Request timeout", "// In milliseconds", "const TIMEOUT: u64 = 2400;", short[-1]]
+        cases = [("insert.rs", short, long, "+3 -1", "22;57;48"),
+                 ("remove.rs", long, short, "+1 -3", "72;40;46")]
+        for path, old, *_ in cases:
+            (self.main / path).write_text("\n".join(old) + "\n")
+        self.git("add", "insert.rs", "remove.rs")
+        self.commit(self.main, "Rust constants")
+        head = self.git("rev-parse", "--short", "HEAD")
+        for path, _, new, *_ in cases:
+            (self.main / path).write_text("\n".join(new) + "\n")
+
+        width = 164
+        diff_bid = self.open_diff()["block_ids"][0]
+        self.wait_info(diff_bid, lambda d: d.get("effective_layout") == "sbs", size=(width, 32))
+        self.send_keys(diff_bid, "m", "b")
+        self.wait_info(diff_bid, lambda d: d["scope"] == "combined" and not d["show_sidebar"], render=False)
+        for path, old, new, stats, comment_bg in cases:
+            with self.subTest(path=path):
+                self.select_file(diff_bid, path)
+                screen = self.wait_capture(diff_bid, lambda s: path in s and short[0] in s)
+                self.assertRegex(screen, rf"HEAD · {head}.*Working Tree.*{re.escape(stats)}")
+                self.assertNotIn("···", screen)
+
+                # Both panes start together and flow continuously past the two extra lines.
+                rows = screen.splitlines()
+                start = next(i for i, row in enumerate(rows) if short[0] in row)
+                for i, code in enumerate(old, 1):
+                    self.assertRegex(rows[start + i - 1][:width // 2], rf"{re.escape(code)}\s*[│▎]\s*{i}\b")
+                for i, code in enumerate(new, 1):
+                    self.assertRegex(rows[start + i - 1][width // 2:], rf"\b{i}\s*[│▎]\s*{re.escape(code)}")
+
+                # Rex resets the VT style between runs. Check the colors on the code itself.
+                runs = self.capture(diff_bid, fmt="vt").split("\x1b[0m")
+
+                def colors(token, channel=48):
+                    return [rgb for run in runs if token in run
+                            for rgb in re.findall(rf"\x1b\[{channel};2;(\d+;\d+;\d+)m", run)]
+
+                self.assertEqual(colors("//"), [comment_bg] * 2)
+                self.assertEqual(colors("const"), ["33;54;81"] * 2)
+                self.assertEqual(colors("1200"), ["55;90;132"])
+                self.assertEqual(colors("2400"), ["55;90;132"])
+                keywords, functions = colors("fn", 38), colors("dispatch", 38)
+                self.assertEqual((len(keywords), len(functions)), (2, 2))
+                self.assertNotEqual(keywords, functions)
+
+    def test_sbs_change_navigation_and_palette(self):
+        path = self.main / "settings.lua"
+        path.write_text('local n = 1\n\t-- 设置\nreturn n\n')
+        self.git("add", path)
+        self.commit(self.main, "settings")
+        path.write_text('local n = 2\n\t-- 设置\nprint(n)\nreturn n\n')
+        bid = self.open_diff()["block_ids"][0]
+        self.wait_info(bid, lambda d: d["effective_layout"] == "sbs", size=(153, 24))
+        self.send_keys(bid, "b")
+        initial = self.wait_capture(bid, lambda s: "1 / 2" in s)
+        self.assertEqual(initial.count("-- 设置"), 2)
+        self.assertIn("»", initial)
+        self.assertEqual(self.diff_info(bid)["hunk_count"], 1)
+        self.send_keys(bid, "]")
+        self.wait_capture(bid, lambda s: "2 / 2" in s)
+        self.assertEqual(self.diff_info(bid)["diff_cursor"], 3)
+        self.send_keys(bid, "c", "[")
+        self.wait_capture(bid, lambda s: "1 / 2" in s)
+        light = self.capture(bid, fmt="vt")
+        self.assertIn("48;2;217;228;247", light)
+        self.assertIn("48;2;216;233;228", light)
+        self.send_keys(bid, "c", "[")
+        self.wait_capture(bid, lambda s: "2 / 2" in s)
+        self.assertIn("48;2;33;54;81", self.capture(bid, fmt="vt"))
+        self.send_keys(bid, "v", "v")
+        self.wait_info(bid, lambda d: d["effective_layout"] == "unified", render=False)
+        unified = self.capture(bid)
+        self.assertIn("local n = 1", unified)
+        self.assertIn("local n = 2", unified)
+        self.assertIn("print(n)", unified)
+        self.assertNotIn("»", unified)
+
+    def test_sbs_expanded_gutter_width_and_binary_notice(self):
+        path = self.main / "lines.lua"
+        tail = "".join(f"-- row {i}\n" for i in range(2, 1004))
+        path.write_text("local value = 0\n" + tail)
+        self.git("add", "lines.lua")
+        self.commit(self.main, "long tail")
+        path.write_text("local value = 1\n" + tail)
+        (self.main / "image.dat").write_bytes(b"\x00\x01")
+        bid = self.open_diff()["block_ids"][0]
+        self.wait_info(bid, lambda d: d["effective_layout"] == "sbs", size=(140, 18))
+        self.send_keys(bid, "b", "z", "shift+g")
+        screen = self.wait_capture(bid, lambda s: "-- row 1003" in s)
+        last = next(row for row in screen.splitlines() if "-- row 1003" in row)
+        self.assertRegex(last, r"-- row 1003\s+▎\s+1003\s+1003\s+▎\s+-- row 1003")
+        self.send_keys(bid, "n")
+        binary = self.wait_capture(bid, lambda s: "binary file" in s)
+        self.assertEqual(binary.count("binary file"), 1)
+
+    def test_sbs_navigation_past_large_insertion_to_fold(self):
+        path = self.main / "items.lua"
+        lines = [f"local item_{i} = {i}\n" for i in range(1, 11)]
+        path.write_text("".join(lines))
+        self.git("add", path)
+        self.commit(self.main, "seed items")
+        inserted = [f"-- inserted {i}\n" for i in range(1, 49)]
+        path.write_text("".join(lines[:1] + inserted + lines[1:]))
+
+        diff_bid = self.open_diff()["block_ids"][0]
+        self.wait_info(diff_bid, lambda d: d.get("effective_layout") == "sbs", size=(164, 20))
+        self.send_keys(diff_bid, "b", "shift+g")
+        self.wait_info(diff_bid, lambda d: d["diff_cursor"] == d["view_row_count"], render=False)
+        screen = self.wait_capture(diff_bid, lambda s: "inserted 48" in s and "unchanged lines" in s)
+        # The short pane stays visible when the other pane scrolls to the trailing fold.
+        self.assertEqual(screen.count("item_1 = 1"), 1)
+        self.assertEqual(screen.count("item_2 = 2"), 2)
+        self.send_keys(diff_bid, "enter", "shift+g")
+        self.wait_info(diff_bid, lambda d: d["expanded_fold_count"] == 1, render=False)
+        expanded = self.wait_capture(diff_bid, lambda s: s.count("item_10 = 10") == 2)
+        self.assertNotIn("unchanged lines", expanded)
+        self.send_keys(diff_bid, "g")
+        self.wait_capture(diff_bid, lambda s: s.count("item_1 = 1") == 2 and "inserted 1" in s)
 
     def test_layout_toggle_and_auto_fallback(self):
         (self.main / "tracked").write_text("fixture\nnew line here\n")

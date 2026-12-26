@@ -11,7 +11,7 @@ From this checkout, copy the modules and initial settings beside Rex's `init.lua
 ```sh
 dir="${XDG_CONFIG_HOME:-$HOME/.config}/rex"
 mkdir -p "$dir"
-cp rexue.lua rexue_diff.lua rexue_diff_git.lua "$dir/"
+cp rexue.lua rexue_diff.lua rexue_diff_git.lua rexue_diff_sbs.lua rexue_diff_syntax.lua "$dir/"
 cp -n examples/rexue.toml "$dir/"
 ```
 
@@ -26,7 +26,7 @@ end
 
 Run `rex config check` and then `rex config reload`. Open the Command Palette from the Rex tab bar and search for **Projects**, **Worktrees**, or **Diff** in the Rexue category. To find your shortcut, look for `client.palette.toggle` in `rex keymap`. The action names for custom bindings are `rexue_projects`, `rexue_worktrees`, and `rexue_diff`.
 
-If you only want **Projects** and **Worktrees**, omit `{ diff = true }` and the two `rexue_diff*.lua` files.
+If you only want **Projects** and **Worktrees**, omit `{ diff = true }` and the `rexue_diff*.lua` files.
 
 When upgrading from the old command-line tool, remove its picker bindings and use the new settings below. The actions need no separate executable. To uninstall, remove the registration block and reload the config. Existing checkouts and branches stay in place.
 
@@ -72,12 +72,14 @@ The Diff view is strictly read-only—it never stages, unstages, discards, or ed
 
 - **Scope (`m`)**: toggles between **Grouped** (`Conflicts`, `Staged Changes`, `Changes`, `Untracked Files` with `??` badge) and **Combined** (`HEAD` vs Working Tree, including untracked files).
 - **File list**: shows status badges (`M`, `A`, `D`, `R`, `C`, `U`, `??`), `+N`/`-M` stats (or `bin`), and collapsible group/directory headers. Press `t` to toggle **tree** vs **flat**, and `b` to show/hide the left sidebar.
-- **Diff layout (`v`)**: cycles `auto` → `sbs` (side-by-side) → `unified`. In `auto` mode, panes narrower than 100 columns fall back to **unified** automatically; hiding the sidebar (`b`) reclaims width for side-by-side.
-- **Unchanged regions**: runs Git diff with `--unified=2 --inter-hunk-context=0` and folds unchanged stretches into `⋯ N unchanged lines ⋯`. Press `Enter` or `Space` on a fold row to toggle it, or `z` / `f` to expand/collapse all folds.
+- **Diff layout (`v`)** cycles `auto` → `sbs` (side-by-side) → `unified`. In `auto`, the diff area needs 100 columns for side-by-side. Hide the sidebar with `b` to give the code more space.
+- **Side-by-side** places line numbers in the middle and lets each file flow continuously. Bands between the files connect blue replacements, green additions and red deletions. Stronger backgrounds mark changed words. The header shows the compared versions, file path, current change, and line counts as space allows.
+- Press **`c`** to switch between light and dark colors for this pane. Rexue uses the client's theme when Rex reports it and defaults to dark otherwise. Side-by-side uses simple line-based syntax highlighting for Rust, Lua, Python, JavaScript, TypeScript, Go, C-family files and JSON. Other files and lines over 1,024 bytes keep the diff coloring.
+- Rexue runs Git diff with `--unified=2 --inter-hunk-context=0` and folds **unchanged regions** into `⋯ N unchanged lines ⋯`. Press `Enter` or `Space` on a fold row to toggle it, or `z` / `f` to expand/collapse all folds.
 - **Navigation**:
   - `Tab` switches focus between the file list and the diff pane.
   - `j` / `k` or `↑` / `↓` moves the selection or scrolls the diff.
-  - `]` / `[` jumps to the next or previous hunk; `n` / `p` (or `}` / `{`) jumps to the next or previous file.
+  - `]` / `[` jumps between change blocks in side-by-side and between Git hunks in unified. `n` / `p` (or `}` / `{`) jumps to the next or previous file.
   - `h` / `l` (or `←` / `→`) scrolls horizontally by 4 columns; `H` / `L` by 16 columns; `0` resets horizontal scroll.
   - `r` refreshes repository status and the active file diff; `q` closes the diff pane.
   - `?` toggles the compact help overlay.
@@ -91,4 +93,5 @@ Run `python3 tests/acceptance.py` on macOS with Rex, Git and Python 3.10+ instal
 For the client check, register the actions and `rexue_diff` plugin in a test configuration and use a disposable repository containing modified, staged, deleted, renamed, untracked, binary, and CJK-named files plus multi-hunk unchanged stretches.
 
 1. Open **Projects**, select the project, then run **Worktrees → New Worktree**. Check that **← Back to Worktrees** returns without creating a branch or tab. Enter **New Worktree** again and create a checkout. Check the selected tab in the app, its working directory and `git worktree list --porcelain`. Select the checkout again to verify reuse. Delete it through **Worktrees**, verify the completion prompt, and check that the original tab and the branch remain.
-2. Run **Diff** inside the repository. Verify the pane opens as a right split, displays grouped sections (`Staged Changes`, `Changes`, `Untracked Files`), dual line-number gutters, full-row tints with word-level highlights, and collapsible `⋯ N unchanged lines ⋯` rows. Toggle `m` (grouped/combined), `t` (tree/flat), `b` (sidebar), `v` (auto/sbs/unified), `z` (expand/collapse all folds), resize narrow (< 100 diff cols) to verify auto-unified fallback, and invoke **Diff** again to verify focus + refresh reuse. Confirm in Winc side by side that layout density, contrast, and CJK/tab alignment look right on both dark and light Rex themes.
+2. Run **Diff** inside the repository. Verify the pane opens as a right split with grouped sections (`Staged Changes`, `Changes`, `Untracked Files`). Toggle `m` (grouped/combined), `t` (tree/flat), `b` (sidebar), `v` (auto/sbs/unified) and `z` (expand/collapse all folds). Resize below 100 diff columns to verify auto-unified fallback. Invoke **Diff** again to verify focus and refresh reuse.
+3. In a wide side-by-side view, check a file with an insertion before a replacement. Verify continuous line numbers, a sloped band joining the offset lines, word highlights and accurate `[` / `]` navigation. Press `c` and compare both palettes, including CJK and tab alignment. The bands use terminal block characters, so their edges depend on the client's font and cell size.
