@@ -477,28 +477,6 @@ local function open_diff(ctx)
   return split
 end
 
-local function find_agents_block(sid)
-  local targets = {}
-  local list = rex.call("session.list_blocks", { session_id = sid })
-  for _, block in ipairs(list and list.blocks or {}) do
-    if block.flavor == agents_flavor and block.placement == "detached" then
-      local frame = rex.call("block.method", {
-        session_id = sid, block_id = block.block_id, method = "image_frame",
-      })
-      if frame and frame.target then targets[frame.target] = true end
-    end
-  end
-  local snapshot = view(sid)
-  for _, window in ipairs(snapshot.windows or {}) do
-    for _, b in ipairs(blocks(window)) do
-      if b.flavor == agents_flavor or (b.creator_name == terminal and targets[b.block_id]) then
-        return { window_id = window.window_id, block_id = b.block_id }
-      end
-    end
-  end
-  return nil
-end
-
 local function find_block_window(sid, bid)
   if not bid then return nil end
   local snapshot = view(sid)
@@ -510,7 +488,16 @@ local function find_block_window(sid, bid)
   return nil
 end
 
-local function agents_layout(sid)
+local function agents_label(scope)
+  if scope == "session" then return "Agents (Session)" end
+  if scope == "all" then return "Agents (All)" end
+  return "Agents"
+end
+
+local function agents_layout(sid, scope, window_id)
+  local label = agents_label(scope)
+  local opts = { scope = scope }
+  if scope == "tab" and window_id then opts.window_id = window_id end
   -- Only the local PTY accepts Kitty images. Pin the child to this server,
   -- including when running against a private or non-default Rex socket.
   local script = script_dir .. "/rexue_agents_kitty.lua"
@@ -519,29 +506,31 @@ local function agents_layout(sid)
     for _, listener in ipairs(server and server.listeners or {}) do
       if listener.primary and listener.transport == "unix" then
         return rex.layout.block{
-          flavor = terminal .. ".shell", label = "Agents",
+          flavor = terminal .. ".shell", label = label,
           options = {
             shell = "none",
-            command = { "rex", "-S", listener.endpoint, "--autostart=false", "do", script, "-s", sid },
+            command = {
+              "rex", "-S", listener.endpoint, "--autostart=false", "do", script,
+              "-s", sid, "--args", rex.json.encode(opts),
+            },
           },
         }
       end
     end
   end
-  return rex.layout.block{ flavor = agents_flavor, label = "Agents", options = { session_id = sid } }
+  return rex.layout.block{
+    flavor = agents_flavor,
+    label = label,
+    options = { session_id = sid, scope = scope, window_id = (scope == "tab" and window_id or nil) },
+  }
 end
 
-local function open_agents(ctx)
+local function open_agents(ctx, scope)
+  scope = scope or "tab"
   check(ctx.client_id and ctx.session_id and not ctx.server, "Open Agents from a local Rex session")
   local sid = ctx.session_id
-  local existing = find_agents_block(sid)
-  if existing then
-    check(rex.session.focus_block{ session_id = sid, block_id = existing.block_id })
-    show_tab(sid, existing.window_id)
-    return { reused = true, session_id = sid, window_id = existing.window_id, block_id = existing.block_id }
-  end
-  local layout = agents_layout(sid)
   local anchor_window = find_block_window(sid, ctx.block_id)
+  local layout = agents_layout(sid, scope, anchor_window)
   local bid, wid
   if anchor_window and rex.session.new_split then
     local split = rex.session.new_split{
@@ -561,7 +550,7 @@ local function open_agents(ctx)
   if not bid then
     local tab, err = rex.session.new_window{
       session_id = sid,
-      window_label = "Agents",
+      window_label = agents_label(scope),
       layout = layout,
       focus = true,
     }
@@ -570,7 +559,7 @@ local function open_agents(ctx)
     wid = tab.window_id
   end
   show_tab(sid, wid)
-  return { reused = false, session_id = sid, window_id = wid, block_id = bid }
+  return { reused = false, scope = scope, session_id = sid, window_id = wid, block_id = bid }
 end
 
 return function(config, opts)
@@ -586,6 +575,10 @@ return function(config, opts)
   if opts and opts.agents == true then
     rex.plugin{ name = "rexue_agents", module = "rexue_agents" }
     rex.action{ name = "rexue_agents", title = "Agents", category = "Rexue",
-      run = function(ctx) return open_agents(ctx) end }
+      run = function(ctx) return open_agents(ctx, "tab") end }
+    rex.action{ name = "rexue_agents_session", title = "Agents (Session)", category = "Rexue",
+      run = function(ctx) return open_agents(ctx, "session") end }
+    rex.action{ name = "rexue_agents_all", title = "Agents (All)", category = "Rexue",
+      run = function(ctx) return open_agents(ctx, "all") end }
   end
 end
