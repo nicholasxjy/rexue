@@ -1,5 +1,6 @@
 """Exercise the registered Lua actions on a private Rex server with real Git."""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -22,9 +23,12 @@ class RexueBase(unittest.TestCase):
         self.env.update(HOME=str(home), LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.endpoint = "unix://" + str(home / "test.sock")
         for f in ("rexue.lua", "rexue_diff.lua", "rexue_diff_git.lua",
-                  "rexue_diff_syntax.lua", "rexue_diff_sbs.lua",
+                  "rexue_diff_syntax.lua", "rexue_diff_sbs.lua", "rexue_agents.lua",
                   "examples/init.lua", "examples/rexue.toml", "tests/driver.lua"):
             shutil.copy(ROOT / f, home)
+        kitty = ROOT / "rexue_agents_kitty.lua"
+        if kitty.is_file():
+            shutil.copy(kitty, home)
         self.settings = home / "rexue.toml"
         self.log = (home / "server.log").open("w+")
         self.addCleanup(self.log.close)
@@ -74,7 +78,10 @@ class RexueBase(unittest.TestCase):
     def rex(self, *args, failure=None, raw=False):
         cmd = ["rex", "-S", self.endpoint, "--autostart=false", *args]
         if not raw:
-            cmd.append("--json")
+            if "--" in cmd:
+                cmd.insert(cmd.index("--"), "--json")
+            else:
+                cmd.append("--json")
         p = subprocess.run(cmd, capture_output=True, env=self.env, text=True, timeout=15)
         if failure:
             self.assertNotEqual(p.returncode, 0, p.stdout)
@@ -161,9 +168,10 @@ class Rexue(RexueBase):
         report = json.loads(subprocess.check_output(
             ["rex", "config", "check", self.home / "init.lua", "--json"], env=self.env))
         self.assertFalse(report.get("diagnostics"))
-        self.assertEqual({a["name"] for a in report["actions"]}, {"rexue_projects", "rexue_worktrees", "rexue_diff"})
+        self.assertEqual({a["name"] for a in report["actions"]},
+                         {"rexue_projects", "rexue_worktrees", "rexue_diff", "rexue_agents"})
         plugins = report.get("plugins") or []
-        self.assertEqual({p["name"] for p in plugins}, {"rexue_diff"})
+        self.assertEqual({p["name"] for p in plugins}, {"rexue_diff", "rexue_agents"})
         self.assertTrue(all(p.get("enabled") for p in plugins))
         self.settings.write_text('projects = []')
         self.invoke(action="projects", failure="No Git projects")
@@ -369,6 +377,675 @@ class Rexue(RexueBase):
         (self.home / ".rex").symlink_to(outside)
         self.invoke("new", "escape", failure="Unsafe directory")
         self.assertEqual(list(outside.iterdir()), [])
+
+    def agent_call(self, bid, method, args=None):
+        cmd = ["block", "call", "-b", bid, method]
+        if args is not None:
+            cmd.append(json.dumps(args))
+        out = self.rex(*cmd, raw=True)
+        return json.loads(out) if out.strip() else {}
+
+    def osc7501(self, state, kind=None, app=None, msg=None):
+        pairs = [f"state={state}"]
+        if kind:
+            pairs.append(f"kind={kind}")
+        if app:
+            pairs.append(f"app={app}")
+        if msg is not None:
+            encoded = base64.b64encode(msg.encode("utf-8")).decode("ascii")
+            pairs.append(f"msg={encoded}")
+        return "\\033]7501;" + ":".join(pairs) + "\\033\\\\"
+
+    def make_fake_cli(self, name, body, subdir="bin"):
+        path = self.home / subdir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/usr/bin/env python3\n" + body)
+        path.chmod(0o755)
+        return path
+
+    def open_agent_pane(self, label, script_path, cwd=None, use_shell=False, argv0=None):
+        target_cwd = cwd or self.main
+        if use_shell:
+            tab = self.rex("window", "new", label, "-s", self.sid, "-c", target_cwd,
+                           "--shell=none", "--", "/bin/sh")
+            bid = tab["block_ids"][0]
+            cmd = f"exec -a {argv0} {script_path}" if argv0 else str(script_path)
+            self.rex("send", "--submit", "-b", bid, cmd, raw=True)
+            return tab["window_id"], bid
+        tab = self.rex("window", "new", label, "-s", self.sid, "-c", target_cwd,
+                       "--shell=none", "--", str(script_path))
+        return tab["window_id"], tab["block_ids"][0]
+
+    def wait_agents(self, panel_bid, predicate):
+        last = None
+
+        def check():
+            nonlocal last
+            last = self.agent_call(panel_bid, "refresh")
+            return predicate(last)
+
+        try:
+            self.wait(check)
+        except AssertionError:
+            self.fail(f"Agents snapshot condition timed out; last={json.dumps(last)}")
+        return last
+
+    def server_warn_errors(self):
+        self.log.flush()
+        self.log.seek(0)
+        lines = []
+        for line in self.log.read().splitlines():
+            if " WARN " in line or " ERROR " in line or "lua error" in line.lower():
+                lines.append(line)
+        return lines
+
+    def test_agents_right_split_and_singleton_reuse(self):
+        orig_win, orig_bid = self.focus()
+        first = self.invoke(action="agents", bid=orig_bid)["created"]
+        self.assertFalse(first["reused"])
+        self.assertEqual(first["session_id"], self.sid)
+        self.assertEqual(first["window_id"], orig_win)
+        panel_bid = first["block_id"]
+        # Right split keeps a single tab with two blocks.
+        wins = self.snapshot()["windows"]
+        self.assertEqual(len(wins), 1)
+        self.assertEqual(len(wins[0]["layers"][0]["blocks"]), 2)
+        self.assertEqual(self.focus(), (orig_win, panel_bid))
+
+        # Reopening from a second tab reuses the exact same singleton block.
+        tab2 = self.rex("window", "new", "tab2", "-s", self.sid, "-c", self.main)
+        bid2 = tab2["block_ids"][0]
+        reused = self.invoke(action="agents", bid=bid2)["created"]
+        self.assertTrue(reused["reused"])
+        self.assertEqual((reused["window_id"], reused["block_id"]), (orig_win, panel_bid))
+        self.assertEqual(self.focus(), (orig_win, panel_bid))
+
+        # Closing the panel allows fallback to new_window when no block_id is given.
+        self.rex("block", "close", "-s", self.sid, panel_bid, raw=True)
+        fallback = self.invoke(action="agents", no_block=True)["created"]
+        self.assertFalse(fallback["reused"])
+        self.assertNotEqual(fallback["window_id"], orig_win)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def install_test_bees(self, suffix=""):
+        # Only this private server gets the image pack. Each pose uses one amber RGBA pixel.
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4v1vlPwAHeQLer/c4+QAAAABJRU5ErkJggg=="
+        names = ("queen", "pi", "agy", "codex", "claude", "opencode", "grok")
+        (self.home / "rexue_bees.json").write_text(json.dumps({name: [png + suffix] * 5 for name in names}))
+
+    def test_agents_kitty_terminal(self):
+        self.install_test_bees()
+
+        def member(name, app, state, message):
+            status = self.osc7501(state, app=app, msg=message)
+            body = f"import time\nprint('{status}', flush=True)\ntime.sleep(60)\n"
+            return self.open_agent_pane(name + "-tab", self.make_fake_cli(name, body))
+
+        # An ordinary shell with the same label must never become the singleton.
+        self.rex("block", "rename", "-s", self.sid, self.bid, "Agents", raw=True)
+        _, pi_bid = member("pi", "pi", "working", "Editing notes")
+        panel = self.invoke(action="agents", bid=pi_bid)["created"]
+        self.assertFalse(panel["reused"])
+        self.assertEqual(panel["session_id"], self.sid)
+        wid, pbid = panel["window_id"], panel["block_id"]
+        self.assertNotEqual(pbid, self.bid)
+        self.assertEqual(self.focus(), (wid, pbid))
+
+        def blocks():
+            return {b["block_id"]: b for w in self.snapshot()["windows"]
+                    for layer in w["layers"] for b in layer["blocks"]}
+
+        block = blocks()[pbid]
+        self.assertEqual(block["flavor"], "com.superlogical.terminal.shell")
+        self.assertEqual(block["label"], "Agents")
+
+        def wait_screen(predicate):
+            screen = ""
+
+            def check():
+                nonlocal screen
+                screen = self.rex("capture", "-s", self.sid, "-b", pbid, "--trim", raw=True)
+                return predicate(screen)
+
+            try:
+                self.wait(check)
+            except AssertionError as error:
+                self.fail(f"{error}\nLast Agents screen:\n{screen}")
+            return screen
+
+        def press(key):
+            self.rex("send-key", "-s", self.sid, "-b", pbid, key, raw=True)
+
+        screen = wait_screen(lambda s: "Editing notes" in s.partition("Message")[2])
+        for text in ("Roster", "Activity", "Message", "pi"):
+            self.assertIn(text, screen)
+        self.assertNotIn(pi_bid, screen)
+
+        def controllers():
+            listed = self.rex("do", "-s", self.sid, "-e",
+                              'return rex.call("session.list_blocks", { session_id = rex.session_id })')
+            return [b["block_id"] for b in listed["blocks"]
+                    if b["placement"] == "detached" and b["flavor"] == "rexue.agents.view"]
+
+        controller, = controllers()
+        frame = self.agent_call(controller, "image_frame")
+        self.assertEqual(frame["target"], pbid)
+        bee, = [image for image in frame["images"] if image["agent"] == "pi"]
+        self.assertEqual((bee["cols"], bee["rows"], bee["x"]), (6, 3, 3))
+        self.assertNotIn("▗▖▘██▖", screen)
+        self.wait(lambda: any(i["agent"] == "pi" and i["pose"] != bee["pose"]
+                              for i in self.agent_call(controller, "image_frame")["images"]))
+        press("d")
+        wait_screen(lambda s: pi_bid in s)
+        press("d")
+        wait_screen(lambda s: pi_bid not in s and "Editing notes" in s)
+        press("enter")
+        self.wait(lambda: self.focus() == (wid, pi_bid))
+
+        agy_wid, agy_bid = member("agy", "antigravity", "idle", "Awaiting input")
+
+        def reopen():
+            reused = self.invoke(action="agents", bid=agy_bid)["created"]
+            self.assertTrue(reused["reused"])
+            self.assertEqual((reused["session_id"], reused["window_id"], reused["block_id"]),
+                             (self.sid, wid, pbid))
+            self.assertEqual(self.focus(), (wid, pbid))
+
+        reopen()
+        screen = wait_screen(lambda s: "agy" in s.partition("Activity")[0])
+        self.assertIn("Editing notes", screen.partition("Message")[2])
+        press("right")
+        wait_screen(lambda s: "Awaiting input" in s.partition("Message")[2])
+        press("enter")
+        self.wait(lambda: self.focus() == (agy_wid, agy_bid))
+        reopen()
+        press("q")
+        self.wait(lambda: pbid not in blocks() and not controllers())
+        self.assertTrue({self.bid, pi_bid, agy_bid} <= blocks().keys())
+
+        # Untrusted data must never enter an escape sequence. A malformed
+        # image pack uses text, and closing the split releases the controller.
+        self.install_test_bees(suffix="\x1b[31m")
+        pbid = self.invoke(action="agents", bid=pi_bid)["created"]["block_id"]
+        wait_screen(lambda s: "▗▖▘██▖" in s and "Editing notes" in s)
+        controller, = controllers()
+        self.assertEqual(self.agent_call(controller, "image_frame")["images"], [])
+        self.rex("api", "call", "block.close", json.dumps({"session_id": self.sid, "block_id": pbid}), raw=True)
+        self.wait(lambda: not controllers())
+
+    def test_agents_enter_selects_the_app_tab_and_exact_pane(self):
+        # A real terminal and detached controller with a stand-in for Rex.app.
+        # Record the visible tab separately from the server's active window.
+        self.install_test_bees()
+        terminal = self.home / "rexue_agents_kitty.lua"
+        terminal.write_text(r"""
+local real_call, dir = rex.call, rex.fs.script_dir()
+rex.call = function(name, args)
+  if name == "client.list" then
+    assert(args.session_id == rex.session_id)
+    return {clients = {{client_id = "other"}, {client_id = "local-app"}}}
+  elseif name == "client.perform" then
+    assert(args.client_id == "local-app" and args.action == "session.select")
+    assert(args.args.session_id == rex.session_id)
+    assert(rex.fs.write(dir .. "/requested", args.args.window_id))
+    if rex.fs.exists(dir .. "/refuse") then return nil, "refused" end
+    assert(rex.fs.write(dir .. "/visible", args.args.window_id))
+    return {performed_by = args.client_id}
+  end
+  local result, err = real_call(name, args)
+  if name == "session.list_blocks" then
+    for _, b in ipairs(result.blocks) do
+      b.owner = b.block_id == os.getenv("REX_BLOCK") and "local-app" or "other"
+    end
+  end
+  return result, err
+end
+""" + terminal.read_text())
+        status = self.osc7501("done", app="pi", msg="Ready to review")
+        cli = self.make_fake_cli("pi", f"import time\nprint('{status}', flush=True)\ntime.sleep(60)\n")
+        source_win, _ = self.focus()
+        dest_win, dest = self.open_agent_pane("duplicate", cli)
+        # The destination tab has another pane focused, and both tabs have the same label.
+        sibling = self.rex("split", "-s", self.sid, "-b", dest, "-c", self.main)["block_ids"][0]
+        self.assertEqual(self.focus(), (dest_win, sibling))
+        self.rex("window", "rename", source_win, "duplicate", raw=True)
+        board = self.invoke(action="agents", bid=self.bid)["created"]
+        host = board["block_id"]
+
+        def screen():
+            return self.rex("capture", "-b", host, "--trim", raw=True)
+
+        self.wait(lambda: "Ready to review" in screen())
+        requested, visible = self.home / "requested", self.home / "visible"
+        refused = self.home / "refuse"
+        refused.touch()
+        self.rex("send-key", "-b", host, "enter", raw=True)
+        self.wait(lambda: requested.exists() or self.focus() == (dest_win, dest))
+        self.assertTrue(requested.exists(), "Enter only changed the server focus, leaving the app on the board")
+        self.assertEqual(requested.read_text(), dest_win)
+        self.assertFalse(visible.exists())
+        self.wait(lambda: "Remote Control" in screen())
+        self.assertIn("unread", screen())
+        refused.unlink()
+        for key in ("\r", "\n", "\x1bOM", "\x1b[13u", "\x1b[57414u"):
+            self.rex("focus", host, raw=True)
+            visible.unlink(missing_ok=True)
+            self.agent_call(host, "write", {"data": key})
+            self.wait(lambda: visible.exists() and self.focus() == (dest_win, dest))
+            self.assertEqual(visible.read_text(), dest_win)
+        self.wait(lambda: "unread" not in screen())
+        self.rex("send-key", "-b", host, "q", raw=True)
+
+    def test_agents_detects_all_six_clis_and_rejects_spoofing(self):
+        idle_body = (
+            "import sys, time\n"
+            "app = sys.argv[1] if len(sys.argv) > 1 else 'agent'\n"
+            "sys.stdout.write(f'\\x1b]7501;state=idle:app={app}\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n"
+        )
+        # 1. pi running under node with argv0='pi' (via sh exec -a pi)
+        pi_script = self.make_fake_cli("pi", idle_body)
+        # Wait: ensure a real `node` process isn't required; exec -a pi sets argv0=pi on python3.
+        # 2. agy, 3. codex, 4. claude (spawning foreground sleep child!), 5. opencode, 6. grok-<ver>
+        agy_script = self.make_fake_cli("agy", idle_body)
+        codex_script = self.make_fake_cli("codex", idle_body)
+        opencode_script = self.make_fake_cli("opencode", idle_body)
+        grok_script = self.make_fake_cli("grok-1.0.116-macos-aarch64", idle_body)
+        # claude spawns a child `sleep 60` placed in the TTY foreground process group so
+        # Rex reports foreground=sleep with ancestors=[python3(script=.../claude)].
+        claude_script = self.make_fake_cli("claude",
+            "import os, signal, subprocess, sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=claude-code:msg=UnVubmluZyBzbGVlcA==\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "signal.signal(signal.SIGTTOU, signal.SIG_IGN)\n"
+            "p = subprocess.Popen(['sleep', '60'], preexec_fn=os.setpgrp)\n"
+            "try:\n"
+            "    os.tcsetpgrp(0, p.pid)\n"
+            "except OSError:\n"
+            "    pass\n"
+            "try:\n"
+            "    p.wait()\n"
+            "finally:\n"
+            "    try:\n"
+            "        os.tcsetpgrp(0, os.getpgrp())\n"
+            "    except OSError:\n"
+            "        pass\n"
+        )
+
+        panel = self.invoke(action="agents")["created"]
+        pbid = panel["block_id"]
+
+        self.open_agent_pane("pi-tab", pi_script, use_shell=True, argv0="pi")
+        self.open_agent_pane("agy-tab", agy_script)
+        self.open_agent_pane("codex-tab", codex_script)
+        self.open_agent_pane("claude-tab", claude_script)
+        self.open_agent_pane("oc-tab", opencode_script)
+        self.open_agent_pane("grok-tab", grok_script)
+
+        # Spoofed OSC 7501 inside a plain shell MUST be ignored.
+        spoof_tab = self.rex("window", "new", "plain-spoof", "-s", self.sid, "-c", self.main,
+                             "--shell=none", "--", "/bin/sh")
+        spoof_bid = spoof_tab["block_ids"][0]
+        spoof = self.osc7501("blocked", kind="permission", app="claude-code", msg="SPOOFED")
+        self.rex("send", "--submit", "-b", spoof_bid, f"printf '{spoof}'", raw=True)
+
+        # The process list can include Claude before its first OSC status arrives.
+        snap = self.wait_agents(pbid, lambda s: len(s["items"]) == 6 and any(
+            it["agent"] == "claude" and it["source"] == "L1" for it in s["items"]))
+        found = {it["agent"]: it for it in snap["items"]}
+        self.assertEqual(set(found.keys()), {"pi", "agy", "codex", "claude", "opencode", "grok"})
+        # claude stays detected while `sleep 60` runs as its child subprocess!
+        self.assertEqual(found["claude"]["state"], "working")
+        self.assertEqual(found["claude"]["msg"], "Running sleep")
+        self.assertEqual(found["claude"]["source"], "L1")
+        # Spoofed plain shell never appears.
+        self.assertNotIn(spoof_bid, {it["block_id"] for it in snap["items"]})
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_urgency_sort_and_l3_fallback(self):
+        def emitter(state, msg=None, kind=None, app="claude-code"):
+            pairs = [f"state={state}", f"app={app}"]
+            if kind:
+                pairs.append(f"kind={kind}")
+            if msg is not None:
+                pairs.append("msg=" + base64.b64encode(msg.encode()).decode())
+            seq = "\\x1b]7501;" + ":".join(pairs) + "\\x1b\\\\"
+            return f"import sys, time\nsys.stdout.write('{seq}')\nsys.stdout.flush()\ntime.sleep(60)\n"
+
+        s_blk = self.make_fake_cli("claude", emitter("blocked", "Allow bash?", "permission", "claude-code"), "b1")
+        s_err = self.make_fake_cli("agy", emitter("error", "API timeout", None, "antigravity"), "b2")
+        s_wrk = self.make_fake_cli("pi", emitter("working", "Editing file", None, "pi"), "b3")
+        s_don = self.make_fake_cli("grok", emitter("done", "Finished task", None, "grok"), "b4")
+        # Empty L1 + permission prompt text -> conservative L3 fallback.
+        s_l3 = self.make_fake_cli("codex",
+            "import sys, time\n"
+            "sys.stdout.write('Do you want to allow this command?\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "b5")
+        # Non-empty L1 idle + permission prompt text -> L1 MUST win over L3!
+        s_l1_wins = self.make_fake_cli("opencode",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=idle:app=opencode\\x1b\\\\')\n"
+            "sys.stdout.write('Do you want to allow this command?\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "b6")
+
+        panel = self.invoke(action="agents")["created"]
+        pbid = panel["block_id"]
+        _, bid_blk = self.open_agent_pane("blk", s_blk)
+        _, bid_err = self.open_agent_pane("err", s_err)
+        _, bid_wrk = self.open_agent_pane("wrk", s_wrk)
+        _, bid_don = self.open_agent_pane("don", s_don)
+        _, bid_l3 = self.open_agent_pane("l3", s_l3)
+        _, bid_l1w = self.open_agent_pane("l1w", s_l1_wins)
+
+        l1_ids = (bid_blk, bid_err, bid_wrk, bid_don, bid_l1w)
+        snap = self.wait_agents(pbid, lambda s: (
+            len(s["items"]) == 6
+            and all(it["source"] == "L1" for it in s["items"] if it["block_id"] in l1_ids)
+        ))
+        by_id = {it["block_id"]: it for it in snap["items"]}
+        self.assertEqual(by_id[bid_l3]["source"], "L3")
+        self.assertEqual((by_id[bid_l3]["state"], by_id[bid_l3]["kind"]), ("blocked", "permission"))
+        self.assertEqual(by_id[bid_l1w]["source"], "L1")
+        self.assertEqual(by_id[bid_l1w]["state"], "idle")
+
+        # Verify flat urgency order: blocked (ties by updated_at desc, block_id asc) > error > working > done > idle
+        order = [it["state"] for it in snap["items"]]
+        self.assertEqual(order, ["blocked", "blocked", "error", "working", "done", "idle"])
+        self.assertEqual(snap["items"][2]["block_id"], bid_err)
+        self.assertEqual(snap["items"][3]["block_id"], bid_wrk)
+        self.assertEqual(snap["items"][4]["block_id"], bid_don)
+        self.assertEqual(snap["items"][5]["block_id"], bid_l1w)
+        self.assertEqual(snap["counts"]["needs_action"], 3)
+        self.assertEqual(snap["counts"]["working"], 1)
+        self.assertEqual(snap["counts"]["idle"], 1)
+        self.assertEqual(snap["counts"]["unread"], 1)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_lifecycle_unread_done_and_exited_error(self):
+        panel = self.invoke(action="agents")["created"]
+        pbid = panel["block_id"]
+
+        # 1. done stays unread until jumped to or dismissed.
+        s_done = self.make_fake_cli("pi",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=done:app=pi:msg=RG9uZSE=\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "lc1")
+        _, bid_done = self.open_agent_pane("done-tab", s_done)
+        snap = self.wait_agents(pbid, lambda s: any(it["block_id"] == bid_done and it["unread"] for it in s["items"]))
+        self.assertEqual(self.agent_call(pbid, "jump", {"block_id": bid_done})["ok"], True)
+        snap = self.agent_call(pbid, "refresh")
+        done_row = next(it for it in snap["items"] if it["block_id"] == bid_done)
+        self.assertEqual(done_row["state"], "done")
+        self.assertFalse(done_row["unread"])
+
+        # 2. Normal exit (returns to sh with code 0) auto-removes.
+        s_ok = self.make_fake_cli("codex",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=codex\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(1.5)\n", "lc2")
+        # Run without exec so /bin/sh stays alive after the agent exits.
+        tab_ok = self.rex("window", "new", "ok-sh", "-s", self.sid, "-c", self.main,
+                          "--shell=none", "--", "/bin/sh")
+        bid_ok2 = tab_ok["block_ids"][0]
+        self.rex("send", "--submit", "-b", bid_ok2, str(s_ok), raw=True)
+        self.wait_agents(pbid, lambda s: any(it["block_id"] == bid_ok2 for it in s["items"]))
+        self.wait_agents(pbid, lambda s: all(it["block_id"] != bid_ok2 for it in s["items"]))
+
+        # 3. Error exit stays visible as dismissible error entry until cleared with dismiss/x.
+        s_err = self.make_fake_cli("claude",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=error:app=claude-code:msg=Q3Jhc2hlZA==\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(1.2)\n"
+            "sys.exit(2)\n", "lc3")
+        tab_err = self.rex("window", "new", "err-sh", "-s", self.sid, "-c", self.main,
+                           "--shell=none", "--", "/bin/sh")
+        bid_err = tab_err["block_ids"][0]
+        self.rex("send", "--submit", "-b", bid_err, str(s_err), raw=True)
+        self.wait_agents(pbid, lambda s: any(it["block_id"] == bid_err and it["state"] == "error" for it in s["items"]))
+        snap = self.wait_agents(pbid, lambda s: any(it["block_id"] == bid_err and it["exited"] for it in s["items"]))
+        err_row = next(it for it in snap["items"] if it["block_id"] == bid_err)
+        self.assertEqual(err_row["state"], "error")
+        self.assertTrue(err_row["exited"])
+
+        # Cannot dismiss active done row (only unread or exited error); can dismiss exited error.
+        bad = self.agent_call(pbid, "dismiss", {"block_id": bid_done})
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["reason"], "not_dismissible")
+        good = self.agent_call(pbid, "dismiss", {"block_id": bid_err})
+        self.assertTrue(good["ok"])
+        snap = self.agent_call(pbid, "refresh")
+        self.assertNotIn(bid_err, {it["block_id"] for it in snap["items"]})
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_directory_display(self):
+        panel = self.invoke(action="agents")["created"]["block_id"]
+        worktree = self.bucket / "agents-view"
+        worktree.mkdir(parents=True)
+        self.agent_call(panel, "resize", {"columns": 80, "rows": 30})
+        for agent, cwd, message, expected in (
+            ("pi", worktree, None, "~/.rex/worktrees/app/agents-view"),
+            ("codex", self.main, "Editing notes", "~/projects/app"),
+            ("grok", self.home, None, "~"),
+            ("opencode", self.home.parent, "Running tests", str(self.home.parent)),
+        ):
+            status = self.osc7501("working", app=agent, msg=message)
+            cli = self.make_fake_cli(agent, f"import time\nprint('{status}', flush=True)\ntime.sleep(60)\n")
+            _, bid = self.open_agent_pane(agent, cli, cwd=cwd)
+            snap = self.wait_agents(panel, lambda s: any(
+                it["block_id"] == bid and it["source"] == "L1" for it in s["items"]))
+            self.assertEqual(next(it["cwd"] for it in snap["items"] if it["block_id"] == bid), str(cwd))
+            self.agent_call(panel, "select", {"block_id": bid})
+            screen = self.rex("capture", "-b", panel, "--trim", raw=True)
+            self.assertIn("  Directory · " + expected, screen.splitlines())
+
+    def test_agents_layout_drawer_jump_and_teardown(self):
+        panel = self.invoke(action="agents")["created"]
+        pbid = panel["block_id"]
+
+        s_blk = self.make_fake_cli("claude",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=blocked:kind=permission:app=claude-code:msg=QWxsb3cgZ2l0IHN0YXR1cz8=\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "ui1")
+        wid_t, bid_t = self.open_agent_pane("agent-tab", s_blk)
+        self.rex("window", "rename", wid_t, "renamed-agent", raw=True)
+        self.wait_agents(pbid, lambda s: any(it["block_id"] == bid_t and it["window_label"] == "renamed-agent" for it in s["items"]))
+
+        # Narrow split (<60 cols): compact hints and a single roster column.
+        self.agent_call(pbid, "resize", {"columns": 45, "rows": 18})
+        snap_n = self.agent_call(pbid, "refresh")
+        self.assertEqual(snap_n["mode"], "narrow")
+        cap_n = self.rex("capture", "-b", pbid, "--trim", raw=True)
+        self.assertIn("Agents", cap_n)
+        self.assertIn("claude", cap_n)
+
+        # A short board keeps the roster, selected message and optional details.
+        self.agent_call(pbid, "resize", {"columns": 120, "rows": 24})
+        snap_w = self.agent_call(pbid, "refresh")
+        self.assertEqual(snap_w["mode"], "wide")
+        cap_w = self.rex("capture", "-b", pbid, "--trim", raw=True)
+        self.assertIn("permission", cap_w)
+        self.assertIn("Allow git status?", cap_w)
+        self.assertIn("L1", cap_w)
+
+        det = self.agent_call(pbid, "toggle_detail")
+        self.assertTrue(det["detail_open"])
+        cap_d = self.rex("capture", "-b", pbid, "--trim", raw=True)
+        self.assertIn(bid_t, cap_d)
+
+        # Jump switches to renamed tab while keeping the Agents panel alive.
+        jmp = self.agent_call(pbid, "jump", {"block_id": bid_t})
+        self.assertTrue(jmp["ok"])
+        self.assertEqual(jmp["window_id"], wid_t)
+        self.assertEqual(self.focus(), (wid_t, bid_t))
+
+        # Wait past one 2s fallback tick to verify timer is live, then test vanished pane jump.
+        time.sleep(2.2)
+        snap_tick = self.agent_call(pbid, "snapshot")
+        self.assertGreaterEqual(snap_tick["stats"]["ticks"], 1)
+        self.rex("window", "close", "-s", self.sid, wid_t, raw=True)
+        gone = self.agent_call(pbid, "jump", {"block_id": bid_t})
+        self.assertFalse(gone["ok"])
+        self.assertEqual(gone["reason"], "pane_closed")
+
+        # Clean close cancels timers without server warnings/errors.
+        self.rex("block", "close", "-s", self.sid, pbid, raw=True)
+        time.sleep(2.2)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_bee_sprites_vt_and_animation(self):
+        panel = self.invoke(action="agents")["created"]
+        pbid = panel["block_id"]
+        self.agent_call(pbid, "resize", {"columns": 120, "rows": 47})
+
+        # The header queen occupies 12 columns and six rows.
+        snap_empty = self.wait_agents(pbid, lambda s: s["counts"]["total"] == 0)
+        self.assertFalse(snap_empty["animating"])
+        self.assertEqual(snap_empty["anim_frame"], 0)
+        cap_empty = self.rex("capture", "-b", pbid, "--trim", raw=True)
+        self.assertIn("No running agents in this session", cap_empty)
+        queen = [ln[:12].ljust(12) for ln in cap_empty.splitlines()[:6]]
+        self.assertEqual(len(queen), 6)
+        self.assertTrue(all(re.search("[▀▄█]", row) for row in queen))
+        self.assertEqual(queen[3][-1], "█")
+        self.assertIn("Agents", cap_empty.splitlines()[2][14:])
+
+        self.agent_call(pbid, "resize", {"columns": 50, "rows": 6})
+        short = self.rex("capture", "-b", pbid, "--trim", raw=True)
+        self.assertIn("No running agents in this session", short)
+        self.assertNotRegex(short, "[▀▄█]")
+        self.agent_call(pbid, "resize", {"columns": 120, "rows": 47})
+
+        def emitter(state, msg=None, kind=None, app="agent"):
+            pairs = [f"state={state}", f"app={app}"]
+            if kind:
+                pairs.append(f"kind={kind}")
+            if msg is not None:
+                pairs.append("msg=" + base64.b64encode(msg.encode()).decode())
+            seq = "\\x1b]7501;" + ":".join(pairs) + "\\x1b\\\\"
+            return f"import sys, time\nsys.stdout.write('{seq}')\nsys.stdout.flush()\ntime.sleep(60)\n"
+
+        # Idle + done only -> no animation timer running.
+        wid_idl, _ = self.open_agent_pane("idl", self.make_fake_cli("opencode", emitter("idle", app="opencode"), "bee1"))
+        wid_don, _ = self.open_agent_pane("don", self.make_fake_cli("pi", emitter("done", "All done", app="pi"), "bee2"))
+        snap_rest = self.wait_agents(pbid, lambda s: len(s["items"]) == 2 and all(it["source"] == "L1" for it in s["items"]))
+        self.assertFalse(snap_rest["animating"])
+        self.assertEqual(snap_rest["anim_frame"], 0)
+        time.sleep(0.75)
+        self.assertFalse(self.agent_call(pbid, "snapshot")["animating"])
+        self.assertEqual(self.agent_call(pbid, "snapshot")["anim_frame"], 0)
+
+        # Add blocked, error, working to start the animation and fill five cards.
+        wid_blk, _ = self.open_agent_pane("blk", self.make_fake_cli("claude", emitter("blocked", "Allow bash?", "permission", "claude-code"), "bee3"))
+        wid_err, _ = self.open_agent_pane("err", self.make_fake_cli("agy", emitter("error", "Boom", app="antigravity"), "bee4"))
+        wid_wrk, _ = self.open_agent_pane("wrk", self.make_fake_cli("codex", emitter("working", "Running", app="codex"), "bee5"))
+        snap_all = self.wait_agents(pbid, lambda s: len(s["items"]) == 5 and all(it["source"] == "L1" for it in s["items"]))
+        self.assertTrue(snap_all["animating"])
+        frames = {snap_all["anim_frame"]}
+
+        # A 120-column board fits four 30-column cards and wraps the fifth.
+        def capture():
+            return self.rex("capture", "-b", pbid, "--trim", raw=True).splitlines()
+
+        def cards():
+            lines = capture()
+            top = next(i for i, line in enumerate(lines) if line.startswith("Roster")) + 1
+            self.assertIn("5 members", lines[top - 1])
+            self.assertTrue(any(line.startswith("Activity") for line in lines))
+            self.assertTrue(any(line.startswith("Message") for line in lines))
+            result = {}
+            for i, name in enumerate(("claude", "agy", "codex", "pi", "opencode")):
+                x, y = i % 4 * 30, top + i // 4 * 4
+                self.assertTrue(lines[y][x + 9:].startswith(name), lines[y])
+                # Exclude the marker, label and state so text cannot fake the animation.
+                result[name] = tuple(line[x + 2:x + 8] for line in lines[y:y + 3])
+            return result
+
+        poses = cards()
+        self.assertEqual(poses["claude"], poses["codex"])
+        self.assertEqual(poses["codex"][1], "▗▖▘██▖")
+        self.assertEqual(poses["agy"][1], "▝▘▖██▘")
+        self.assertTrue(poses["opencode"][0].startswith("z"))
+        self.assertEqual(len(set(poses.values())), 4)
+
+        def wings_moved():
+            # A plugin call flushes pending redraws on the private server.
+            frames.add(self.agent_call(pbid, "snapshot")["anim_frame"])
+            current = cards()
+            for name in ("claude", "codex"):
+                self.assertEqual(current[name][1:], poses[name][1:])
+            for name in ("opencode", "pi", "agy"):
+                self.assertEqual(current[name], poses[name])
+            return frames == {0, 1} and all(current[name][0] != poses[name][0] for name in ("claude", "codex"))
+
+        self.wait(wings_moved)
+
+        ids = [it["block_id"] for it in snap_all["items"]]
+        self.agent_call(pbid, "select", {"block_id": ids[0]})
+        # Card widths change at 28-column multiples. The bee stays six cells wide.
+        for width, columns in ((120, 4), (84, 3), (83, 2), (62, 2), (56, 2), (55, 1), (28, 1)):
+            self.agent_call(pbid, "resize", {"columns": width, "rows": 35})
+            lines = capture()
+            top = next(i for i, ln in enumerate(lines) if ln.startswith("Roster")) + 1
+            self.assertEqual(lines[top + 1][2:8], poses["claude"][1])
+            self.assertTrue(lines[top][9:].startswith("claude"))
+            if columns > 1:
+                self.assertTrue(lines[top][width // columns + 9:].startswith("agy"))
+            else:
+                self.assertNotIn("agy", lines[top])
+
+        self.agent_call(pbid, "resize", {"columns": 62, "rows": 35})
+        for scheme, bg in (("light", "226;232;240"), ("dark", "31;41;55")):
+            self.agent_call(pbid, "set_theme", {"scheme": scheme})
+            self.agent_call(pbid, "refresh")
+            vt = self.agent_call(pbid, "format", {"format": "vt"})["content"]
+            self.assertIn("38;2;", vt)
+            self.assertIn("48;2;" + bg, vt)
+            self.assertIn("permission", capture()[10])
+
+        def press(key, selected):
+            self.rex("send-key", "-b", pbid, key, raw=True)
+            self.wait(lambda: self.agent_call(pbid, "snapshot")["selected_id"] == ids[selected])
+
+        press("right", 1)
+        press("down", 3)
+        press("left", 2)
+        press("up", 0)
+        press("j", 1)
+        press("k", 0)
+        press("down", 2)
+        press("down", 4)
+        self.assertIn("Message · #5 opencode", "\n".join(capture()))
+        # Preserve selection and show complete cards when the whole roster won't fit.
+        self.agent_call(pbid, "resize", {"columns": 62, "rows": 11})
+        short = "\n".join(capture())
+        self.assertIn("opencode", short)
+        self.assertNotIn("claude", short)
+        self.assertIn(poses["opencode"][1], short)
+        self.agent_call(pbid, "resize", {"columns": 17, "rows": 8})
+        small = "\n".join(capture())
+        self.assertIn("open", small)
+        self.assertNotRegex(small, "[▖▗▘▝▜▟▀▄█]")
+
+        # Removing working & blocked stops animation automatically.
+        self.rex("window", "close", "-s", self.sid, wid_blk, raw=True)
+        self.rex("window", "close", "-s", self.sid, wid_wrk, raw=True)
+        snap_stopped = self.wait_agents(pbid, lambda s: not s["animating"] and s["anim_frame"] == 0)
+        self.assertFalse(snap_stopped["animating"])
+        time.sleep(0.75)
+        self.assertFalse(self.agent_call(pbid, "snapshot")["animating"])
+        self.assertEqual(self.agent_call(pbid, "snapshot")["anim_frame"], 0)
+
+        # Clean close cancels all timers without server warnings/errors.
+        self.rex("block", "close", "-s", self.sid, pbid, raw=True)
+        time.sleep(0.8)
+        self.assertEqual(self.server_warn_errors(), [])
 
 
 class RexueDiff(RexueBase):

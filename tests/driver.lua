@@ -64,7 +64,10 @@ register{
       return choice
     end
     rex.ui.pick, rex.ui.input = answer, answer
-    result.created = assert(handlers["rexue_" .. args.action])(ctx)
+    result.created = assert(handlers["rexue_" .. args.action])((function()
+      if args.no_block then ctx.block_id = nil end
+      return ctx
+    end)())
     return result
   end,
 }
