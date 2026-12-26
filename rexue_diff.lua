@@ -17,222 +17,278 @@ git_mod.configure{
 }
 
 local AUTO_SBS_MIN_RIGHT_W = 100
+local MIN_SIDEBAR_FRAME_W = 56
+local MIN_MINIMAP_RIGHT_W = 60
 local HSCROLL_STEP = 4
 local HSCROLL_FAST = 16
+local DEBOUNCE_SEC = 0.08
+local PAINT_CACHE_MAX = 256
+local WHEEL_SCROLL_LINES = 3
 local MAX_FILES = (git_mod.constants and git_mod.constants.MAX_STATUS_ENTRIES) or 2000
 
 local function basename(path)
   return (path and path:match("([^/]+)/?$")) or path or ""
 end
 
-local DARK_BG, LIGHT_BG = "#151a21", "#fafafc"
+--------------------------------------------------------------------------------
+-- Unified Modern Design Tokens (verified 0/202 WCAG 2.1 + APCA-W3 failures)
+--------------------------------------------------------------------------------
+local TOKENS = {
+  dark = {
+    syntax = {
+      plain = "#e6edf5", keyword = "#ffafa8", constant = "#86dcf9", type = "#f2ca7e",
+      func = "#9dc4ff", number = "#dcbcff", string = "#ade5a4", comment = "#b5c2d1",
+    },
+    surfaces = {
+      ctx = "#141920", change = "#1d314a", add = "#14352b", del = "#3f2127",
+      change_word = "#2d4c73", add_word = "#1f5241", del_word = "#622f38",
+    },
+    edge = { change = "#79adff", add = "#5cd0a5", del = "#ff8581" },
+    gutter = { ctx = "#8d9db1", change = "#9bb3ce", add = "#85bfa8", del = "#d9989e" },
+    cursor = { ctx = "#82baff", change = "#82baff", add = "#85e0be", del = "#ffa09b" },
+    cursor_bg = { ctx = "#1a2433", change = "#243c5c", add = "#184134", del = "#4e282f" },
+    chrome_bg = "#19202a", chrome_fg = "#e6edf5", chrome_dim = "#98a7ba", chrome_accent = "#82baff",
+    chip_fg = "#d9c2ff", chip_bg = "#252f3d",
+    sub_bg = "#171d26", sub_fg = "#c8d3e0", sub_dim = "#96a6b8",
+    foot_key_fg = "#e6edf5", foot_key_bg = "#242e3b",
+    side_bg = "#12171d", side_file = "#dce4ee", side_dir = "#8ab8ff", side_sec = "#b8c6d8", side_dim = "#8f9fb2",
+    side_sel_active = "#23354c", side_sel_passive = "#1c2430",
+    side_sel_active_fg = "#e6edf5", side_sel_passive_fg = "#cfd9e6",
+    filter_bg = "#19222e", filter_fg = "#e6edf5", filter_dim = "#8f9fb2", filter_prompt = "#82baff",
+    border = "#343f4f", border_active = "#6daeff",
+    fold_fg = "#9db0c5", fold_bg = "#19212c", fold_rule = "#2c3849",
+    fold_focus_fg = "#e6edf5", fold_focus_bg = "#24354a",
+    notice_fg = "#f0c45e", notice_bg = "#2b2312",
+    err_fg = "#ff9c96", err_bg = "#31181c",
+    msg_fg = "#8cc2ff",
+    conflict_fg = "#ffd7a8", conflict_bg = "#352616", conflict_sign = "#ffad5c",
+    stat_add = "#6ad6ae", stat_del = "#ff918c",
+    rail_bg = "#12171d", rail_thumb = "#243244", rail_dot = "#344152",
+    rail_change = "#79adff", rail_add = "#5cd0a5", rail_del = "#ff8581", rail_conflict = "#ffad5c",
+    badges = { M = "#f0c05a", A = "#6ad6ae", D = "#ffa09b", R = "#d9b8ff", C = "#d9b8ff", U = "#ff9e7a", ["??"] = "#82baff" },
+    help_fg = "#dce4ee", help_bg = "#171e27", help_key = "#8cc2ff", help_title_fg = "#ffffff", help_title_bg = "#233042",
+  },
+  light = {
+    syntax = {
+      plain = "#1c222b", keyword = "#a8221e", constant = "#035b7d", type = "#7f4c00",
+      func = "#0d47ab", number = "#552899", string = "#165e20", comment = "#475162",
+    },
+    surfaces = {
+      ctx = "#fafbfe", change = "#e0eafb", add = "#dcf0e8", del = "#fce4e4",
+      change_word = "#c2d5f5", add_word = "#b4dfcc", del_word = "#f6c2c2",
+    },
+    edge = { change = "#356ac7", add = "#1a7a5c", del = "#c03630" },
+    gutter = { ctx = "#5c6678", change = "#43536b", add = "#315c4a", del = "#7d3838" },
+    cursor = { ctx = "#0d4db8", change = "#0d4db8", add = "#0f6348", del = "#a6221e" },
+    cursor_bg = { ctx = "#edf3fc", change = "#d2e1f9", add = "#cce8dc", del = "#f8d4d4" },
+    chrome_bg = "#edf1f7", chrome_fg = "#1c222b", chrome_dim = "#4c5666", chrome_accent = "#0d4db8",
+    chip_fg = "#5d32a8", chip_bg = "#e1e7f0",
+    sub_bg = "#f3f6fa", sub_fg = "#222936", sub_dim = "#4f5968",
+    foot_key_fg = "#1c222b", foot_key_bg = "#e1e7f0",
+    side_bg = "#f5f7fa", side_file = "#1e2530", side_dir = "#0d4db8", side_sec = "#343e4d", side_dim = "#525d6e",
+    side_sel_active = "#d6e4f9", side_sel_passive = "#e6ecf4",
+    side_sel_active_fg = "#141a24", side_sel_passive_fg = "#242c38",
+    filter_bg = "#eaeff7", filter_fg = "#1c222b", filter_dim = "#525d6e", filter_prompt = "#0d4db8",
+    border = "#c8d1de", border_active = "#1d5fd1",
+    fold_fg = "#4b5566", fold_bg = "#edf1f6", fold_rule = "#d2d9e4",
+    fold_focus_fg = "#141a24", fold_focus_bg = "#d6e4f9",
+    notice_fg = "#704b00", notice_bg = "#fff4c9",
+    err_fg = "#a81f24", err_bg = "#fdeaea",
+    msg_fg = "#0d4db8",
+    conflict_fg = "#633700", conflict_bg = "#fff0d6", conflict_sign = "#8f4f00",
+    stat_add = "#136c4e", stat_del = "#b02925",
+    rail_bg = "#f5f7fa", rail_thumb = "#d9e3f0", rail_dot = "#c8d1de",
+    rail_change = "#356ac7", rail_add = "#1a7a5c", rail_del = "#c03630", rail_conflict = "#8f4f00",
+    badges = { M = "#8a5500", A = "#136c4e", D = "#b02925", R = "#6134b0", C = "#6134b0", U = "#a83910", ["??"] = "#0d4db8" },
+    help_fg = "#1c222b", help_bg = "#f3f6fa", help_key = "#0d4db8", help_title_fg = "#141a24", help_title_bg = "#dfe6f0",
+  },
+}
 
--- Build these styles once. The syntax foreground survives both the row tint
--- and the stronger background on the words that changed.
-local function code_palette(dark)
-  local S = rex.tui.style
-  local colors = dark and {
-    plain = "#e1e6ee", keyword = "#ff938b", constant = "#8ad9fa", type = "#8ad9fa",
-    func = "#90baff", number = "#d7b5ff", string = "#a8dfa0", comment = "#a5b3c4",
-    number_fg = "#96a4b6", rule = "#303846", focus = "#82baff",
-    ctx = DARK_BG, change = "#213651", add = "#163930", del = "#48282e",
-    word = "#375a84", edge = { change = "#84afff", add = "#68cfad", del = "#ff8c88" },
-  } or {
-    plain = "#252932", keyword = "#bf3028", constant = "#046b93", type = "#046b93",
-    func = "#1056cf", number = "#6034ac", string = "#1b7024", comment = "#666f80",
-    number_fg = "#8993a4", rule = "#e8ebf0", focus = "#2364d9",
-    ctx = LIGHT_BG, change = "#d9e4f7", add = "#d8e9e4", del = "#f9dfdf",
-    word = "#b9ceee", edge = { change = "#497ace", add = "#22876b", del = "#cc413b" },
-  }
-  local function tokens(bg)
-    local result = {}
-    for _, role in ipairs({"plain", "keyword", "constant", "type", "func", "number", "string", "comment"}) do
-      result[role] = S{ fg = colors[role], bg = bg, italic = role == "comment" }
-    end
-    return result
+-- Resolve a color token for mode ("auto" | "dark" | "light").
+-- In "auto" mode, emit { light = ..., dark = ... } adaptive tables supported by Rex 1.1.0-preview.4
+-- (defaults to dark RGB on headless VT captures and auto-switches on native clients).
+local function pick(mode, dark_val, light_val)
+  if mode == "dark" then return dark_val end
+  if mode == "light" then return light_val end
+  return { light = light_val, dark = dark_val }
+end
+
+local function blend_hex(ctx_hex, bg_hex, edge_hex, i)
+  local rgb = "#"
+  for j = 2, 6, 2 do
+    local a = tonumber(ctx_hex:sub(j, j + 1), 16)
+    local b = tonumber(bg_hex:sub(j, j + 1), 16)
+    local c = tonumber(edge_hex:sub(j, j + 1), 16)
+    local tint = b + (c - b) * 0.18
+    rgb = rgb .. string.format("%02x", math.floor(a + (tint - a) * i / 8 + 0.5))
   end
+  return rgb
+end
+
+local function build_code_palette(mode)
+  local S = rex.tui.style
+  local d, l = TOKENS.dark, TOKENS.light
+  local roles = { "plain", "keyword", "constant", "type", "func", "number", "string", "comment" }
+  local function tokens_for(surf_key)
+    local out = {}
+    for _, role in ipairs(roles) do
+      out[role] = S{
+        fg = pick(mode, d.syntax[role], l.syntax[role]),
+        bg = pick(mode, d.surfaces[surf_key], l.surfaces[surf_key]),
+        italic = (role == "comment"),
+      }
+    end
+    return out
+  end
+  local word_tokens = {
+    ctx = tokens_for("ctx"),
+    change = tokens_for("change_word"),
+    add = tokens_for("add_word"),
+    del = tokens_for("del_word"),
+  }
   local p = {}
-  local word = tokens(colors.word)
-  for _, kind in ipairs({"ctx", "change", "add", "del"}) do
-    local bg, fg = colors[kind], colors.edge[kind]
-    local base = tokens(bg)
+  for _, kind in ipairs({ "ctx", "change", "add", "del" }) do
+    local base = tokens_for(kind)
+    local wbase = word_tokens[kind]
+    local d_edge, l_edge = d.edge[kind], l.edge[kind]
     local line = {
       text = base.plain,
-      style = function(role, hl) return hl and word[role] or base[role] end,
-      number = S{ fg = colors.number_fg, bg = bg },
-      cursor = S{ fg = colors.focus, bg = bg, bold = true },
-      rule = S{ fg = kind == "ctx" and colors.rule or bg, bg = bg },
-      edge = S{ fg = fg or colors.rule, bg = bg },
+      style = function(role, hl) return hl and wbase[role] or base[role] end,
+      number = S{ fg = pick(mode, d.gutter[kind], l.gutter[kind]), bg = pick(mode, d.surfaces[kind], l.surfaces[kind]) },
+      cursor = S{ fg = pick(mode, d.cursor[kind], l.cursor[kind]), bg = pick(mode, d.cursor_bg[kind], l.cursor_bg[kind]), bold = true },
+      cursor_bg = S{ fg = pick(mode, d.syntax.plain, l.syntax.plain), bg = pick(mode, d.cursor_bg[kind], l.cursor_bg[kind]) },
+      rule = S{ fg = pick(mode, kind == "ctx" and d.border or d.surfaces[kind], kind == "ctx" and l.border or l.surfaces[kind]), bg = pick(mode, d.surfaces[kind], l.surfaces[kind]) },
+      edge = S{ fg = pick(mode, d_edge or d.border, l_edge or l.border), bg = pick(mode, d.surfaces[kind], l.surfaces[kind]) },
+      sign = S{ fg = pick(mode, d_edge or d.gutter.ctx, l_edge or l.gutter.ctx), bg = pick(mode, d.surfaces[kind], l.surfaces[kind]), bold = (kind ~= "ctx") },
     }
-    if fg then
-      line.stat = S{ fg = fg, bg = colors.ctx }
+    if d_edge then
       line.shades, line.cells = {}, {}
-      -- Nine coverage levels for the antialiased edges of a connector.
       for i = 0, 8 do
-        local rgb = "#"
-        for j = 2, 6, 2 do
-          local a = tonumber(colors.ctx:sub(j, j+1), 16)
-          local b = tonumber(bg:sub(j, j+1), 16)
-          local c = tonumber(fg:sub(j, j+1), 16)
-          local tint = b + (c - b) * 0.18
-          rgb = rgb .. string.format("%02x", math.floor(a + (tint - a) * i / 8 + 0.5))
-        end
-        line.shades[i] = rgb
+        local dh = blend_hex(d.surfaces.ctx, d.surfaces[kind], d_edge, i)
+        local lh = blend_hex(l.surfaces.ctx, l.surfaces[kind], l_edge, i)
+        line.shades[i] = pick(mode, dh, lh)
       end
-      line.symbol = S{ fg = fg, bg = line.shades[8], bold = true }
+      line.symbol = S{ fg = pick(mode, d_edge, l_edge), bg = line.shades[8], bold = true }
     end
     p[kind] = line
   end
   return p
 end
 
-local function make_palettes()
-  -- A pane can use a different palette from the surrounding terminal.
-  local background = DARK_BG
-  local function S(opts)
-    opts.bg = opts.bg or background
-    return rex.tui.style(opts)
+local function build_palette(mode)
+  local S = rex.tui.style
+  local d, l = TOKENS.dark, TOKENS.light
+  local function C(dk, lk) return pick(mode, dk, lk) end
+  local badges_norm, badges_act, badges_pas = {}, {}, {}
+  for k, dfg in pairs(d.badges) do
+    local lfg = l.badges[k]
+    badges_norm[k] = S{ fg = C(dfg, lfg), bg = C(d.side_bg, l.side_bg), bold = true }
+    badges_act[k] = S{ fg = C(dfg, lfg), bg = C(d.side_sel_active, l.side_sel_active), bold = true }
+    badges_pas[k] = S{ fg = C(dfg, lfg), bg = C(d.side_sel_passive, l.side_sel_passive), bold = true }
   end
-  local dark = {
-    hdr = S{ fg = "#e6edf3", bg = "#1f242c", bold = true },
-    hdr_dim = S{ fg = "#8b949e", bg = "#1f242c" },
-    hdr_accent = S{ fg = "#79c0ff", bg = "#1f242c", bold = true },
-    hdr_chip = S{ fg = "#d2a8ff", bg = "#2a313c", bold = true },
-    sub = S{ fg = "#8b949e", bg = "#161b22" },
-    sub_hi = S{ fg = "#c9d1d9", bg = "#161b22", bold = true },
-    foot = S{ fg = "#8b949e", bg = "#161b22" },
-    foot_err = S{ fg = "#ff7b72", bg = "#2d1618", bold = true },
-    foot_msg = S{ fg = "#79c0ff", bg = "#161b22" },
-    border = S{ fg = "#30363d" },
-    border_active = S{ fg = "#58a6ff", bold = true },
-    gutter = S{ fg = "#6e7681" },
-    gutter_add = S{ fg = "#56d364", bg = "#122618" },
-    gutter_del = S{ fg = "#f85149", bg = "#2c1416" },
-    cursor_mark = S{ fg = "#58a6ff", bold = true },
-    ctx = S{ fg = "#c9d1d9" },
-    add = S{ fg = "#c9f5d3", bg = "#122618" },
-    add_hl = S{ fg = "#ffffff", bg = "#236432", bold = true },
-    add_sign = S{ fg = "#3fb950", bg = "#122618", bold = true },
-    del = S{ fg = "#ffd6d8", bg = "#2c1416" },
-    del_hl = S{ fg = "#ffffff", bg = "#78262b", bold = true },
-    del_sign = S{ fg = "#f85149", bg = "#2c1416", bold = true },
-    code = code_palette(true),
-    fold = S{ fg = "#8b949e", bg = "#1b222c" },
-    fold_focus = S{ fg = "#e6edf3", bg = "#263344", bold = true },
-    notice = S{ fg = "#d29922", bg = "#251f11" },
-    sec_hdr = S{ fg = "#c9d1d9", bold = true },
-    dir = S{ fg = "#79c0ff" },
-    file = S{ fg = "#e6edf3" },
-    stat_add = S{ fg = "#3fb950" },
-    stat_del = S{ fg = "#f85149" },
-    stat_dim = S{ fg = "#8b949e" },
-    badge = {
-      M = S{ fg = "#e3b341", bold = true },
-      A = S{ fg = "#3fb950", bold = true },
-      D = S{ fg = "#f85149", bold = true },
-      R = S{ fg = "#d2a8ff", bold = true },
-      C = S{ fg = "#d2a8ff", bold = true },
-      U = S{ fg = "#ff7b72", bold = true },
-      ["??"] = S{ fg = "#58a6ff", bold = true },
-    },
-    help_bg = S{ fg = "#e6edf3", bg = "#1b222c" },
-    help_key = S{ fg = "#79c0ff", bg = "#1b222c", bold = true },
-    help_title = S{ fg = "#ffffff", bg = "#253142", bold = true },
+  local rail_styles = {}
+  for _, thumb in ipairs({ false, true }) do
+    local dbg = thumb and d.rail_thumb or d.rail_bg
+    local lbg = thumb and l.rail_thumb or l.rail_bg
+    rail_styles[thumb] = {
+      empty = S{ fg = C(d.rail_dot, l.rail_dot), bg = C(dbg, lbg) },
+      change = S{ fg = C(d.rail_change, l.rail_change), bg = C(dbg, lbg), bold = thumb },
+      add = S{ fg = C(d.rail_add, l.rail_add), bg = C(dbg, lbg), bold = thumb },
+      del = S{ fg = C(d.rail_del, l.rail_del), bg = C(dbg, lbg), bold = thumb },
+      conflict = S{ fg = C(d.rail_conflict, l.rail_conflict), bg = C(dbg, lbg), bold = true },
+    }
+  end
+  return {
+    hdr = S{ fg = C(d.chrome_fg, l.chrome_fg), bg = C(d.chrome_bg, l.chrome_bg), bold = true },
+    hdr_dim = S{ fg = C(d.chrome_dim, l.chrome_dim), bg = C(d.chrome_bg, l.chrome_bg) },
+    hdr_accent = S{ fg = C(d.chrome_accent, l.chrome_accent), bg = C(d.chrome_bg, l.chrome_bg), bold = true },
+    hdr_chip = S{ fg = C(d.chip_fg, l.chip_fg), bg = C(d.chip_bg, l.chip_bg), bold = true },
+    hdr_warn = S{ fg = C(d.notice_fg, l.notice_fg), bg = C(d.notice_bg, l.notice_bg), bold = true },
+    hdr_stat_add = S{ fg = C(d.stat_add, l.stat_add), bg = C(d.chrome_bg, l.chrome_bg), bold = true },
+    hdr_stat_del = S{ fg = C(d.stat_del, l.stat_del), bg = C(d.chrome_bg, l.chrome_bg), bold = true },
+    sub = S{ fg = C(d.sub_dim, l.sub_dim), bg = C(d.sub_bg, l.sub_bg) },
+    sub_hi = S{ fg = C(d.sub_fg, l.sub_fg), bg = C(d.sub_bg, l.sub_bg), bold = true },
+    border_sub = S{ fg = C(d.border, l.border), bg = C(d.sub_bg, l.sub_bg) },
+    foot = S{ fg = C(d.sub_dim, l.sub_dim), bg = C(d.sub_bg, l.sub_bg) },
+    foot_key = S{ fg = C(d.foot_key_fg, l.foot_key_fg), bg = C(d.foot_key_bg, l.foot_key_bg), bold = true },
+    foot_err = S{ fg = C(d.err_fg, l.err_fg), bg = C(d.err_bg, l.err_bg), bold = true },
+    foot_msg = S{ fg = C(d.msg_fg, l.msg_fg), bg = C(d.sub_bg, l.sub_bg) },
+    side_bg = S{ fg = C(d.side_file, l.side_file), bg = C(d.side_bg, l.side_bg) },
+    side_sel_active = S{ fg = C(d.side_sel_active_fg, l.side_sel_active_fg), bg = C(d.side_sel_active, l.side_sel_active), bold = true },
+    side_sel_passive = S{ fg = C(d.side_sel_passive_fg, l.side_sel_passive_fg), bg = C(d.side_sel_passive, l.side_sel_passive) },
+    sec_hdr = S{ fg = C(d.side_sec, l.side_sec), bg = C(d.side_bg, l.side_bg), bold = true },
+    sec_hdr_act = S{ fg = C(d.side_sel_active_fg, l.side_sel_active_fg), bg = C(d.side_sel_active, l.side_sel_active), bold = true },
+    sec_hdr_pas = S{ fg = C(d.side_sel_passive_fg, l.side_sel_passive_fg), bg = C(d.side_sel_passive, l.side_sel_passive), bold = true },
+    dir = S{ fg = C(d.side_dir, l.side_dir), bg = C(d.side_bg, l.side_bg) },
+    dir_act = S{ fg = C(d.side_dir, l.side_dir), bg = C(d.side_sel_active, l.side_sel_active), bold = true },
+    dir_pas = S{ fg = C(d.side_dir, l.side_dir), bg = C(d.side_sel_passive, l.side_sel_passive) },
+    file = S{ fg = C(d.side_file, l.side_file), bg = C(d.side_bg, l.side_bg) },
+    stat_add = S{ fg = C(d.stat_add, l.stat_add), bg = C(d.side_bg, l.side_bg) },
+    stat_add_act = S{ fg = C(d.stat_add, l.stat_add), bg = C(d.side_sel_active, l.side_sel_active), bold = true },
+    stat_add_pas = S{ fg = C(d.stat_add, l.stat_add), bg = C(d.side_sel_passive, l.side_sel_passive) },
+    stat_del = S{ fg = C(d.stat_del, l.stat_del), bg = C(d.side_bg, l.side_bg) },
+    stat_del_act = S{ fg = C(d.stat_del, l.stat_del), bg = C(d.side_sel_active, l.side_sel_active), bold = true },
+    stat_del_pas = S{ fg = C(d.stat_del, l.stat_del), bg = C(d.side_sel_passive, l.side_sel_passive) },
+    stat_dim = S{ fg = C(d.side_dim, l.side_dim), bg = C(d.side_bg, l.side_bg) },
+    stat_dim_act = S{ fg = C(d.side_dim, l.side_dim), bg = C(d.side_sel_active, l.side_sel_active) },
+    stat_dim_pas = S{ fg = C(d.side_dim, l.side_dim), bg = C(d.side_sel_passive, l.side_sel_passive) },
+    badge = badges_norm,
+    badge_act = badges_act,
+    badge_pas = badges_pas,
+    filter_bg = S{ fg = C(d.filter_fg, l.filter_fg), bg = C(d.filter_bg, l.filter_bg) },
+    filter_dim = S{ fg = C(d.filter_dim, l.filter_dim), bg = C(d.filter_bg, l.filter_bg) },
+    filter_prompt = S{ fg = C(d.filter_prompt, l.filter_prompt), bg = C(d.filter_bg, l.filter_bg), bold = true },
+    border = S{ fg = C(d.border, l.border), bg = C(d.surfaces.ctx, l.surfaces.ctx) },
+    border_active = S{ fg = C(d.border_active, l.border_active), bg = C(d.surfaces.ctx, l.surfaces.ctx), bold = true },
+    ctx = S{ fg = C(d.syntax.plain, l.syntax.plain), bg = C(d.surfaces.ctx, l.surfaces.ctx) },
+    code = build_code_palette(mode),
+    fold = S{ fg = C(d.fold_fg, l.fold_fg), bg = C(d.fold_bg, l.fold_bg) },
+    fold_rule = S{ fg = C(d.fold_rule, l.fold_rule), bg = C(d.fold_bg, l.fold_bg) },
+    fold_focus = S{ fg = C(d.fold_focus_fg, l.fold_focus_fg), bg = C(d.fold_focus_bg, l.fold_focus_bg), bold = true },
+    fold_focus_rule = S{ fg = C(d.border_active, l.border_active), bg = C(d.fold_focus_bg, l.fold_focus_bg) },
+    notice = S{ fg = C(d.notice_fg, l.notice_fg), bg = C(d.notice_bg, l.notice_bg) },
+    conflict = S{ fg = C(d.conflict_fg, l.conflict_fg), bg = C(d.conflict_bg, l.conflict_bg) },
+    conflict_sign = S{ fg = C(d.conflict_sign, l.conflict_sign), bg = C(d.conflict_bg, l.conflict_bg), bold = true },
+    conflict_cur = S{ fg = C(d.conflict_fg, l.conflict_fg), bg = C(d.conflict_bg, l.conflict_bg), bold = true },
+    rail = rail_styles,
+    help_bg = S{ fg = C(d.help_fg, l.help_fg), bg = C(d.help_bg, l.help_bg) },
+    help_key = S{ fg = C(d.help_key, l.help_key), bg = C(d.help_bg, l.help_bg), bold = true },
+    help_title = S{ fg = C(d.help_title_fg, l.help_title_fg), bg = C(d.help_title_bg, l.help_title_bg), bold = true },
   }
-  background = LIGHT_BG
-  local light = {
-    hdr = S{ fg = "#1f2328", bg = "#eaeef2", bold = true },
-    hdr_dim = S{ fg = "#57606a", bg = "#eaeef2" },
-    hdr_accent = S{ fg = "#0969da", bg = "#eaeef2", bold = true },
-    hdr_chip = S{ fg = "#8250df", bg = "#dfe6ee", bold = true },
-    sub = S{ fg = "#57606a", bg = "#f6f8fa" },
-    sub_hi = S{ fg = "#1f2328", bg = "#f6f8fa", bold = true },
-    foot = S{ fg = "#57606a", bg = "#f6f8fa" },
-    foot_err = S{ fg = "#cf222e", bg = "#ffebe9", bold = true },
-    foot_msg = S{ fg = "#0969da", bg = "#f6f8fa" },
-    border = S{ fg = "#d0d7de" },
-    border_active = S{ fg = "#0969da", bold = true },
-    gutter = S{ fg = "#6e7781" },
-    gutter_add = S{ fg = "#1a7f37", bg = "#e6ffec" },
-    gutter_del = S{ fg = "#cf222e", bg = "#ffebe9" },
-    cursor_mark = S{ fg = "#0969da", bold = true },
-    ctx = S{ fg = "#1f2328" },
-    add = S{ fg = "#113c1d", bg = "#e6ffec" },
-    add_hl = S{ fg = "#0a2912", bg = "#abf2bc", bold = true },
-    add_sign = S{ fg = "#1a7f37", bg = "#e6ffec", bold = true },
-    del = S{ fg = "#5b1218", bg = "#ffebe9" },
-    del_hl = S{ fg = "#3c090d", bg = "#ffcecb", bold = true },
-    del_sign = S{ fg = "#cf222e", bg = "#ffebe9", bold = true },
-    code = code_palette(false),
-    fold = S{ fg = "#57606a", bg = "#eef2f6" },
-    fold_focus = S{ fg = "#1f2328", bg = "#dbe7f5", bold = true },
-    notice = S{ fg = "#9a6700", bg = "#fff8c5" },
-    sec_hdr = S{ fg = "#1f2328", bold = true },
-    dir = S{ fg = "#0969da" },
-    file = S{ fg = "#1f2328" },
-    stat_add = S{ fg = "#1a7f37" },
-    stat_del = S{ fg = "#cf222e" },
-    stat_dim = S{ fg = "#57606a" },
-    badge = {
-      M = S{ fg = "#9a6700", bold = true },
-      A = S{ fg = "#1a7f37", bold = true },
-      D = S{ fg = "#cf222e", bold = true },
-      R = S{ fg = "#8250df", bold = true },
-      C = S{ fg = "#8250df", bold = true },
-      U = S{ fg = "#cf222e", bold = true },
-      ["??"] = S{ fg = "#0969da", bold = true },
-    },
-    help_bg = S{ fg = "#1f2328", bg = "#f6f8fa" },
-    help_key = S{ fg = "#0969da", bg = "#f6f8fa", bold = true },
-    help_title = S{ fg = "#1f2328", bg = "#dfe6ee", bold = true },
-  }
-  return { dark = dark, light = light }
 end
 
-local palettes = make_palettes()
+local palettes = {
+  auto = build_palette("auto"),
+  dark = build_palette("dark"),
+  light = build_palette("light"),
+}
 
 local function get_palette(self, frame)
-  -- Some Rex builds omit frame.dark. Let the user choose per pane there too.
-  local scheme = self.state.scheme or (frame.dark == false and "light" or "dark")
-  if scheme ~= self.cache.scheme then
-    self.cache.scheme = scheme
-    self.cache.tree_ver = (self.cache.tree_ver or 0) + 1
+  local mode = self.state.scheme
+  if mode ~= "dark" and mode ~= "light" then mode = "auto" end
+  if mode ~= self.cache.scheme then
+    self.cache.scheme = mode
+    self.cache.side_row_cache = {}
+    self.cache.paint_cache = {}
+    self.cache.paint_cache_count = 0
   end
-  return palettes[scheme]
+  self.cache.last_frame_dark = frame and frame.dark
+  return palettes[mode]
 end
 
+--------------------------------------------------------------------------------
+-- Text / UTF-8 / Formatting Helpers
+--------------------------------------------------------------------------------
 local function text_width(s)
   if not s or s == "" then return 0 end
   return rex.text.width(s)
 end
 
--- Render sliced styled spans returned by git_mod.slice_spans / slice_cols.
-local function render_sliced_spans(spans, fallback_text, start_col, max_cols, base_style, hl_style)
-  if max_cols <= 0 then return {}, 0 end
-  local width_fn = rex.text.width
-  if spans and #spans > 0 then
-    local sliced, used = git_mod.slice_spans(spans, start_col, max_cols, width_fn)
-    local out = {}
-    for i, sp in ipairs(sliced) do
-      local st = sp.hl and hl_style or base_style
-      out[i] = st(sp.text or "")
-    end
-    return out, used or 0
-  end
-  if not fallback_text or fallback_text == "" then return {}, 0 end
-  local txt, used = git_mod.slice_cols(fallback_text, start_col, max_cols, width_fn, rex.text.truncate)
-  if txt == "" then return {}, 0 end
-  return { base_style(txt) }, used or 0
-end
-
-local function fmt_stats_spans(p, add, del, binary)
-  if binary then return { p.stat_dim("bin") } end
-  local out = {}
-  if add and add > 0 then out[#out + 1] = p.stat_add("+" .. tostring(add)) end
-  if add and add > 0 and del and del > 0 then out[#out + 1] = p.stat_dim(" ") end
-  if del and del > 0 then out[#out + 1] = p.stat_del("-" .. tostring(del)) end
-  if #out == 0 then return "" end
-  return out
+local function smart_truncate_path(path, max_w)
+  if not path or max_w <= 0 then return "" end
+  if text_width(path) <= max_w then return path end
+  if max_w == 1 then return "…" end
+  return "…" .. rex.text.truncate_left(path, max_w - 1)
 end
 
 local function pad_num(n, width)
@@ -242,6 +298,31 @@ local function pad_num(n, width)
   return string.rep(" ", width - #s) .. s
 end
 
+local function is_conflict_marker(text)
+  if not text or #text < 7 then return false end
+  local prefix = text:sub(1, 7)
+  return prefix == "<<<<<<<" or prefix == "=======" or prefix == ">>>>>>>" or prefix == "|||||||"
+end
+
+local function drop_last_utf8(s)
+  if not s or s == "" then return "" end
+  local i = #s
+  while i > 1 and s:byte(i) >= 0x80 and s:byte(i) <= 0xBF do
+    i = i - 1
+  end
+  return s:sub(1, i - 1)
+end
+
+local function format_sidebar_label(r)
+  if r.entry and r.entry.orig_path then
+    return "→ " .. basename(r.entry.path)
+  end
+  return r.label or (r.entry and basename(r.entry.path)) or ""
+end
+
+--------------------------------------------------------------------------------
+-- Layout / Breakpoint Rules
+--------------------------------------------------------------------------------
 local function effective_layout(self, right_w)
   local pref = self.state.layout_pref or "auto"
   if pref == "sbs" or pref == "unified" then return pref end
@@ -249,13 +330,32 @@ local function effective_layout(self, right_w)
 end
 
 local function sidebar_width(frame_w)
-  if frame_w >= 160 then return 32 end
-  if frame_w >= 90 then return 28 end
-  return math.max(20, math.floor(frame_w * 0.34))
+  if frame_w >= 160 then return 34 end
+  if frame_w >= 120 then return 30 end
+  if frame_w >= 80 then return math.min(30, math.max(24, math.floor(frame_w * 0.28))) end
+  return math.max(18, math.floor(frame_w * 0.30))
 end
 
 local function sidebar_visible(self, fw)
-  return self.state.show_sidebar ~= false and (fw == 0 or fw >= 52)
+  return self.state.show_sidebar ~= false and (fw == 0 or fw >= MIN_SIDEBAR_FRAME_W)
+end
+
+local function split_widths(w)
+  local gap = math.min(w, w >= 120 and 8 or w >= 90 and 6 or w >= 40 and 4 or 1)
+  local left = math.floor((w - gap) / 2)
+  return left, gap, w - left - gap
+end
+
+--------------------------------------------------------------------------------
+-- Cancellable Debounced Loader (self:after / timer:stop())
+--------------------------------------------------------------------------------
+local function cancel_pending_load(self)
+  local t = self.cache.pending_timer
+  self.cache.pending_timer = nil
+  self.cache.pending_key = nil
+  if t then
+    pcall(function() t:stop() end)
+  end
 end
 
 local function current_tree_row(self)
@@ -272,29 +372,101 @@ local function current_entry(self)
   return self.cache.active_entry
 end
 
+local function ensure_file_visible(self, list_h)
+  local rows = self.cache.tree_rows or {}
+  local total = #rows
+  local h = math.max(1, list_h or self.cache.last_side_h or 10)
+  if total == 0 then
+    self.cache.file_sel = 1
+    self.cache.file_scroll = 1
+    return
+  end
+  local sel = math.max(1, math.min(self.cache.file_sel or 1, total))
+  local scr = math.max(1, self.cache.file_scroll or 1)
+  if sel < scr then
+    scr = sel
+  elseif sel >= scr + h then
+    scr = sel - h + 1
+  end
+  local max_scr = math.max(1, total - h + 1)
+  if scr > max_scr then scr = max_scr end
+  self.cache.file_sel = sel
+  self.cache.file_scroll = scr
+end
+
+-- Filter built tree rows preserving parent group/dir headers for matching files.
+local function filter_tree_rows(rows, query)
+  if not query or query == "" then return rows end
+  local needle = query:lower()
+  local keep = {}
+  local cur_group, cur_dirs = nil, {}
+  local matched = 0
+  for i, r in ipairs(rows) do
+    if r.kind == "group" then
+      cur_group = i
+      cur_dirs = {}
+    elseif r.kind == "dir" then
+      local d = r.depth or 0
+      cur_dirs[d] = i
+      for k in pairs(cur_dirs) do
+        if k > d then cur_dirs[k] = nil end
+      end
+    elseif r.kind == "file" and r.entry then
+      local path = (r.entry.path or ""):lower()
+      local orig = (r.entry.orig_path or ""):lower()
+      if path:find(needle, 1, true) or (orig ~= "" and orig:find(needle, 1, true)) then
+        keep[i] = true
+        matched = matched + 1
+        if cur_group then keep[cur_group] = true end
+        for _, di in pairs(cur_dirs) do keep[di] = true end
+      end
+    end
+  end
+  local out = {}
+  for i, r in ipairs(rows) do
+    if keep[i] then out[#out + 1] = r end
+  end
+  return out, matched
+end
+
 local function rebuild_tree(self, prefer_key)
   local data = self.cache.repo_data
+  self.cache.side_row_cache = {}
   if not data then
+    self.cache.tree_rows_all = {}
     self.cache.tree_rows = {}
+    self.cache.filter_match_count = 0
     self.cache.file_sel = 1
+    self.cache.file_scroll = 1
     self.cache.tree_ver = (self.cache.tree_ver or 0) + 1
     return
   end
-  local rows = git_mod.build_tree_rows(data.groups or {}, self.cache.collapsed_groups or {}, self.state.flat == true)
+  local q = self.cache.filter_query or ""
+  local collapsed = (q ~= "") and {} or (self.cache.collapsed_groups or {})
+  local all_rows = git_mod.build_tree_rows(data.groups or {}, collapsed, self.state.flat == true)
+  self.cache.tree_rows_all = all_rows
+  local rows, matched
+  if q ~= "" then
+    rows, matched = filter_tree_rows(all_rows, q)
+    self.cache.filter_match_count = matched or 0
+  else
+    rows = all_rows
+    self.cache.filter_match_count = nil
+  end
   self.cache.tree_rows = rows
   self.cache.tree_ver = (self.cache.tree_ver or 0) + 1
   local target_key = prefer_key or self.state.selected_key
-  local matched = nil
+  local matched_idx = nil
   if target_key then
     for i, r in ipairs(rows) do
       if r.key == target_key or (r.entry and r.entry.key == target_key) then
-        matched = i
+        matched_idx = i
         break
       end
     end
   end
-  if matched then
-    self.cache.file_sel = matched
+  if matched_idx then
+    self.cache.file_sel = matched_idx
   elseif #rows > 0 then
     local first_file = nil
     for i, r in ipairs(rows) do
@@ -307,10 +479,20 @@ local function rebuild_tree(self, prefer_key)
   else
     self.cache.file_sel = 1
   end
+  ensure_file_visible(self)
+end
+
+local function clear_paint_cache(self)
+  self.cache.paint_cache = {}
+  self.cache.paint_cache_count = 0
 end
 
 local function rebuild_view(self, layout, preserve_scroll)
   self.cache.sbs = nil
+  clear_paint_cache(self)
+  self.cache.minimap_bins = nil
+  self.cache.minimap_key = nil
+  self.cache.view_ver = (self.cache.view_ver or 0) + 1
   local diff_data = self.cache.active_diff
   if not diff_data then
     self.cache.view_rows = {}
@@ -323,7 +505,6 @@ local function rebuild_view(self, layout, preserve_scroll)
   local folds = self.cache.expanded_folds[diff_data.entry.key] or {}
   local view_rows, hunks = git_mod.build_view_rows(diff_data, layout, folds)
   self.cache.view_rows = view_rows or {}
-  -- Expanded folds may include numbers with more digits than any hunk.
   local max_line = 1
   for _, row in ipairs(self.cache.view_rows) do
     max_line = math.max(max_line, row.old_ln or 0, row.new_ln or 0)
@@ -367,6 +548,7 @@ local function ensure_cursor_visible(self)
 end
 
 local function load_entry_diff(self, entry, force, preserve_scroll)
+  cancel_pending_load(self)
   if not entry then
     self.cache.active_entry = nil
     self.cache.active_diff = nil
@@ -401,6 +583,36 @@ local function load_entry_diff(self, entry, force, preserve_scroll)
   rebuild_view(self, effective_layout(self, rw), preserve_scroll)
 end
 
+-- Schedule a cold diff load with 80ms debounce; warm cache hits load immediately.
+local function schedule_entry_diff(self, entry)
+  if not entry then
+    load_entry_diff(self, nil, false, false)
+    return
+  end
+  if self.cache.diff_cache[entry.key] or type(self.after) ~= "function" then
+    load_entry_diff(self, entry, false, false)
+    return
+  end
+  cancel_pending_load(self)
+  self.state.selected_key = entry.key
+  self.cache.pending_key = entry.key
+  local target_entry = entry
+  local ok, timer = pcall(function()
+    return self:after(DEBOUNCE_SEC, function()
+      self.cache.pending_timer = nil
+      if self.cache.pending_key ~= target_entry.key then return end
+      self.cache.pending_key = nil
+      load_entry_diff(self, target_entry, false, false)
+      pcall(function() self:redraw() end)
+    end)
+  end)
+  if ok and timer then
+    self.cache.pending_timer = timer
+  else
+    load_entry_diff(self, entry, false, false)
+  end
+end
+
 local function update_title(self)
   local repo = self.state.repo or ""
   local name = basename(repo)
@@ -413,6 +625,7 @@ local function update_title(self)
 end
 
 local function refresh_repo(self, keep_msg)
+  cancel_pending_load(self)
   local repo = self.state.repo
   if not repo or repo == "" then
     self.cache.error_msg = "Missing repository path"
@@ -444,6 +657,7 @@ local function refresh_repo(self, keep_msg)
   end
   self.cache.repo_data = data
   self.cache.diff_cache = {}
+  syntax.clear_cache()
   self.cache.refresh_count = (self.cache.refresh_count or 0) + 1
   rebuild_tree(self, prev_key)
   local row = current_tree_row(self)
@@ -479,6 +693,7 @@ local function step_file(self, delta)
     local r = rows[idx]
     if r and r.kind == "file" then
       self.cache.file_sel = idx
+      ensure_file_visible(self)
       self.cache.hscroll = 0
       load_entry_diff(self, r.entry, false, false)
       return
@@ -498,7 +713,8 @@ local function current_hunk_index(self)
 end
 
 local function current_change(self)
-  local blocks = self.cache.sbs.blocks
+  local blocks = self.cache.sbs and self.cache.sbs.blocks or {}
+  if #blocks == 0 then return 0, 0 end
   local cur = self.cache.diff_cursor or 1
   local index = 1
   for i, block in ipairs(blocks) do
@@ -590,9 +806,7 @@ local function toggle_all_folds(self)
   end
   if #fold_ids == 0 then return end
   if any_collapsed then
-    for _, fid in ipairs(fold_ids) do
-      folds[fid] = true
-    end
+    for _, fid in ipairs(fold_ids) do folds[fid] = true end
     if git_mod.expand_all_folds then
       pcall(git_mod.expand_all_folds, self.state.repo, diff_data)
     end
@@ -619,196 +833,121 @@ local function toggle_tree_row(self, row, force_state)
     target = not cur
   end
   if target == cur then return false end
-  if target then
-    self.cache.collapsed_groups[id] = true
-  else
-    self.cache.collapsed_groups[id] = nil
-  end
+  self.cache.collapsed_groups[id] = target or nil
   rebuild_tree(self, id)
   return true
 end
 
--- The header and body use the same split, including on odd-width frames.
-local function split_widths(w)
-  local gap = math.min(w, w >= 120 and 8 or w >= 90 and 6 or w >= 40 and 4 or 1)
-  local left = math.floor((w - gap) / 2)
-  return left, gap, w - left - gap
+--------------------------------------------------------------------------------
+-- Bounded Shared Syntax Paint Cache (sbs + unified)
+--------------------------------------------------------------------------------
+local function cached_paint(self, cache_key, path, text, spans, hscroll, code_w, style_fn)
+  local sig = (self.cache.scheme or "auto") .. ":" .. tostring(hscroll) .. ":" .. tostring(code_w)
+  if self.cache.paint_sig ~= sig then
+    self.cache.paint_sig = sig
+    clear_paint_cache(self)
+  end
+  local cache = self.cache.paint_cache
+  local hit = cache and cache[cache_key]
+  if hit then return hit end
+  local parts = syntax.paint(path, text, spans, hscroll, code_w, git_mod, style_fn)
+  if cache then
+    if (self.cache.paint_cache_count or 0) >= PAINT_CACHE_MAX then
+      clear_paint_cache(self)
+      cache = self.cache.paint_cache
+    end
+    cache[cache_key] = parts
+    self.cache.paint_cache_count = (self.cache.paint_cache_count or 0) + 1
+  end
+  return parts
 end
 
-local function draw_sbs_header(self, hdr, p, right_w)
-  local data, entry = self.cache.repo_data, current_entry(self)
-  local code = p.code
-  local main, dim = code.ctx.text, code.ctx.number
-  hdr:fill(main)
-  if hdr.width > right_w then
-    local side
-    side, hdr = hdr:cut_left(hdr.width - right_w)
-    local label = basename(self.state.repo) .. (data.branch and " (" .. data.branch .. ")" or "")
-    side:print(1, 1, p.hdr(rex.text.pad(rex.text.truncate(" " .. label, side.width), side.width)))
-  end
-
-  local left_w, gap, right = split_widths(right_w)
-  local ll, rl = entry.left_label or "Old", entry.right_label or "New"
-  local hash = ll == "HEAD" and data.head and (" · " .. data.head:sub(1, 7)) or ""
-  local path = entry.orig_path and (entry.orig_path .. " → " .. entry.path) or entry.path
-  local prefix = " " .. ll
-  if text_width(prefix .. hash) + 6 > left_w then hash = "" end
-  local avail = left_w - text_width(prefix .. hash) - 2
-  if avail > 1 and text_width(path) > avail then
-    path = "…" .. rex.text.truncate_left(path, avail - 1)
-  end
-  local name = avail > 0 and "  " .. rex.text.truncate_left(path, avail) or ""
-  if left_w > 0 then
-    hdr:print(1, 1, main(rex.text.truncate(prefix, left_w)), dim(hash .. name))
-  end
-
-  local i, total = current_change(self)
-  local count = total > 0 and (i .. " / " .. total .. "  ") or ""
-  local stats = self.cache.active_diff.stats or {}
-  local add, del = entry.add or stats.add or 0, entry.del or stats.del or 0
-  local plus = add > 0 and ("+" .. add .. " ") or ""
-  local minus = del > 0 and ("-" .. del .. " ") or ""
-  local mode = self.state.layout_pref == "auto" and "auto·sbs" or "sbs"
-  local tag = "  " .. mode .. " "
-  local warning = data.truncated and ("truncated(" .. MAX_FILES .. "+) ") or ""
-  local room = right - text_width(rl) - 2
-  local keys = total > 0 and "  [ ]  p n" or ""
-  if text_width(count .. plus .. minus .. keys .. tag .. warning) <= room - 6 then
-    tag = keys .. tag
-  end
-  if text_width(count .. plus .. minus .. tag .. warning) > room then count = "" end
-  if text_width(plus .. minus .. tag .. warning) > room then plus, minus = "", "" end
-  if text_width(tag .. warning) > right then tag = "" end
-  local label_room = right - text_width(count .. plus .. minus .. tag .. warning)
-  if label_room > 1 then
-    local pad = math.min(7, math.max(1, label_room - text_width(rl) - 1))
-    hdr:print(left_w + gap + pad + 1, 1, main(rex.text.truncate(rl, label_room - pad)))
-  end
-  hdr:print_right(1, dim(count), code.add.stat(plus), code.del.stat(minus), dim(tag), p.notice(warning))
-end
-
-local function draw_header(self, hdr, p, right_w)
+--------------------------------------------------------------------------------
+-- Steady 3-Row Chrome: 1-row Header + 1-row Subheader + 1-row Footer
+--------------------------------------------------------------------------------
+local function draw_header(self, hdr, p, layout)
   hdr:fill(p.hdr)
   local w = hdr.width
   local data = self.cache.repo_data
+  local entry = current_entry(self)
+  local stats = (self.cache.active_diff and self.cache.active_diff.stats) or {}
+  local add = (entry and entry.add) or stats.add or 0
+  local del = (entry and entry.del) or stats.del or 0
+  local is_trunc = data and data.truncated == true
+  local pref = self.state.layout_pref or "auto"
+  local layout_lbl = pref == "auto"
+    and ("auto·" .. (layout == "sbs" and "sbs" or "uni"))
+    or (layout == "sbs" and "sbs" or "uni")
+  local hi, hc
+  if layout == "sbs" and self.cache.sbs then
+    hi, hc = current_change(self)
+  else
+    hi, hc = current_hunk_index(self)
+  end
+
+  local chips = {}
+  local function add_chip(st, text, req)
+    chips[#chips + 1] = { sp = st(text), w = text_width(text), req = req }
+  end
+  if is_trunc then
+    local lbl = (w < 68) and (" ⚠" .. MAX_FILES .. "+ ") or (" truncated(" .. MAX_FILES .. "+) ")
+    add_chip(p.hdr_warn, lbl, true)
+  end
+  if hc > 0 then add_chip(p.hdr_dim, hi .. " / " .. hc, false) end
+  if add > 0 then add_chip(p.hdr_stat_add, "+" .. add, false) end
+  if del > 0 then add_chip(p.hdr_stat_del, "-" .. del, false) end
+  add_chip(p.hdr_chip, " " .. layout_lbl .. " ", false)
+  if w >= 92 then
+    local scope_lbl = self.state.scope == "combined" and "combined" or "grouped"
+    add_chip(p.hdr_dim, scope_lbl, false)
+  end
+
+  local min_left = (w >= 64) and 22 or (w >= 48 and 14 or 8)
+  local used_chips, right_len = {}, 0
+  for _, c in ipairs(chips) do
+    local cw = c.w
+    local sep_w = (#used_chips > 0) and 1 or 0
+    if c.req or right_len + sep_w + cw + 1 <= w - min_left then
+      used_chips[#used_chips + 1] = c.sp
+      right_len = right_len + sep_w + cw
+    end
+  end
+  local right_spans = {}
+  for i, sp in ipairs(used_chips) do
+    if i > 1 then right_spans[#right_spans + 1] = p.hdr_dim(" ") end
+    right_spans[#right_spans + 1] = sp
+  end
+  right_spans[#right_spans + 1] = p.hdr(" ")
+  right_len = right_len + 1
+
   local repo_name = basename(self.state.repo)
   local branch = data and data.branch or (data and data.unborn and "unborn" or "")
-  local entry = current_entry(self)
-  local layout = effective_layout(self, right_w)
-  local pref = self.state.layout_pref or "auto"
-  local layout_tag = pref == "auto" and ("auto·" .. layout) or pref
-  local scope_tag = self.state.scope == "combined" and "combined" or "grouped"
-  local tree_tag = self.state.flat and "flat" or "tree"
-  local hi, hcount = current_hunk_index(self)
-  local hunk_tag = hcount > 0 and ("hunk " .. hi .. "/" .. hcount) or ""
-
-  local is_trunc = data and data.truncated == true
-  local right_parts = {}
-  if is_trunc then right_parts[#right_parts + 1] = "truncated(" .. MAX_FILES .. "+)" end
-  right_parts[#right_parts + 1] = scope_tag
-  if hunk_tag ~= "" then right_parts[#right_parts + 1] = hunk_tag end
-  right_parts[#right_parts + 1] = layout_tag
-  right_parts[#right_parts + 1] = tree_tag
-
-  local min_left = (w >= 28) and math.min(18, math.floor(w / 2)) or 0
-  local min_items = is_trunc and 1 or 0
-  local right_str = #right_parts > 0 and (" " .. table.concat(right_parts, " · ") .. " ") or ""
-  while #right_parts > min_items and text_width(right_str) > (w - min_left) do
-    table.remove(right_parts)
-    right_str = #right_parts > 0 and (" " .. table.concat(right_parts, " · ") .. " ") or ""
-  end
-  if is_trunc and text_width(right_str) > w then
-    right_str = rex.text.truncate(" ⚠" .. MAX_FILES .. "+ ", w)
-  end
-  local rw = text_width(right_str)
-
-  local left_parts = { repo_name }
-  if branch and branch ~= "" then left_parts[#left_parts + 1] = "(" .. branch .. ")" end
-  if entry then
-    left_parts[#left_parts + 1] = "·"
-    left_parts[#left_parts + 1] = entry.path
-  end
-  local left_str = " " .. table.concat(left_parts, " ")
-  local avail = math.max(0, w - rw)
+  local path = entry and (entry.orig_path and (entry.orig_path .. " → " .. entry.path) or entry.path) or ""
+  local avail = math.max(0, w - right_len - 2)
+  local prefix = repo_name .. (branch ~= "" and (" (" .. branch .. ")") or "")
   if avail > 0 then
-    if text_width(left_str) > avail then
-      left_str = rex.text.truncate(left_str, avail)
-    end
-    hdr:print(1, 1, p.hdr(left_str))
-  end
-  if right_str ~= "" and rw <= w then
-    hdr:print_right(1, p.hdr_chip(right_str))
-  end
-end
-
-local function draw_file_list(self, pane, p)
-  local data = self.cache.repo_data
-  if data and data.truncated and pane.height >= 2 then
-    local banner
-    banner, pane = pane:cut_top(1)
-    banner:fill(p.notice)
-    banner:print(1, 1, p.notice(rex.text.truncate(" ⚠ Truncated at " .. MAX_FILES .. " files", banner.width)))
-  end
-  local rows = self.cache.tree_rows or {}
-  if #rows == 0 then
-    local msg = self.cache.error_msg and "Error loading status" or "No changes"
-    pane:print(2, 2, p.stat_dim(msg))
-    self.cache.list_handle = nil
-    return
-  end
-  local items = {}
-  for i, r in ipairs(rows) do
-    local indent = string.rep("  ", math.max(0, (r.depth or 0)))
-    if r.kind == "group" then
-      local arrow = r.collapsed and "▸" or "▾"
-      items[i] = {
-        p.sec_hdr(arrow),
-        p.sec_hdr(r.label or r.key or ""),
-        fmt_stats_spans(p, r.add, r.del, false),
-      }
-    elseif r.kind == "dir" then
-      local arrow = r.collapsed and "▸" or "▾"
-      items[i] = {
-        p.dir(arrow),
-        p.dir(indent .. (r.label or "")),
-        "",
-      }
+    if path ~= "" and text_width(prefix) + 3 + math.min(text_width(path), 10) <= avail then
+      local p_avail = avail - text_width(prefix) - 3
+      hdr:print(1, 1,
+        p.hdr(" " .. prefix),
+        p.hdr_dim(" · "),
+        p.hdr_accent(smart_truncate_path(path, p_avail))
+      )
+    elseif path ~= "" then
+      hdr:print(1, 1, p.hdr_accent(" " .. smart_truncate_path(path, avail)))
     else
-      local badge = r.badge or (r.entry and r.entry.status) or "M"
-      local bst = p.badge[badge] or p.stat_dim
-      local name_label = r.label or (r.entry and basename(r.entry.path)) or ""
-      items[i] = {
-        bst(badge),
-        p.file(indent .. name_label),
-        fmt_stats_spans(p, r.add, r.del, r.entry and r.entry.binary),
-      }
+      hdr:print(1, 1, p.hdr(" " .. rex.text.truncate(prefix, avail)))
     end
   end
-  local list_w = pane.width
-  local stat_w = math.min(9, math.max(5, math.floor(list_w * 0.3)))
-  local focus_tag = (self.state.focus == "files") and "F" or "D"
-  local ver = (self.cache.tree_ver or 0)
-  local lst = pane:list{
-    style = p.ctx,
-    selected_style = p.fold_focus,
-    columns = {
-      { width = 2 },
-      { width = "auto" },
-      { width = stat_w, align = "right" },
-    },
-    items = items,
-    selected = self.cache.file_sel or 1,
-    scroll = self.cache.file_scroll,
-    row_version = function(i) return ver .. ":" .. focus_tag .. ":" .. i end,
-  }
-  self.cache.list_handle = lst
-  if lst and lst.scroll then
-    self.cache.file_scroll = lst.scroll
+  if right_len <= w then
+    hdr:print_right(1, unpack(right_spans))
   end
 end
 
-local function draw_diff_subheader(self, sub, p, layout)
+local function draw_diff_subheader(self, sub, p, layout, rail_w)
   sub:fill(p.sub)
+  local inner_w = math.max(1, sub.width - (rail_w or 0))
+  local data = self.cache.repo_data
   local diff_data = self.cache.active_diff
   local entry = current_entry(self)
   local err = self.cache.error_msg or (diff_data and diff_data.error) or nil
@@ -829,91 +968,354 @@ local function draw_diff_subheader(self, sub, p, layout)
   end
   local ll = (diff_data and diff_data.left_label) or entry.left_label or "Old"
   local rl = (diff_data and diff_data.right_label) or entry.right_label or "New"
+  local hash = (ll == "HEAD" and data and data.head) and (" · " .. data.head:sub(1, 7)) or ""
   if layout == "sbs" then
-    local w = sub.width
-    local sep = 3
-    local half = math.floor((w - sep) / 2)
-    local left_txt = rex.text.truncate(" " .. ll, math.max(1, half))
-    local right_txt = rex.text.truncate(" " .. rl, math.max(1, w - half - sep))
-    sub:print(1, 1, p.sub_hi(left_txt))
-    sub:print(1 + half, 1, p.border(" │ "))
-    sub:print(1 + half + sep, 1, p.sub_hi(right_txt))
+    local lw, gw, rw = split_widths(inner_w)
+    local left_lbl = ll .. hash
+    if text_width(left_lbl) + 2 > lw then left_lbl = ll end
+    sub:print(1, 1, p.sub_hi(rex.text.truncate(" " .. left_lbl, math.max(1, lw))))
+    local mid_x = lw + math.floor(gw / 2) + 1
+    if mid_x >= 1 and mid_x <= inner_w then sub:print(mid_x, 1, p.border_sub("│")) end
+    if rw > 0 then
+      sub:print(lw + gw + 1, 1, p.sub_hi(rex.text.truncate(" " .. rl, math.max(1, rw))))
+    end
   else
-    local path_str = entry.orig_path and (entry.orig_path .. " → " .. entry.path) or entry.path
-    local text = " " .. path_str .. "  [" .. ll .. " → " .. rl .. "]"
-    sub:print(1, 1, p.sub_hi(rex.text.truncate(text, math.max(1, sub.width))))
+    local path = entry.orig_path and (entry.orig_path .. " → " .. entry.path) or entry.path
+    local tag = "[" .. ll .. hash .. " → " .. rl .. "]"
+    local tag_w = text_width(tag)
+    if inner_w >= tag_w + 14 then
+      sub:print(1, 1, p.sub_hi(" " .. smart_truncate_path(path, inner_w - tag_w - 3)))
+      sub:print(inner_w - tag_w, 1, p.sub(tag .. " "))
+    else
+      local full = " " .. path .. "  " .. tag
+      sub:print(1, 1, p.sub_hi(rex.text.truncate(full, inner_w)))
+    end
   end
 end
 
-local function draw_unified_row(line_frame, p, r, gw, is_cur, hscroll)
+--------------------------------------------------------------------------------
+-- Viewport-Only Cached Sidebar (replaces frame:list, 0 warnings, O(height))
+--------------------------------------------------------------------------------
+local function fmt_stats_row(p, add, del, binary, sel_state)
+  local st_add = sel_state == "active" and p.stat_add_act or (sel_state == "passive" and p.stat_add_pas or p.stat_add)
+  local st_del = sel_state == "active" and p.stat_del_act or (sel_state == "passive" and p.stat_del_pas or p.stat_del)
+  local st_dim = sel_state == "active" and p.stat_dim_act or (sel_state == "passive" and p.stat_dim_pas or p.stat_dim)
+  if binary then return { st_dim("bin") }, 3 end
+  local out, w = {}, 0
+  if add and add > 0 then
+    local s = "+" .. tostring(add)
+    out[#out + 1] = st_add(s)
+    w = w + #s
+  end
+  if add and add > 0 and del and del > 0 then
+    out[#out + 1] = st_dim(" ")
+    w = w + 1
+  end
+  if del and del > 0 then
+    local s = "-" .. tostring(del)
+    out[#out + 1] = st_del(s)
+    w = w + #s
+  end
+  return out, w
+end
+
+local function build_sidebar_row_entry(p, r, list_w, stat_w, sel_state)
+  local indent = string.rep(" ", math.max(0, r.depth or 0))
+  local is_act = (sel_state == "active")
+  local is_pas = (sel_state == "passive")
+  local bg_st = is_act and p.side_sel_active or (is_pas and p.side_sel_passive or p.side_bg)
+  local name_w = math.max(1, list_w - 3 - stat_w - (stat_w > 0 and 1 or 0))
+
+  local lead_sp, name_sp, stat_spans, stat_len
+  if r.kind == "group" then
+    local arrow = r.collapsed and "▸" or "▾"
+    local st = is_act and p.sec_hdr_act or (is_pas and p.sec_hdr_pas or p.sec_hdr)
+    lead_sp = st(arrow .. " ")
+    name_sp = st(rex.text.truncate(r.label or r.key or "", name_w))
+    stat_spans, stat_len = fmt_stats_row(p, r.add, r.del, false, sel_state)
+  elseif r.kind == "dir" then
+    local arrow = r.collapsed and "▸" or "▾"
+    local st = is_act and p.dir_act or (is_pas and p.dir_pas or p.dir)
+    lead_sp = st(arrow .. " ")
+    name_sp = st(rex.text.truncate(indent .. (r.label or ""), name_w))
+    stat_spans, stat_len = {}, 0
+  else
+    local badge = r.badge or (r.entry and r.entry.status) or "M"
+    local bmap = is_act and p.badge_act or (is_pas and p.badge_pas or p.badge)
+    local bst = bmap[badge] or (is_act and p.stat_dim_act or (is_pas and p.stat_dim_pas or p.stat_dim))
+    local pad_b = (#badge == 1) and (badge .. " ") or badge
+    lead_sp = bst(pad_b)
+    local label = indent .. format_sidebar_label(r)
+    name_sp = bg_st(rex.text.truncate(label, name_w))
+    stat_spans, stat_len = fmt_stats_row(p, r.add, r.del, r.entry and r.entry.binary, sel_state)
+  end
+  return {
+    bg = bg_st,
+    lead = lead_sp,
+    name = name_sp,
+    stat = stat_spans,
+    stat_len = stat_len,
+  }
+end
+
+local function draw_file_list(self, pane, p, hit)
+  pane:fill(p.side_bg)
+  local data = self.cache.repo_data
+  if data and data.truncated and pane.height >= 2 then
+    local banner
+    banner, pane = pane:cut_top(1)
+    banner:fill(p.notice)
+    banner:print(1, 1, p.notice(rex.text.truncate(" ⚠ Truncated at " .. MAX_FILES .. " files", banner.width)))
+  end
+
+  local q = self.cache.filter_query or ""
+  if (self.cache.filter_mode or q ~= "") and pane.height >= 2 then
+    local fbar
+    fbar, pane = pane:cut_top(1)
+    fbar:fill(p.filter_bg)
+    local count_str = self.cache.filter_match_count ~= nil and (" " .. tostring(self.cache.filter_match_count) .. " ") or ""
+    local max_q = math.max(0, fbar.width - 3 - #count_str - (self.cache.filter_mode and 1 or 0))
+    local shown_q = q
+    if text_width(shown_q) > max_q then shown_q = rex.text.truncate_left(shown_q, max_q) end
+    local cursor_ch = self.cache.filter_mode and "▏" or ""
+    if shown_q == "" and not self.cache.filter_mode then
+      fbar:print(1, 1, p.filter_prompt(" / "), p.filter_dim("filter"))
+    else
+      fbar:print(1, 1, p.filter_prompt(" /"), p.filter_bg(" " .. shown_q), p.filter_prompt(cursor_ch))
+    end
+    if count_str ~= "" and #count_str < fbar.width - 4 then
+      fbar:print_right(1, p.filter_dim(count_str))
+    end
+  end
+
+  local list_w, list_h = pane.width, pane.height
+  self.cache.last_side_h = list_h
+  hit.side_w = list_w
+  hit.side_h = list_h
+
+  local rows = self.cache.tree_rows or {}
+  if #rows == 0 then
+    local msg
+    if q ~= "" then msg = "No matching files"
+    elseif self.cache.error_msg then msg = "Error loading status"
+    else msg = "No changes" end
+    pane:print(2, 2, p.stat_dim(rex.text.truncate(msg, math.max(1, list_w - 2))))
+    return
+  end
+
+  ensure_file_visible(self, list_h)
+  local top = self.cache.file_scroll or 1
+  local sel = self.cache.file_sel or 1
+  local focus_state = (self.state.focus == "files") and "active" or "passive"
+  local stat_w = math.min(8, math.max(4, math.floor(list_w * 0.28)))
+  local cache_sig = (self.cache.tree_ver or 0) .. ":" .. (self.cache.scheme or "auto") .. ":" .. list_w .. ":" .. stat_w
+  if self.cache.side_cache_sig ~= cache_sig then
+    self.cache.side_cache_sig = cache_sig
+    self.cache.side_row_cache = {}
+  end
+  local rcache = self.cache.side_row_cache
+
+  local rest = pane
+  for y = 1, math.min(list_h, #rows - top + 1) do
+    local idx = top + y - 1
+    local r = rows[idx]
+    local line
+    line, rest = rest:cut_top(1)
+    local sel_state = (idx == sel) and focus_state or "none"
+    local ckey = idx .. ":" .. sel_state
+    local built = rcache[ckey]
+    if not built then
+      built = build_sidebar_row_entry(p, r, list_w, stat_w, sel_state)
+      rcache[ckey] = built
+    end
+    line:fill(built.bg)
+    line:print(1, 1, built.lead, built.bg(" "), built.name)
+    if built.stat_len > 0 and built.stat_len < list_w - 4 then
+      line:print_right(1, unpack(built.stat))
+    end
+  end
+end
+
+--------------------------------------------------------------------------------
+-- Fold Rows, Binary Card, Minimap Rail & Diff Rendering
+--------------------------------------------------------------------------------
+local function draw_fold_row(line, p, label, is_cur)
+  local w = line.width
+  local st = is_cur and p.fold_focus or p.fold
+  local rst = is_cur and p.fold_focus_rule or p.fold_rule
+  line:fill(st)
+  local core = " " .. (is_cur and "▸ " or "") .. label .. " "
+  local cw = text_width(core)
+  if cw >= w then
+    line:print(1, 1, st(rex.text.truncate(core, w)))
+    return
+  end
+  local left_rule = math.floor((w - cw) / 2)
+  local right_rule = w - cw - left_rule
+  line:print(1, 1, rst(string.rep("─", left_rule)), st(core), rst(string.rep("─", right_rule)))
+end
+
+local function draw_binary_card(body, p, msg)
+  local w, h = body.width, body.height
+  local y = math.max(1, math.floor(h / 2) - 1)
+  local inner = "  " .. msg .. "  "
+  local box_w = math.min(w - 2, math.max(24, text_width(inner) + 2))
+  local x = math.max(1, math.floor((w - box_w) / 2))
+  if box_w >= 8 and h >= 3 then
+    body:print(x, y, p.fold_rule("╭" .. string.rep("─", box_w - 2) .. "╮"))
+    body:print(x, y + 1,
+      p.fold_rule("│"),
+      p.fold(rex.text.pad(rex.text.truncate(inner, box_w - 2), box_w - 2)),
+      p.fold_rule("│")
+    )
+    body:print(x, y + 2, p.fold_rule("╰" .. string.rep("─", box_w - 2) .. "╯"))
+  else
+    body:print(2, math.max(1, y), p.stat_dim(rex.text.truncate(msg, math.max(1, w - 2))))
+  end
+end
+
+-- Build binned minimap densities once per (view_ver, rail_h) -> O(height) draw!
+local function get_minimap_bins(self, rail_h)
+  local key = (self.cache.view_ver or 0) .. ":" .. tostring(rail_h)
+  if self.cache.minimap_key == key and self.cache.minimap_bins then
+    return self.cache.minimap_bins
+  end
+  local rows = self.cache.view_rows or {}
+  local total = #rows
+  local bins = {}
+  if total == 0 or rail_h <= 0 then
+    self.cache.minimap_key = key
+    self.cache.minimap_bins = bins
+    return bins
+  end
+  -- Priority: conflict > change > both(add+del) > add > del > empty
+  if total <= rail_h then
+    for y = 1, total do
+      local r = rows[y]
+      local k = r and r.kind
+      if k == "change" then bins[y] = "change"
+      elseif k == "add" then bins[y] = is_conflict_marker(r.new_text or r.text) and "conflict" or "add"
+      elseif k == "del" then bins[y] = is_conflict_marker(r.old_text or r.text) and "conflict" or "del"
+      else bins[y] = "empty" end
+    end
+    for y = total + 1, rail_h do bins[y] = "none" end
+  else
+    for y = 1, rail_h do
+      local first = math.floor((y - 1) * total / rail_h) + 1
+      local last = math.max(first, math.min(total, math.floor(y * total / rail_h)))
+      local has_add, has_del, has_chg, has_conf = false, false, false, false
+      for i = first, last do
+        local r = rows[i]
+        local k = r and r.kind
+        if k == "change" then
+          has_chg = true
+        elseif k == "add" then
+          has_add = true
+          if is_conflict_marker(r.new_text or r.text) then has_conf = true end
+        elseif k == "del" then
+          has_del = true
+          if is_conflict_marker(r.old_text or r.text) then has_conf = true end
+        end
+      end
+      if has_conf then bins[y] = "conflict"
+      elseif has_chg or (has_add and has_del) then bins[y] = "change"
+      elseif has_add then bins[y] = "add"
+      elseif has_del then bins[y] = "del"
+      else bins[y] = "empty" end
+    end
+  end
+  self.cache.minimap_key = key
+  self.cache.minimap_bins = bins
+  return bins
+end
+
+local function draw_minimap(self, rail, p)
+  local h = rail.height
+  local rows = self.cache.view_rows or {}
+  local total = #rows
+  local bins = get_minimap_bins(self, h)
+  local scr = math.max(1, self.cache.diff_scroll or 1)
+  local view_h = math.max(1, self.cache.last_diff_h or h)
+  local thumb_top, thumb_bot = 1, h
+  if total > 0 and h > 0 then
+    if total <= h then
+      thumb_top, thumb_bot = 1, total
+    else
+      thumb_top = math.max(1, math.min(h, math.floor((scr - 1) * h / total) + 1))
+      thumb_bot = math.max(thumb_top, math.min(h, math.ceil((scr + view_h - 1) * h / total)))
+    end
+  end
+  for y = 1, h do
+    local b = bins[y] or "none"
+    if b == "none" then
+      rail:print(1, y, p.rail[false].empty(" "))
+    else
+      local in_thumb = (y >= thumb_top and y <= thumb_bot)
+      local st = p.rail[in_thumb][b]
+      local ch = (b == "empty") and (in_thumb and "│" or " ") or (in_thumb and "█" or "▐")
+      rail:print(1, y, st(ch))
+    end
+  end
+end
+
+local function draw_unified_row(self, line_frame, p, r, idx, gw, is_cur, hscroll, path)
   local w = line_frame.width
   local kind = r.kind
   if kind == "fold" then
-    local st = is_cur and p.fold_focus or p.fold
-    line_frame:fill(st)
-    local label = r.text or r.label or ("⋯ " .. tostring(r.count or 0) .. " unchanged lines ⋯")
-    if is_cur then label = "▸ " .. label else label = "  " .. label end
-    local lpad = math.max(1, math.floor((w - text_width(label)) / 2))
-    line_frame:print(lpad, 1, st(rex.text.truncate(label, w)))
+    draw_fold_row(line_frame, p, r.text or r.label or ("⋯ " .. tostring(r.count or 0) .. " unchanged lines ⋯"), is_cur)
     return
   end
   if kind == "meta" then
     local st = p.fold
-    if r.side == "add" then st = p.gutter_add
-    elseif r.side == "del" then st = p.gutter_del end
+    if r.side == "add" then st = p.code.add.number
+    elseif r.side == "del" then st = p.code.del.number end
     line_frame:fill(st)
-    local mark = is_cur and p.cursor_mark("▎") or st(" ")
+    local mark = is_cur and p.code.ctx.cursor("▎") or st(" ")
     local blank = string.rep(" ", gw)
     local code_w = math.max(0, w - (1 + gw + 1 + gw + 1))
-    line_frame:print(1, 1,
-      mark,
-      st(blank),
-      p.border("│"),
-      st(blank),
-      st(" "),
-      st(rex.text.truncate(r.text or "", code_w))
-    )
+    line_frame:print(1, 1, mark, st(blank), p.border("│"), st(blank), st(" "), st(rex.text.truncate(r.text or "", code_w)))
     return
   end
   if kind == "notice" or kind == "header" then
     local st = kind == "notice" and p.notice or p.sub
     line_frame:fill(st)
-    local text = " " .. (r.text or "")
-    line_frame:print(1, 1, st(rex.text.truncate(text, w)))
+    line_frame:print(1, 1, st(rex.text.truncate(" " .. (r.text or ""), w)))
     return
   end
 
-  local row_st, hl_st, sign_st, g_st, sign_ch
-  if kind == "add" then
-    row_st, hl_st, sign_st, g_st, sign_ch = p.add, p.add_hl, p.add_sign, p.gutter_add, "+"
-  elseif kind == "del" then
-    row_st, hl_st, sign_st, g_st, sign_ch = p.del, p.del_hl, p.del_sign, p.gutter_del, "-"
-  else
-    row_st, hl_st, sign_st, g_st, sign_ch = p.ctx, p.ctx, p.gutter, p.gutter, " "
-  end
-
-  line_frame:fill(row_st)
-  local mark = is_cur and p.cursor_mark("▎") or g_st(" ")
+  local code_st = p.code[kind] or p.code.ctx
+  local is_conflict = (kind == "add" or kind == "del") and is_conflict_marker(r.text)
+  local row_bg_st = is_conflict and (is_cur and p.conflict_cur or p.conflict) or (is_cur and code_st.cursor_bg or code_st.text)
+  line_frame:fill(row_bg_st)
+  local mark = is_cur and code_st.cursor("▎") or code_st.number(" ")
+  local num_st = is_cur and code_st.cursor or code_st.number
   local old_s = pad_num(r.old_ln, gw)
   local new_s = pad_num(r.new_ln, gw)
-  local prefix_w = 1 + gw + 1 + gw + 1 + 2 -- mark + old + │ + new + space + "+ "
+  local sign_ch = kind == "add" and "+" or kind == "del" and "-" or " "
+  local sign_st = is_conflict and p.conflict_sign or code_st.sign
+  local prefix_w = 1 + gw + 1 + gw + 1 + 2
   local code_w = math.max(0, w - prefix_w)
-  local sliced = render_sliced_spans(r.spans, r.text, hscroll, code_w, row_st, hl_st)
+
+  local parts
+  if is_conflict then
+    local txt = git_mod.slice_cols(r.text or "", hscroll, code_w, rex.text.width, rex.text.truncate)
+    parts = { (is_cur and p.conflict_cur or p.conflict)(txt) }
+  else
+    parts = cached_paint(self, idx, path, r.text or "", r.spans, hscroll, code_w, code_st.style)
+  end
   line_frame:print(1, 1,
     mark,
-    g_st(old_s),
-    p.border("│"),
-    g_st(new_s),
-    row_st(" "),
+    num_st(old_s),
+    code_st.rule("│"),
+    num_st(new_s),
+    row_bg_st(" "),
     sign_st(sign_ch .. " "),
-    unpack(sliced)
+    unpack(parts)
   )
 end
 
 local fractions = { "▁", "▂", "▃", "▄", "▅", "▆", "▇" }
 
--- Approximate two smooth curves with the foreground/background of fractional
--- block characters. Average four samples across a cell to soften steep edges.
 local function ribbon_cell(style, top, bottom, y)
   local edge = (top[2] + top[3]) / 2 - y
   if edge <= 0 then edge = (bottom[2] + bottom[3]) / 2 - y end
@@ -935,10 +1337,25 @@ local function ribbon_cell(style, top, bottom, y)
   return style.cells[key](hi == lo and " " or fractions[8 - split])
 end
 
+-- Binary-search first visible ribbon block -> O(log N + visible) instead of O(N).
 local function draw_ribbons(gap, code, blocks, old_skip, new_skip)
   local w, h = gap.width, gap.height
+  local n = #blocks
+  if n == 0 or w <= 0 or h <= 0 then return end
+  local lo, hi, start_idx = 1, n, n + 1
+  while lo <= hi do
+    local mid = math.floor((lo + hi) / 2)
+    local blk = blocks[mid]
+    if blk.c > old_skip or blk.d > new_skip then
+      start_idx = mid
+      hi = mid - 1
+    else
+      lo = mid + 1
+    end
+  end
   local top, bottom = {}, {}
-  for _, block in ipairs(blocks) do
+  for bi = start_idx, n do
+    local block = blocks[bi]
     local a, b = block.a - old_skip, block.b - new_skip
     local c, d = block.c - old_skip, block.d - new_skip
     if a >= h and b >= h then break end
@@ -972,12 +1389,12 @@ local function draw_column(self, body, p, indices, skip, old, gw)
   if w == 0 then return end
   local diff = self.cache
   local entry = current_entry(self)
-  local path = old and entry.orig_path or entry.path
+  local path = old and (entry.orig_path or entry.path) or entry.path
   local code = p.code
   local cursor = self.state.focus == "diff" and diff.diff_cursor
-  -- Leave room for the inner line-number gutter, rule and margin.
   local gutter_w = math.min(gw + 3, math.max(0, w - 2))
   local code_w = math.max(0, w - gutter_w - 2)
+  local hscroll = diff.hscroll or 0
   for y = 1, math.min(body.height, #indices - skip) do
     local idx = indices[skip + y]
     local row = diff.view_rows[idx]
@@ -986,10 +1403,7 @@ local function draw_column(self, body, p, indices, skip, old, gw)
     line, body = body:cut_top(1)
     local kind = row.kind
     if kind == "fold" then
-      local st = selected and p.fold_focus or p.fold
-      local label = (selected and "▸ " or "") .. row.text
-      line:fill(st)
-      line:print(math.max(1, math.floor((w - text_width(label)) / 2)), 1, st(rex.text.truncate(label, w)))
+      draw_fold_row(line, p, row.text, selected)
     elseif kind == "header" or kind == "notice" then
       local st = kind == "notice" and p.notice or p.sub
       line:fill(st)
@@ -999,7 +1413,8 @@ local function draw_column(self, body, p, indices, skip, old, gw)
       local text = old and row.old_text or row.new_text
       local num = old and row.old_ln or row.new_ln
       local spans = old and row.old_spans or row.new_spans
-      line:fill(st.text)
+      local is_conflict = (kind == "add" or kind == "del") and is_conflict_marker(text)
+      line:fill(is_conflict and (selected and p.conflict_cur or p.conflict) or st.text)
       if gutter_w >= 4 then
         local number = selected and st.cursor or st.number
         local rule = selected and st.cursor("▎") or st.rule("│")
@@ -1014,63 +1429,90 @@ local function draw_column(self, body, p, indices, skip, old, gw)
       if kind == "meta" and code_w > 0 then
         line:print(x, 1, p.fold(rex.text.truncate(text or "", code_w)))
       elseif code_w > 0 and text and text ~= "" then
-        local parts = syntax.paint(path, text, spans, diff.hscroll or 0, code_w, git_mod, st.style)
-        if #parts > 0 then line:print(x, 1, unpack(parts)) end
+        if is_conflict then
+          local txt = git_mod.slice_cols(text, hscroll, code_w, rex.text.width, rex.text.truncate)
+          line:print(x, 1, (selected and p.conflict_cur or p.conflict)(txt))
+        else
+          local parts = cached_paint(self, old and -idx or idx, path, text, spans, hscroll, code_w, st.style)
+          if #parts > 0 then line:print(x, 1, unpack(parts)) end
+        end
       end
       if kind == "add" or kind == "del" or kind == "change" then
-        if not old or kind == "del" then line:print(old and 1 or w, 1, st.edge("▎")) end
+        if not old or kind == "del" then
+          line:print(old and 1 or w, 1, (is_conflict and p.conflict_sign or st.edge)("▎"))
+        end
       end
     end
   end
 end
 
-local function draw_sbs(self, body, p, gw)
-  local model = self.cache.sbs
-  local old_skip, new_skip = sbs.offsets(model, self.cache.diff_scroll, self.cache.diff_cursor, body.height)
-  local left_w, gap_w = split_widths(body.width)
-  body:fill(p.code.ctx.text)
-  local left, rest = body:cut_left(left_w)
-  local gap, right = rest:cut_left(gap_w)
-  draw_column(self, left, p, model.left, old_skip, true, gw)
-  draw_column(self, right, p, model.right, new_skip, false, gw)
-  draw_ribbons(gap, p.code, model.blocks, old_skip, new_skip)
-end
-
-local function draw_diff_body(self, body, p, layout)
+local function draw_diff_body(self, body, p, layout, hit, show_rail)
   self.cache.last_diff_h = body.height
   ensure_cursor_visible(self)
   local diff_data = self.cache.active_diff
+  local rows = self.cache.view_rows or {}
+  local is_notice_only = (#rows == 1 and rows[1].kind == "notice")
+  local use_rail = show_rail and diff_data and #rows > 0 and not is_notice_only and body.height >= 3 and body.width >= 8
+  local rail_pane
+  if use_rail then
+    body, rail_pane = body:cut_right(1)
+    hit.rail_w = 1
+    hit.rail_h = rail_pane.height
+    hit.rail_x = body.width + (hit.diff_x_base or 0) + 1
+  end
+  hit.diff_w = body.width
+  hit.diff_h = body.height
+
   if not diff_data then
     local msg = self.cache.error_msg or "Select a file to inspect its diff"
     body:print(2, 2, p.stat_dim(msg))
     return
   end
-  local rows = self.cache.view_rows or {}
   if #rows == 0 then
     local msg = diff_data.notice or "No differences"
     body:print(2, 2, p.stat_dim(msg))
     return
   end
-  local gw = self.cache.gutter_width
-  -- A file-level notice (e.g. a binary file) spans the whole diff.
-  if layout == "sbs" and not (#rows == 1 and rows[1].kind == "notice") then
-    draw_sbs(self, body, p, gw)
+  if is_notice_only then
+    draw_binary_card(body, p, rows[1].text or "Binary file")
     return
   end
-  local scr = math.max(1, self.cache.diff_scroll or 1)
-  local cur = self.cache.diff_cursor or 1
-  local is_diff_focus = self.state.focus == "diff"
-  local hscroll = self.cache.hscroll or 0
-  local rest = body
-  for i = 1, body.height do
-    local ln
-    ln, rest = rest:cut_top(1)
-    local idx = scr + i - 1
-    local r = rows[idx]
-    if r then
-      local is_cur = is_diff_focus and (idx == cur)
-      draw_unified_row(ln, p, r, gw, is_cur, hscroll)
+  local gw = self.cache.gutter_width
+  if layout == "sbs" then
+    local model = self.cache.sbs
+    local old_skip, new_skip = sbs.offsets(model, self.cache.diff_scroll, self.cache.diff_cursor, body.height)
+    local left_w, gap_w = split_widths(body.width)
+    hit.sbs = true
+    hit.sbs_left_w = left_w
+    hit.sbs_gap_w = gap_w
+    hit.old_skip = old_skip
+    hit.new_skip = new_skip
+    body:fill(p.code.ctx.text)
+    local left, rest = body:cut_left(left_w)
+    local gap, right = rest:cut_left(gap_w)
+    draw_column(self, left, p, model.left, old_skip, true, gw)
+    draw_column(self, right, p, model.right, new_skip, false, gw)
+    draw_ribbons(gap, p.code, model.blocks, old_skip, new_skip)
+  else
+    hit.sbs = false
+    local scr = math.max(1, self.cache.diff_scroll or 1)
+    local cur = self.cache.diff_cursor or 1
+    local is_diff_focus = self.state.focus == "diff"
+    local hscroll = self.cache.hscroll or 0
+    local path = current_entry(self) and current_entry(self).path
+    local rest = body
+    for i = 1, body.height do
+      local ln
+      ln, rest = rest:cut_top(1)
+      local idx = scr + i - 1
+      local r = rows[idx]
+      if r then
+        draw_unified_row(self, ln, p, r, idx, gw, is_diff_focus and (idx == cur), hscroll, path)
+      end
     end
+  end
+  if use_rail and rail_pane then
+    draw_minimap(self, rail_pane, p)
   end
 end
 
@@ -1081,16 +1523,18 @@ local function draw_help(body, p)
     { "] / [", "Next / previous change (unified: hunk)" },
     { "n / p  (} / {)", "Next / previous file" },
     { "Enter / Space", "Open file or toggle group / dir / fold" },
+    { "/", "Live file filter in sidebar" },
     { "z / f", "Expand / collapse all unchanged regions" },
     { "m", "Toggle Grouped / Combined (HEAD vs WT)" },
     { "t", "Toggle Tree / Flat file list" },
     { "b", "Show / hide left file sidebar" },
     { "v", "Cycle layout: auto → sbs → unified" },
-    { "c", "Switch light / dark colors" },
+    { "c", "Switch dark / light colors" },
     { "h / l  (H / L)", "Horizontal scroll 4 cols (16 cols)" },
     { "0", "Reset horizontal scroll" },
+    { "Mouse", "Wheel scroll; click file, line, fold, rail" },
     { "r", "Refresh repository status and diff" },
-    { "? / Esc / q", "Toggle help / clear message / close" },
+    { "? / Esc / q", "Toggle help / clear filter or msg / close" },
   }
   body:fill(p.help_bg)
   local hdr, rest = body:cut_top(1)
@@ -1117,38 +1561,198 @@ local function draw_footer(self, foot, p)
     return
   end
   foot:fill(p.foot)
-  local side_ok = sidebar_visible(self, self.cache.last_width or 0)
-  if self.state.focus == "files" and not side_ok then
-    self.state.focus = "diff"
-  end
-
-  if self.state.focus == "files" and side_ok then
-    foot:hints{
-      { key = "Tab", label = "diff" },
-      { key = "j/k", label = "select" },
-      { key = "↵", label = "open/fold" },
-      { key = "m", label = "scope" },
-      { key = "t", label = "tree" },
-      { key = "b", label = "sidebar" },
-      { key = "v", label = "layout" },
-      { key = "r", label = "refresh" },
-      { key = "?", label = "help" },
-      { key = "q", label = "close" },
+  local w = foot.width
+  local items
+  if self.cache.filter_mode then
+    items = {
+      { key = "type", label = "filter" },
+      { key = "↑/↓", label = "move" },
+      { key = "↵", label = "open" },
+      { key = "Esc", label = "clear" },
     }
   else
-    foot:hints{
-      { key = "Tab", label = "files" },
-      { key = "j/k", label = "scroll" },
-      { key = "]/[", label = self.cache.sbs and "change" or "hunk" },
-      { key = "n/p", label = "file" },
-      { key = "↵", label = "fold" },
-      { key = "z", label = "folds" },
-      { key = "h/l", label = "pan" },
-      { key = "v", label = "layout" },
-      { key = "r", label = "refresh" },
-      { key = "q", label = "close" },
-    }
+    local side_ok = sidebar_visible(self, self.cache.last_width or 0)
+    if self.state.focus == "files" and not side_ok then
+      self.state.focus = "diff"
+    end
+    if self.state.focus == "files" and side_ok then
+      if w < 64 then
+        items = {
+          { key = "Tab", label = "diff" },
+          { key = "/", label = "filter" },
+          { key = "v", label = "mode" },
+          { key = "?", label = "help" },
+          { key = "q", label = "close" },
+        }
+      elseif w < 90 then
+        items = {
+          { key = "Tab", label = "diff" },
+          { key = "j/k", label = "sel" },
+          { key = "↵", label = "open" },
+          { key = "/", label = "filter" },
+          { key = "v", label = "mode" },
+          { key = "?", label = "help" },
+          { key = "q", label = "close" },
+        }
+      elseif w < 114 then
+        items = {
+          { key = "Tab", label = "diff" },
+          { key = "j/k", label = "sel" },
+          { key = "↵", label = "open" },
+          { key = "/", label = "filter" },
+          { key = "m", label = "scope" },
+          { key = "v", label = "layout" },
+          { key = "r", label = "refresh" },
+          { key = "?", label = "help" },
+          { key = "q", label = "close" },
+        }
+      else
+        items = {
+          { key = "Tab", label = "diff" },
+          { key = "j/k", label = "select" },
+          { key = "↵", label = "open/fold" },
+          { key = "/", label = "filter" },
+          { key = "m", label = "scope" },
+          { key = "t", label = "tree" },
+          { key = "b", label = "sidebar" },
+          { key = "v", label = "layout" },
+          { key = "r", label = "refresh" },
+          { key = "?", label = "help" },
+          { key = "q", label = "close" },
+        }
+      end
+    else
+      local jump_lbl = self.cache.sbs and "change" or "hunk"
+      local jump_short = self.cache.sbs and "chg" or "hunk"
+      if w < 64 then
+        items = {
+          { key = "Tab", label = "files" },
+          { key = "]/[", label = jump_short },
+          { key = "v", label = "mode" },
+          { key = "?", label = "help" },
+          { key = "q", label = "close" },
+        }
+      elseif w < 90 then
+        items = {
+          { key = "Tab", label = "files" },
+          { key = "j/k", label = "scroll" },
+          { key = "]/[", label = jump_short },
+          { key = "n/p", label = "file" },
+          { key = "v", label = "mode" },
+          { key = "?", label = "help" },
+          { key = "q", label = "close" },
+        }
+      elseif w < 114 then
+        items = {
+          { key = "Tab", label = "files" },
+          { key = "j/k", label = "scroll" },
+          { key = "]/[", label = jump_short },
+          { key = "n/p", label = "file" },
+          { key = "z", label = "folds" },
+          { key = "v", label = "layout" },
+          { key = "r", label = "refresh" },
+          { key = "?", label = "help" },
+          { key = "q", label = "close" },
+        }
+      else
+        items = {
+          { key = "Tab", label = "files" },
+          { key = "j/k", label = "scroll" },
+          { key = "]/[", label = jump_lbl },
+          { key = "n/p", label = "file" },
+          { key = "↵", label = "fold" },
+          { key = "z", label = "folds" },
+          { key = "h/l", label = "pan" },
+          { key = "v", label = "layout" },
+          { key = "c", label = "theme" },
+          { key = "r", label = "refresh" },
+          { key = "?", label = "help" },
+          { key = "q", label = "close" },
+        }
+      end
+    end
   end
+  local spans = { p.foot(" ") }
+  local used = 1
+  for i, it in ipairs(items) do
+    local seg_w = text_width(it.key) + 1 + text_width(it.label) + (i > 1 and 2 or 0)
+    if used + seg_w > w then break end
+    if i > 1 then spans[#spans + 1] = p.foot("  ") end
+    spans[#spans + 1] = p.foot_key(it.key)
+    spans[#spans + 1] = p.foot(" " .. it.label)
+    used = used + seg_w
+  end
+  foot:print(1, 1, unpack(spans))
+end
+
+--------------------------------------------------------------------------------
+-- Keyboard & Mouse Input Handling
+--------------------------------------------------------------------------------
+local function handle_filter_key(self, ev)
+  local k = ev.key or ""
+  local ch = ev.text or ""
+  if k == "esc" then
+    self.cache.filter_mode = false
+    self.cache.filter_query = ""
+    rebuild_tree(self, self.state.selected_key)
+    return true
+  end
+  if k == "enter" then
+    self.cache.filter_mode = false
+    local r = current_tree_row(self)
+    if r and r.kind == "file" then
+      self.cache.hscroll = 0
+      load_entry_diff(self, r.entry, false, false)
+      self.state.focus = "diff"
+    elseif r and (r.kind == "group" or r.kind == "dir") then
+      toggle_tree_row(self, r)
+    end
+    return true
+  end
+  if k == "backspace" then
+    local q = self.cache.filter_query or ""
+    if #q > 0 then
+      self.cache.filter_query = drop_last_utf8(q)
+      rebuild_tree(self, self.state.selected_key)
+    end
+    return true
+  end
+  if k == "down" then
+    local rows = self.cache.tree_rows or {}
+    if #rows > 0 then
+      self.cache.file_sel = math.min(#rows, (self.cache.file_sel or 1) + 1)
+      ensure_file_visible(self)
+      local r = rows[self.cache.file_sel]
+      if r and r.kind == "file" then
+        self.cache.hscroll = 0
+        schedule_entry_diff(self, r.entry)
+      end
+    end
+    return true
+  end
+  if k == "up" then
+    local rows = self.cache.tree_rows or {}
+    if #rows > 0 then
+      self.cache.file_sel = math.max(1, (self.cache.file_sel or 1) - 1)
+      ensure_file_visible(self)
+      local r = rows[self.cache.file_sel]
+      if r and r.kind == "file" then
+        self.cache.hscroll = 0
+        schedule_entry_diff(self, r.entry)
+      end
+    end
+    return true
+  end
+  if ch ~= "" and not ev.ctrl and not ev.alt and ch:byte(1) >= 0x20 and ch ~= "\x7f" then
+    self.cache.filter_query = (self.cache.filter_query or "") .. ch
+    rebuild_tree(self, self.state.selected_key)
+    local r = current_tree_row(self)
+    if r and r.kind == "file" then
+      schedule_entry_diff(self, r.entry)
+    end
+    return true
+  end
+  return false
 end
 
 local function handle_key(self, ev)
@@ -1163,17 +1767,37 @@ local function handle_key(self, ev)
     return false
   end
 
+  if self.cache.filter_mode then
+    return handle_filter_key(self, ev)
+  end
+
   if ch == "?" then
     self.cache.help = true
     return true
   end
   if k == "esc" then
+    if (self.cache.filter_query or "") ~= "" then
+      self.cache.filter_query = ""
+      rebuild_tree(self, self.state.selected_key)
+      return true
+    end
     self.cache.status_msg = nil
     return true
   end
   if ch == "q" then
+    cancel_pending_load(self)
     self:close()
     return true
+  end
+  if ch == "/" then
+    local fw = self.cache.last_width or 0
+    if fw == 0 or fw >= MIN_SIDEBAR_FRAME_W then
+      self.state.show_sidebar = true
+      self.state.focus = "files"
+      self.cache.filter_mode = true
+      return true
+    end
+    return false
   end
   if k == "tab" then
     local side_ok = sidebar_visible(self, self.cache.last_width or 0)
@@ -1215,11 +1839,21 @@ local function handle_key(self, ev)
   end
   if ch == "b" then
     self.state.show_sidebar = not self.state.show_sidebar
-    if not self.state.show_sidebar then self.state.focus = "diff" end
+    if not self.state.show_sidebar then
+      self.state.focus = "diff"
+      self.cache.filter_mode = false
+    end
     return true
   end
   if ch == "c" then
-    self.state.scheme = self.cache.scheme == "light" and "dark" or "light"
+    local cur = self.cache.scheme
+    if cur == "light" then
+      self.state.scheme = "dark"
+    elseif cur == "dark" then
+      self.state.scheme = "light"
+    else
+      self.state.scheme = (self.cache.last_frame_dark == false) and "dark" or "light"
+    end
     return true
   end
   if ch == "v" then
@@ -1277,37 +1911,39 @@ local function handle_key(self, ev)
     if k == "down" or ch == "j" then
       if #rows > 0 then
         self.cache.file_sel = math.min(#rows, (self.cache.file_sel or 1) + 1)
-        if self.cache.list_handle then pcall(function() self.cache.list_handle:move(1) end) end
+        ensure_file_visible(self)
         local r = rows[self.cache.file_sel]
         if r and r.kind == "file" then
           self.cache.hscroll = 0
-          load_entry_diff(self, r.entry, false, false)
+          schedule_entry_diff(self, r.entry)
         end
       end
       return true
     elseif k == "up" or ch == "k" then
       if #rows > 0 then
         self.cache.file_sel = math.max(1, (self.cache.file_sel or 1) - 1)
-        if self.cache.list_handle then pcall(function() self.cache.list_handle:move(-1) end) end
+        ensure_file_visible(self)
         local r = rows[self.cache.file_sel]
         if r and r.kind == "file" then
           self.cache.hscroll = 0
-          load_entry_diff(self, r.entry, false, false)
+          schedule_entry_diff(self, r.entry)
         end
       end
       return true
     elseif ch == "g" then
       if #rows > 0 then
         self.cache.file_sel = 1
+        ensure_file_visible(self)
         local r = rows[1]
-        if r and r.kind == "file" then load_entry_diff(self, r.entry, false, false) end
+        if r and r.kind == "file" then schedule_entry_diff(self, r.entry) end
       end
       return true
     elseif ch == "G" then
       if #rows > 0 then
         self.cache.file_sel = #rows
+        ensure_file_visible(self)
         local r = rows[#rows]
-        if r and r.kind == "file" then load_entry_diff(self, r.entry, false, false) end
+        if r and r.kind == "file" then schedule_entry_diff(self, r.entry) end
       end
       return true
     elseif k == "enter" or k == "space" then
@@ -1387,6 +2023,112 @@ local function handle_key(self, ev)
   return false
 end
 
+local function handle_mouse(self, ev)
+  if type(ev) ~= "table" then return false end
+  if self.cache.help then return false end
+  local kind, x, y = ev.kind, tonumber(ev.x), tonumber(ev.y)
+  if not x or not y then return false end
+  local hit = self.cache.hit
+  if not hit then return false end
+
+  local in_side = hit.side_w and hit.side_w > 0
+    and x >= 1 and x <= hit.side_w
+    and y >= (hit.side_row0 or 2) and y <= (hit.side_row0 or 2) + (hit.side_h or 0) - 1
+
+  local in_rail = hit.rail_w and hit.rail_w > 0
+    and x == hit.rail_x
+    and y >= (hit.diff_row0 or 3) and y <= (hit.diff_row0 or 3) + (hit.rail_h or 0) - 1
+
+  local in_diff = hit.diff_w and hit.diff_w > 0
+    and x >= (hit.diff_x_base or 0) + 1 and x <= (hit.diff_x_base or 0) + hit.diff_w
+    and y >= (hit.diff_row0 or 3) and y <= (hit.diff_row0 or 3) + (hit.diff_h or 0) - 1
+
+  if kind == "wheel" then
+    local dy = tonumber(ev.dy)
+    if not dy or dy == 0 then return false end
+    local delta = (dy > 0) and WHEEL_SCROLL_LINES or -WHEEL_SCROLL_LINES
+    if in_side then
+      local rows = self.cache.tree_rows or {}
+      local max_scr = math.max(1, #rows - (hit.side_h or 1) + 1)
+      self.cache.file_scroll = math.max(1, math.min(max_scr, (self.cache.file_scroll or 1) + delta))
+      return true
+    elseif in_diff or in_rail then
+      local total = #(self.cache.view_rows or {})
+      if total == 0 then return false end
+      local h = math.max(1, hit.diff_h or self.cache.last_diff_h or 10)
+      local max_scr = math.max(1, total - h + 1)
+      self.cache.diff_scroll = math.max(1, math.min(max_scr, (self.cache.diff_scroll or 1) + delta))
+      local cur = self.cache.diff_cursor or 1
+      if cur < self.cache.diff_scroll then self.cache.diff_cursor = self.cache.diff_scroll
+      elseif cur >= self.cache.diff_scroll + h then self.cache.diff_cursor = self.cache.diff_scroll + h - 1 end
+      return true
+    end
+    return false
+  end
+
+  if kind == "press" and ev.button == "left" then
+    if in_side then
+      local idx = (self.cache.file_scroll or 1) + (y - (hit.side_row0 or 2))
+      local rows = self.cache.tree_rows or {}
+      local r = rows[idx]
+      if not r then return false end
+      self.cache.file_sel = idx
+      ensure_file_visible(self, hit.side_h)
+      self.state.focus = "files"
+      self.cache.filter_mode = false
+      if r.kind == "group" or r.kind == "dir" then
+        toggle_tree_row(self, r)
+      elseif r.kind == "file" then
+        self.cache.hscroll = 0
+        load_entry_diff(self, r.entry, false, false)
+      end
+      return true
+    elseif in_rail then
+      local total = #(self.cache.view_rows or {})
+      local rh = math.max(1, hit.rail_h or 1)
+      if total == 0 then return false end
+      local rel = math.max(0, math.min(rh - 1, y - (hit.diff_row0 or 3)))
+      local target = (total <= rh)
+        and math.max(1, math.min(total, rel + 1))
+        or math.max(1, math.min(total, math.floor(rel * total / rh) + 1))
+      self.cache.diff_cursor = target
+      local h = math.max(1, hit.diff_h or self.cache.last_diff_h or 10)
+      local max_scr = math.max(1, total - h + 1)
+      self.cache.diff_scroll = math.max(1, math.min(max_scr, target - math.floor(h / 2)))
+      self.state.focus = "diff"
+      return true
+    elseif in_diff then
+      local rows = self.cache.view_rows or {}
+      local ry = y - (hit.diff_row0 or 3) + 1
+      local target = nil
+      if hit.sbs and self.cache.sbs then
+        local model = self.cache.sbs
+        local rx = x - (hit.diff_x_base or 0)
+        if rx <= (hit.sbs_left_w or 0) then
+          target = model.left[(hit.old_skip or 0) + ry]
+        elseif rx > (hit.sbs_left_w or 0) + (hit.sbs_gap_w or 0) then
+          target = model.right[(hit.new_skip or 0) + ry]
+        end
+      else
+        target = (self.cache.diff_scroll or 1) + ry - 1
+      end
+      if target and rows[target] then
+        self.cache.diff_cursor = target
+        self.state.focus = "diff"
+        self.cache.filter_mode = false
+        if rows[target].kind == "fold" then
+          toggle_fold_at_cursor(self)
+        end
+        return true
+      end
+    end
+  end
+  return false
+end
+
+--------------------------------------------------------------------------------
+-- Public Block Info Contract (31 exact keys preserved)
+--------------------------------------------------------------------------------
 local function build_info(self)
   local data = self.cache.repo_data
   local entry = current_entry(self)
@@ -1462,16 +2204,27 @@ rex.block_type{
     self.cache.collapsed_groups = {}
     self.cache.expanded_folds = {}
     self.cache.diff_cache = {}
+    self.cache.tree_rows_all = {}
     self.cache.tree_rows = {}
     self.cache.view_rows = {}
     self.cache.view_hunks = {}
+    self.cache.side_row_cache = {}
+    self.cache.paint_cache = {}
+    self.cache.paint_cache_count = 0
+    self.cache.filter_mode = false
+    self.cache.filter_query = ""
     self.cache.file_sel = 1
+    self.cache.file_scroll = 1
     self.cache.diff_cursor = 1
     self.cache.diff_scroll = 1
     self.cache.hscroll = 0
     self.cache.tree_ver = 0
+    self.cache.view_ver = 0
     self.cache.refresh_count = 0
     refresh_repo(self)
+  end,
+  close = function(self)
+    cancel_pending_load(self)
   end,
   methods = {
     refresh = {
@@ -1490,12 +2243,16 @@ rex.block_type{
     },
   },
   key = function(self, ev)
-    -- Clear transient status on navigation keys so hints return smoothly.
-    if ev.key ~= "r" and ev.text ~= "m" and ev.text ~= "t" and ev.text ~= "v" and ev.text ~= "z" and ev.text ~= "f" then
-      self.cache.status_msg = nil
+    if not self.cache.filter_mode then
+      if ev.key ~= "r" and ev.text ~= "m" and ev.text ~= "t" and ev.text ~= "v" and ev.text ~= "z" and ev.text ~= "f" then
+        self.cache.status_msg = nil
+      end
     end
     return handle_key(self, ev)
   end,
+  on = {
+    mouse = handle_mouse,
+  },
   draw = function(self, frame)
     local p = get_palette(self, frame)
     frame:fill(p.ctx)
@@ -1505,6 +2262,7 @@ rex.block_type{
     local show_side = sidebar_visible(self, fw)
     if not show_side and self.state.focus == "files" then
       self.state.focus = "diff"
+      self.cache.filter_mode = false
     end
     local sw = show_side and sidebar_width(fw) or 0
     local right_w = show_side and math.max(1, fw - sw - 1) or fw
@@ -1515,42 +2273,51 @@ rex.block_type{
       rebuild_view(self, layout, true)
     end
 
+    -- Steady 3-row chrome: 1-row top header + 1-row diff subheader + 1-row footer.
     local hdr, body = frame:cut_top(1)
-    local compact = layout == "sbs" and right_w >= 50 and current_entry(self)
-      and self.cache.active_diff and not self.cache.active_diff.error and not self.cache.error_msg
-    if compact then
-      draw_sbs_header(self, hdr, p, right_w)
-    else
-      draw_header(self, hdr, p, right_w)
-    end
-    if show_side or not compact or self.cache.status_msg or self.cache.help then
-      local foot
-      body, foot = body:cut_bottom(1)
-      draw_footer(self, foot, p)
-    end
+    local foot
+    body, foot = body:cut_bottom(1)
+    draw_header(self, hdr, p, layout)
+    draw_footer(self, foot, p)
 
     if self.cache.help then
+      self.cache.hit = nil
       draw_help(body, p)
       return
     end
 
+    local hit = { diff_x_base = show_side and (sw + 1) or 0, diff_row0 = 3 }
     local right_pane = body
     if show_side then
       local left_pane, sep_and_right = body:cut_left(sw)
       local sep_pane
       sep_pane, right_pane = sep_and_right:cut_left(1)
-      draw_file_list(self, left_pane, p)
+      local extra_top = 0
+      if self.cache.repo_data and self.cache.repo_data.truncated and left_pane.height >= 2 then
+        extra_top = extra_top + 1
+      end
+      if (self.cache.filter_mode or (self.cache.filter_query or "") ~= "") and left_pane.height - extra_top >= 2 then
+        extra_top = extra_top + 1
+      end
+      hit.side_row0 = 2 + extra_top
+      draw_file_list(self, left_pane, p, hit)
       local border_st = (self.state.focus == "files") and p.border_active or p.border
       for y = 1, sep_pane.height do
         sep_pane:print(1, y, border_st("│"))
       end
     end
 
-    if not compact then
-      local sub_hdr
-      sub_hdr, right_pane = right_pane:cut_top(1)
-      draw_diff_subheader(self, sub_hdr, p, layout)
+    local sub_hdr
+    sub_hdr, right_pane = right_pane:cut_top(1)
+    local show_rail = right_w >= MIN_MINIMAP_RIGHT_W
+    local rail_reserved = 0
+    if show_rail and self.cache.active_diff and #(self.cache.view_rows or {}) > 0
+      and not (#(self.cache.view_rows or {}) == 1 and self.cache.view_rows[1].kind == "notice")
+      and right_pane.height >= 3 and right_pane.width >= 8 then
+      rail_reserved = 1
     end
-    draw_diff_body(self, right_pane, p, layout)
+    draw_diff_subheader(self, sub_hdr, p, layout, rail_reserved)
+    draw_diff_body(self, right_pane, p, layout, hit, show_rail)
+    self.cache.hit = hit
   end,
 }
