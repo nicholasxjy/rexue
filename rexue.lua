@@ -3,6 +3,7 @@ local fs = rex.fs
 local home = assert(fs.realpath(fs.home_dir()))
 local store = home .. "/.rex/worktrees"
 local terminal = "com.superlogical.terminal"
+local diff_flavor = "com.rexue.diff.view"
 
 local function check(value, message)
   if not value then error(message, 0) end
@@ -414,9 +415,74 @@ local function worktrees(config, ctx)
   end
 end
 
-return function(config)
+local function find_diff_block(repo, sid, target)
+  local snapshot = view(sid)
+  for _, window in ipairs(snapshot.windows or {}) do
+    for _, b in ipairs(blocks(window)) do
+      if b.host_id == repo.host and b.flavor == diff_flavor then
+        local info = rex.call("block.method", {
+          session_id = sid, block_id = b.block_id, method = "info",
+        })
+        if type(info) == "table" and type(info.repo) == "string" then
+          local canon = fs.realpath(info.repo) or info.repo
+          if canon == target then
+            return { session = sid, window = window.window_id, block = b.block_id }
+          end
+        end
+      end
+    end
+  end
+  return nil
+end
+
+local function open_diff(ctx)
+  local repo = current(ctx)
+  local sid = ctx.session_id
+  local target = check(fs.realpath(repo.here.path), "Checkout path cannot be resolved")
+  local found = find_diff_block(repo, sid, target)
+  if found then
+    check(rex.session.focus_block{ session_id = sid, block_id = found.block })
+    show_tab(sid, found.window)
+    local refreshed, err = rex.call("block.method", {
+      session_id = sid, block_id = found.block, method = "refresh",
+    })
+    if not refreshed then
+      rex.log("warn", "Rexue: diff refresh failed for " .. found.block .. ": " .. tostring(err))
+    end
+    return {
+      session_id = sid,
+      window_id = found.window,
+      block_ids = { found.block },
+      reused = true,
+      refreshed = refreshed ~= nil,
+    }
+  end
+  local split, err = rex.session.new_split{
+    session_id = sid,
+    anchor_id = ctx.block_id,
+    direction = "horizontal",
+    side = "after",
+    ratio = 0.5,
+    focus = true,
+    layout = rex.layout.block{
+      flavor = diff_flavor,
+      options = { repo = target },
+    },
+  }
+  if not split then
+    error("Could not open Diff pane. Ensure rexue_diff is loaded and run rex config reload. " .. err, 0)
+  end
+  return split
+end
+
+return function(config, opts)
   rex.action{ name = "rexue_projects", title = "Projects", category = "Rexue",
     run = function(ctx) return open_project(config, ctx) end }
   rex.action{ name = "rexue_worktrees", title = "Worktrees", category = "Rexue",
     run = function(ctx) return worktrees(config, ctx) end }
+  if opts and opts.diff == true then
+    rex.plugin{ name = "rexue_diff", module = "rexue_diff" }
+    rex.action{ name = "rexue_diff", title = "Diff", category = "Rexue",
+      run = function(ctx) return open_diff(ctx) end }
+  end
 end
