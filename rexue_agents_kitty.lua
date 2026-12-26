@@ -1,10 +1,21 @@
 -- Run in a Rex terminal with `rex do`. Lua block frames escape control bytes,
 -- so only this terminal writes Kitty graphics. The detached Agents block owns
 -- the layout, agent state, input handling and VT text, just like the text view.
-local sid = assert(rex.session_id)
+local initial_sid = assert(rex.session_id)
+local controller_sid = initial_sid
+local host_sid = initial_sid
 local target = assert(os.getenv("REX_BLOCK"))
+local scope = (type(rex.args) == "table" and rex.args.scope) or "tab"
+if scope ~= "tab" and scope ~= "session" and scope ~= "all" then scope = "tab" end
+local window_id = (type(rex.args) == "table" and type(rex.args.window_id) == "string") and rex.args.window_id or nil
+local label = scope == "session" and "Agents (Session)" or (scope == "all" and "Agents (All)" or "Agents")
 local tty = assert(io.open("/dev/tty", "r"))
 local controller
+local images_enabled = false
+local current_scheme = nil
+local cur_width, cur_height = nil, nil
+local last_detail_open = false
+local needs_redraw = false
 local ESC, ST = "\27", "\27\\"
 local function apc(command)
   return ESC .. "_G" .. command .. ST
@@ -27,24 +38,223 @@ local function load_images()
   return images
 end
 
-local function method(bid, name, args)
-  return assert(rex.call("block.method", { session_id = sid, block_id = bid, method = name, args = args }))
+local attached_all = false
+local function ensure_attached_all()
+  if attached_all then return true end
+  local res = rex.call("session.attach_all", { event_scope = "session" })
+  if not res then return false end
+  attached_all = true
+  return true
+end
+
+local function resolve_block_session(bid)
+  if not bid or bid == "" then return "not_found", nil end
+  local res = rex.call("target.resolve", { kinds = { "session" }, queries = { bid } })
+  local first = res and res.results and res.results[1]
+  if not first then return "error", nil end
+  if first.status == "resolved" and first.target and first.target.session_id then
+    return "resolved", first.target.session_id
+  end
+  if first.status == "not_found" then
+    return "not_found", nil
+  end
+  return "error", nil
+end
+
+local function find_block_in_session(s, bid)
+  if not s or not bid then return nil end
+  if s ~= initial_sid and not ensure_attached_all() then return nil end
+  local list = rex.call("session.list_blocks", { session_id = s })
+  for _, b in ipairs((list and list.blocks) or {}) do
+    if b.block_id == bid then return b end
+  end
+  return nil
+end
+
+local function close_controller(ctrl_bid)
+  if not ctrl_bid then return end
+  local st, c_sid = resolve_block_session(ctrl_bid)
+  if st ~= "resolved" or not c_sid then return end
+  if c_sid ~= initial_sid and not ensure_attached_all() then return end
+  rex.call("block.close", { session_id = c_sid, block_id = ctrl_bid })
+end
+
+local function open_controller(sid_for_ctrl, wid_for_ctrl)
+  if not sid_for_ctrl then return nil end
+  if sid_for_ctrl ~= initial_sid and not ensure_attached_all() then return nil end
+  local opened, err = rex.call("session.new_block", {
+    session_id = sid_for_ctrl, label = label, flavor = "rexue.agents.view",
+    options = {
+      session_id = sid_for_ctrl,
+      scope = scope,
+      window_id = (scope == "tab" and wid_for_ctrl or nil),
+      image_target = target,
+      text_only = not images_enabled,
+    },
+  })
+  if not opened or not opened.block_id then return nil, err end
+  local bid = opened.block_id
+  if current_scheme then
+    rex.call("block.method", {
+      session_id = sid_for_ctrl, block_id = bid, method = "set_theme", args = { scheme = current_scheme },
+    })
+  end
+  if cur_width and cur_height then
+    rex.call("block.method", {
+      session_id = sid_for_ctrl, block_id = bid, method = "resize", args = { columns = cur_width, rows = cur_height },
+    })
+  end
+  if last_detail_open then
+    rex.call("block.method", {
+      session_id = sid_for_ctrl, block_id = bid, method = "toggle_detail",
+    })
+  end
+  return bid
+end
+
+local migrating = false
+local function migrate_controller(new_sid)
+  if migrating or not new_sid then return false end
+  if new_sid ~= initial_sid and not ensure_attached_all() then return false end
+  migrating = true
+  local old_ctrl = controller
+  local old_selected
+  if old_ctrl then
+    local c_st, live_old_sid = resolve_block_session(old_ctrl)
+    if c_st == "resolved" and live_old_sid then
+      if live_old_sid ~= initial_sid and ensure_attached_all() or live_old_sid == initial_sid then
+        local snap = rex.call("block.method", {
+          session_id = live_old_sid, block_id = old_ctrl, method = "snapshot",
+        })
+        if snap then
+          old_selected = snap.selected_id
+          if type(snap.detail_open) == "boolean" then last_detail_open = snap.detail_open end
+        end
+      end
+    end
+  end
+  local source = find_block_in_session(new_sid, target)
+  local live_wid = source and source.window_id or nil
+  local new_ctrl = open_controller(new_sid, live_wid)
+  if not new_ctrl then
+    migrating = false
+    return false
+  end
+  rex.call("block.method", {
+    session_id = new_sid, block_id = new_ctrl, method = "refresh",
+  })
+  if old_selected then
+    rex.call("block.method", {
+      session_id = new_sid, block_id = new_ctrl, method = "select", args = { block_id = old_selected },
+    })
+  end
+  controller_sid, controller, host_sid = new_sid, new_ctrl, new_sid
+  needs_redraw = true
+  migrating = false
+  if old_ctrl and old_ctrl ~= new_ctrl then
+    close_controller(old_ctrl)
+  end
+  return true
+end
+
+local function controller_method(name, args)
+  if controller_sid ~= initial_sid and not ensure_attached_all() then return nil end
+  local res, err = rex.call("block.method", {
+    session_id = controller_sid, block_id = controller, method = name, args = args,
+  })
+  if err == nil then return res end
+  local t_st, t_sid = resolve_block_session(target)
+  if t_st == "resolved" and t_sid then
+    local c_st, c_sid = resolve_block_session(controller)
+    if c_st == "not_found" or c_sid ~= t_sid then
+      if migrate_controller(t_sid) then
+        return rex.call("block.method", {
+          session_id = controller_sid, block_id = controller, method = name, args = args,
+        })
+      end
+    end
+  end
+  return nil, err
+end
+
+local function locate_block(prefer_sid, bid)
+  if prefer_sid then
+    local b = find_block_in_session(prefer_sid, bid)
+    if b then return prefer_sid, b end
+  end
+  local status, live_sid = resolve_block_session(bid)
+  if status == "resolved" and live_sid and live_sid ~= prefer_sid then
+    local b = find_block_in_session(live_sid, bid)
+    if b then return live_sid, b end
+  end
+  return nil, nil
+end
+
+local function target_size()
+  local status, live_sid = resolve_block_session(target)
+  if status == "resolved" and live_sid then
+    host_sid = live_sid
+    if live_sid ~= controller_sid then
+      migrate_controller(live_sid)
+    end
+  elseif status == "not_found" then
+    return nil
+  end
+  if host_sid ~= initial_sid and not ensure_attached_all() then return nil end
+  return rex.call("block.method", { session_id = host_sid, block_id = target, method = "size" })
 end
 
 -- The server's active window and the tab displayed by Rex.app can differ.
--- Select the tab on the board's own client before focusing its exact pane.
+-- Recheck live scope membership before asking Rex.app to switch tabs/sessions.
 local function jump()
-  local selected = method(controller, "snapshot").selected_id
-  if not selected then return end
-  local list = rex.call("session.list_blocks", { session_id = sid })
-  local source, dest
-  for _, b in ipairs(list and list.blocks or {}) do
-    if b.block_id == target then source = b end
-    if b.block_id == selected then dest = b end
+  local live_host_sid, source = locate_block(host_sid, target)
+  if not live_host_sid or not source then return "Pane closed" end
+  if not source.window_id then return "Tab unavailable" end
+  host_sid = live_host_sid
+  if host_sid ~= controller_sid then
+    migrate_controller(host_sid)
   end
-  if not source or not dest or not dest.window_id then return "Pane closed" end
-  if dest.window_id ~= source.window_id then
-    local result = rex.call("client.list", { session_id = sid, kinds = { "app" } })
+  local snap = controller_method("snapshot")
+  if not snap then return "Controller unavailable" end
+  local selected = snap.selected_id
+  if not selected then return end
+  local hint_sid = host_sid
+  for _, it in ipairs(snap.items or {}) do
+    if it.block_id == selected and type(it.session_id) == "string" and it.session_id ~= "" then
+      hint_sid = it.session_id
+      break
+    end
+  end
+  local dest_sid, dest
+  if scope == "tab" then
+    dest = find_block_in_session(host_sid, selected)
+    if not dest or dest.window_id ~= source.window_id then
+      local st = dest and "resolved" or (resolve_block_session(selected))
+      controller_method("refresh")
+      if st == "resolved" then return "Pane moved out of tab" end
+      if st == "not_found" then return "Pane closed" end
+      return "Session unavailable"
+    end
+    dest_sid = host_sid
+  elseif scope == "session" then
+    dest = find_block_in_session(host_sid, selected)
+    if not dest or not dest.window_id then
+      local st = dest and "resolved" or (resolve_block_session(selected))
+      controller_method("refresh")
+      if st == "resolved" then return "Pane moved out of session" end
+      if st == "not_found" then return "Pane closed" end
+      return "Session unavailable"
+    end
+    dest_sid = host_sid
+  else
+    dest_sid, dest = locate_block(hint_sid, selected)
+    if not dest_sid or not dest or not dest.window_id then
+      controller_method("refresh")
+      return "Pane closed"
+    end
+  end
+  if dest_sid ~= host_sid or dest.window_id ~= source.window_id then
+    local result = rex.call("client.list", { session_id = host_sid, kinds = { "app" } })
     if not result then return "Cannot locate Rex client" end
     local clients = {}
     for _, app in ipairs(result.clients or {}) do
@@ -59,14 +269,22 @@ local function jump()
       if not client then return "Cannot identify the Rex client for this pane" end
       local shown = rex.call("client.perform", {
         client_id = client, action = "session.select", origin = "key", timeout_ms = 2500,
-        args = { session_id = sid, window_id = dest.window_id },
+        args = { session_id = dest_sid, window_id = dest.window_id },
       })
-      if not shown or shown.performed_by ~= client then return "Cannot switch tab · check Rex Remote Control" end
+      if not shown or shown.performed_by ~= client then
+        return (dest_sid ~= host_sid and "Cannot switch session" or "Cannot switch tab") .. " · check Rex Remote Control"
+      end
     end
   end
   -- The controller rechecks membership after the client request completes.
-  local focused = method(controller, "jump", { block_id = selected })
-  if not focused.ok then return focused.reason == "pane_closed" and "Pane closed" or "Focus failed" end
+  local focused = controller_method("jump", { block_id = selected })
+  if not focused then return "Focus failed" end
+  if not focused.ok then
+    if focused.reason == "out_of_scope" then
+      return scope == "tab" and "Pane moved out of tab" or "Pane moved out of session"
+    end
+    return focused.reason == "pane_closed" and "Pane closed" or "Focus failed"
+  end
 end
 
 -- Keypad Enter in application mode, or an unmodified Kitty key press.
@@ -106,14 +324,17 @@ local function run()
     reply = reply .. byte
   end
   if not reply:find("_Gi=99;OK", 1, true) then images = nil end
-  local opened = assert(rex.call("session.new_block", {
-    session_id = sid, label = "Agents", flavor = "rexue.agents.view",
-    options = { session_id = sid, image_target = target, text_only = not images },
-  }))
-  controller = assert(opened.block_id)
+  images_enabled = (images ~= nil)
+  controller = assert(open_controller(controller_sid, window_id))
+  if scope == "all" then
+    ensure_attached_all()
+  end
   local function theme(seq)
     local mode = seq:match("%?997;([12])n")
-    if mode then method(controller, "set_theme", { scheme = mode == "2" and "light" or "dark" }) end
+    if mode then
+      current_scheme = mode == "2" and "light" or "dark"
+      controller_method("set_theme", { scheme = current_scheme })
+    end
   end
   theme(reply)
   local width, height, last, last_slots, notice
@@ -121,23 +342,32 @@ local function run()
   while true do
     local now = rex.time.monotonic()
     if now >= next_size then
-      local size = method(target, "size")
-      if width ~= size.columns or height ~= size.rows then
+      local size = target_size()
+      if size and (width ~= size.columns or height ~= size.rows) then
         width, height = size.columns, size.rows
-        method(controller, "resize", { columns = width, rows = height })
+        cur_width, cur_height = width, height
+        controller_method("resize", { columns = width, rows = height })
         last = nil
       end
       next_size = now + 0.3
+    end
+    if needs_redraw then
+      last = nil
+      needs_redraw = false
     end
     -- Reading the controller can itself schedule a redraw. Compare what is
     -- displayed, so unchanged frames don't retransmit every PNG.
     if now >= next_draw or not last then
       -- A plugin method flushes pending draws before the terminal is read.
-      local frame = method(controller, "image_frame")
-      local slots = rex.json.encode(frame.images)
-      local vt = method(controller, "format", { format = "vt" }).content
-      if vt ~= last or slots ~= last_slots then render(images, vt, frame, notice, width, height) end
-      last, last_slots, next_draw = vt, slots, now + 0.18
+      local frame = controller_method("image_frame")
+      local fmt = controller_method("format", { format = "vt" })
+      if frame and fmt then
+        local slots = rex.json.encode(frame.images)
+        local vt = fmt.content
+        if vt ~= last or slots ~= last_slots then render(images, vt, frame, notice, width, height) end
+        last, last_slots = vt, slots
+      end
+      next_draw = now + 0.18
     end
     local key = tty:read(1)
     if key == "q" or key == "\3" then break end
@@ -156,10 +386,12 @@ local function run()
     if key == "\r" or key == "\n" then
       notice, last = jump(), nil
     elseif key and (#key > 1 or key:match("[hjklrdx]")) then
-      method(controller, "write", { data = key })
+      if key == "d" then last_detail_open = not last_detail_open end
+      controller_method("write", { data = key })
       notice, last = nil, nil
     end
   end
+  close_controller(controller)
 end
 
 -- Read with a short timeout so the animation and resizes continue when idle.
