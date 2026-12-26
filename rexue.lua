@@ -3,6 +3,7 @@ local fs = rex.fs
 local home = assert(fs.realpath(fs.home_dir()))
 local store = home .. "/.rex/worktrees"
 local terminal = "com.superlogical.terminal"
+local agents_flavor = "rexue.agents.view"
 
 local function check(value, message)
   if not value then error(message, 0) end
@@ -414,9 +415,77 @@ local function worktrees(config, ctx)
   end
 end
 
+local function find_agents_block(sid)
+  local snapshot = view(sid)
+  for _, window in ipairs(snapshot.windows or {}) do
+    for _, b in ipairs(blocks(window)) do
+      if b.flavor == agents_flavor then
+        return { window_id = window.window_id, block_id = b.block_id }
+      end
+    end
+  end
+  return nil
+end
+
+local function find_block_window(sid, bid)
+  if not bid then return nil end
+  local snapshot = view(sid)
+  for _, window in ipairs(snapshot.windows or {}) do
+    for _, b in ipairs(blocks(window)) do
+      if b.block_id == bid then return window.window_id end
+    end
+  end
+  return nil
+end
+
+local function open_agents(ctx)
+  check(ctx.client_id and ctx.session_id and not ctx.server, "Open Agents from a local Rex session")
+  local sid = ctx.session_id
+  local existing = find_agents_block(sid)
+  if existing then
+    check(rex.session.focus_block{ session_id = sid, block_id = existing.block_id })
+    show_tab(sid, existing.window_id)
+    return { reused = true, session_id = sid, window_id = existing.window_id, block_id = existing.block_id }
+  end
+  local layout = rex.layout.block{ flavor = agents_flavor, label = "Agents", options = { session_id = sid } }
+  local anchor_window = find_block_window(sid, ctx.block_id)
+  local bid, wid
+  if anchor_window and rex.session.new_split then
+    local split = rex.session.new_split{
+      session_id = sid,
+      anchor_id = ctx.block_id,
+      direction = "horizontal",
+      side = "after",
+      ratio = 0.6,
+      layout = layout,
+      focus = true,
+    }
+    if split and split.block_ids and split.block_ids[1] then
+      bid = split.block_ids[1]
+      wid = find_block_window(sid, bid) or anchor_window
+    end
+  end
+  if not bid then
+    local tab, err = rex.session.new_window{
+      session_id = sid,
+      window_label = "Agents",
+      layout = layout,
+      focus = true,
+    }
+    if not tab then error("Agents view could not be opened. " .. tostring(err), 0) end
+    bid = tab.block_ids[1]
+    wid = tab.window_id
+  end
+  show_tab(sid, wid)
+  return { reused = false, session_id = sid, window_id = wid, block_id = bid }
+end
+
 return function(config)
+  rex.plugin{ name = "rexue_agents", module = "rexue_agents" }
   rex.action{ name = "rexue_projects", title = "Projects", category = "Rexue",
     run = function(ctx) return open_project(config, ctx) end }
   rex.action{ name = "rexue_worktrees", title = "Worktrees", category = "Rexue",
     run = function(ctx) return worktrees(config, ctx) end }
+  rex.action{ name = "rexue_agents", title = "Agents", category = "Rexue",
+    run = function(ctx) return open_agents(ctx) end }
 end
