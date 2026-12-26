@@ -1712,19 +1712,61 @@ local function parse_hunk_header(line)
   return nil
 end
 
+-- When a replacement includes extra lines, pair similar lines in order so
+-- an inserted comment doesn't take the word highlights of the code below it.
+local function line_similarity(a, b)
+  if #a > MAX_WORD_DIFF_BYTES or #b > MAX_WORD_DIFF_BYTES then return 0 end
+  a, b = a:match("^%s*(.*)"), b:match("^%s*(.*)")
+  if a == b then return 1 end
+  local n, prefix, suffix = math.min(#a, #b), 0, 0
+  while prefix < n and a:byte(prefix + 1) == b:byte(prefix + 1) do
+    prefix = prefix + 1
+  end
+  while suffix < n - prefix and a:byte(#a - suffix) == b:byte(#b - suffix) do
+    suffix = suffix + 1
+  end
+  return (prefix + suffix) / math.max(#a, #b)
+end
+
+local function align_shorter(short, long, opts)
+  local extra = #long - #short
+  if #short == 0 or #short * (extra + 1) > 512 or not has_time_budget(opts) then
+    return short
+  end
+  -- For each short line, the number of preceding gaps can only increase.
+  -- Keep the earliest pairing on ties, including when no text is shared.
+  local scores, choices = {}, {}
+  for i = 1, #short do
+    local best, offset = -1, 0
+    choices[i] = {}
+    for j = 0, extra do
+      local score = (scores[j] or 0) + line_similarity(short[i].raw_text, long[i+j].raw_text)
+      if score > best then best, offset = score, j end
+      scores[j], choices[i][j] = best, offset
+    end
+  end
+  local aligned, offset = {}, extra
+  for i = #short, 1, -1 do
+    offset = choices[i][offset]
+    aligned[i + offset] = short[i]
+  end
+  return aligned
+end
+
 -- Emit a contiguous del/add block paired for SBS alignment + cached word-diff spans.
 local function flush_change_block(out, dels, adds, raw_pairs, stats, word_opts, line_cap, state)
   local nd, na = #dels, #adds
-  local paired = nd < na and nd or na
-  local max_n = nd > na and nd or na
+  local old, new = dels, adds
+  if nd < na then old = align_shorter(dels, adds, word_opts)
+  elseif na < nd then new = align_shorter(adds, dels, word_opts) end
 
-  for i = 1, max_n do
+  for i = 1, math.max(nd, na) do
     if #out >= line_cap then
       state.truncated = true
       return
     end
-    if i <= paired then
-      local d, a = dels[i], adds[i]
+    local d, a = old[i], new[i]
+    if d and a then
       local old_exp = M.expand_tabs(d.raw_text, TABSTOP_DEFAULT)
       local new_exp = M.expand_tabs(a.raw_text, TABSTOP_DEFAULT)
       local old_sp, new_sp = nil, nil
@@ -1743,8 +1785,7 @@ local function flush_change_block(out, dels, adds, raw_pairs, stats, word_opts, 
         old_spans = old_sp,
         new_spans = new_sp,
       }
-    elseif i <= nd then
-      local d = dels[i]
+    elseif d then
       stats.del = stats.del + 1
       raw_pairs[#raw_pairs + 1] = { kind = "del", raw_old = d.raw_raw }
       out[#out + 1] = {
@@ -1755,7 +1796,6 @@ local function flush_change_block(out, dels, adds, raw_pairs, stats, word_opts, 
         new_text = nil,
       }
     else
-      local a = adds[i]
       stats.add = stats.add + 1
       raw_pairs[#raw_pairs + 1] = { kind = "add", raw_new = a.raw_raw }
       out[#out + 1] = {
