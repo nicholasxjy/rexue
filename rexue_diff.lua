@@ -22,7 +22,7 @@ local MIN_MINIMAP_RIGHT_W = 60
 local HSCROLL_STEP = 4
 local HSCROLL_FAST = 16
 local DEBOUNCE_SEC = 0.08
-local PAINT_CACHE_MAX = 256
+local PAINT_CACHE_MAX = 512
 local WHEEL_SCROLL_LINES = 3
 local MAX_FILES = (git_mod.constants and git_mod.constants.MAX_STATUS_ENTRIES) or 2000
 
@@ -842,13 +842,14 @@ end
 -- Bounded Shared Syntax Paint Cache (sbs + unified)
 --------------------------------------------------------------------------------
 local function cached_paint(self, cache_key, path, text, spans, hscroll, code_w, style_fn)
-  local sig = (self.cache.scheme or "auto") .. ":" .. tostring(hscroll) .. ":" .. tostring(code_w)
+  local sig = (self.cache.scheme or "auto") .. ":" .. tostring(hscroll)
   if self.cache.paint_sig ~= sig then
     self.cache.paint_sig = sig
     clear_paint_cache(self)
   end
+  local full_key = tostring(code_w) .. ":" .. tostring(cache_key)
   local cache = self.cache.paint_cache
-  local hit = cache and cache[cache_key]
+  local hit = cache and cache[full_key]
   if hit then return hit end
   local parts = syntax.paint(path, text, spans, hscroll, code_w, git_mod, style_fn)
   if cache then
@@ -856,7 +857,7 @@ local function cached_paint(self, cache_key, path, text, spans, hscroll, code_w,
       clear_paint_cache(self)
       cache = self.cache.paint_cache
     end
-    cache[cache_key] = parts
+    cache[full_key] = parts
     self.cache.paint_cache_count = (self.cache.paint_cache_count or 0) + 1
   end
   return parts
