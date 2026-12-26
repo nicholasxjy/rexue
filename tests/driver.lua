@@ -19,8 +19,11 @@ register{
     rex.client.perform = function(request)
       assert(request.action == "session.select")
       if args.fail == "select" then return nil, "injected selection failure" end
-      result.selected = request.args.session_id
-      result.window = request.args.window_id
+      if request.action == "session.select" then
+        result.selected = request.args.session_id
+        result.window = request.args.window_id
+        result.block = request.args.block_id
+      end
       return { performed_by = ctx.client_id }
     end
     rex.session.new_window = new_window

@@ -4,6 +4,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -13,7 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class Rexue(unittest.TestCase):
+class RexueBase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(tmp.cleanup)
@@ -21,7 +22,9 @@ class Rexue(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("REX_", "GIT_", "XDG_"))}
         self.env.update(HOME=str(home), LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.endpoint = "unix://" + str(home / "test.sock")
-        for f in ("rexue.lua", "rexue_agents.lua", "examples/init.lua", "examples/rexue.toml", "tests/driver.lua"):
+        for f in ("rexue.lua", "rexue_diff.lua", "rexue_diff_git.lua",
+                  "rexue_diff_syntax.lua", "rexue_diff_sbs.lua", "rexue_agents.lua",
+                  "examples/init.lua", "examples/rexue.toml", "tests/driver.lua"):
             shutil.copy(ROOT / f, home)
         self.settings = home / "rexue.toml"
         self.log = (home / "server.log").open("w+")
@@ -44,14 +47,30 @@ class Rexue(unittest.TestCase):
             self.server.terminate()
         self.server.wait(timeout=5)
 
-    def wait(self, condition):
-        deadline = time.monotonic() + 8
+    def wait(self, condition, timeout=8):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if condition():
                 return
             time.sleep(0.05)
         self.log.seek(0)
         self.fail("Timed out waiting for Rex\n" + self.log.read()[-1200:])
+
+    def wait_for_diff_plugin(self):
+        def registered():
+            p = subprocess.run(
+                ["rex", "-S", self.endpoint, "--autostart=false", "block", "types", "--json"],
+                capture_output=True, env=self.env, text=True, timeout=15,
+            )
+            if p.returncode != 0:
+                return False
+            data = json.loads(p.stdout)
+            return any(
+                f.get("flavor") == "com.rexue.diff.view"
+                for c in data.get("creators") or []
+                for f in c.get("flavors") or []
+            )
+        self.wait(registered, timeout=10)
 
     def rex(self, *args, failure=None, raw=False):
         cmd = ["rex", "-S", self.endpoint, "--autostart=false", *args]
@@ -71,6 +90,9 @@ class Rexue(unittest.TestCase):
     def git(self, *args, cwd=None):
         return subprocess.check_output(["git", "-C", cwd or self.main, *args], env=self.env, text=True).strip()
 
+    def git_bytes(self, *args, cwd=None):
+        return subprocess.check_output(["git", "-C", cwd or self.main, *args], env=self.env)
+
     def repo(self, name):
         path = self.home / name
         path.mkdir(parents=True)
@@ -80,8 +102,8 @@ class Rexue(unittest.TestCase):
         self.commit(path)
         return path
 
-    def commit(self, path):
-        self.git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "fixture", cwd=path)
+    def commit(self, path, message="fixture"):
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", message, cwd=path)
 
     def invoke(self, *answers, action="worktrees", bid=None, failure=None, **options):
         payload = json.dumps(dict(action=action, answers=answers, **options), default=str)
@@ -115,6 +137,9 @@ class Rexue(unittest.TestCase):
         self.ready(tab["block_ids"][0], self.bucket / name)
         return tab["block_ids"][0]
 
+
+class Rexue(RexueBase):
+
     def test_projects(self):
         special = self.repo(".config/配置 $x ' (1)")
         self.repo("projects/archive/hidden")
@@ -140,8 +165,11 @@ class Rexue(unittest.TestCase):
         report = json.loads(subprocess.check_output(
             ["rex", "config", "check", self.home / "init.lua", "--json"], env=self.env))
         self.assertFalse(report.get("diagnostics"))
-        self.assertEqual({a["name"] for a in report["actions"]}, {"rexue_projects", "rexue_worktrees", "rexue_agents"})
-        self.assertIn("rexue_agents", {p["name"] for p in report.get("plugins", [])})
+        self.assertEqual({a["name"] for a in report["actions"]},
+                         {"rexue_projects", "rexue_worktrees", "rexue_diff", "rexue_agents"})
+        plugins = report.get("plugins") or []
+        self.assertEqual({p["name"] for p in plugins}, {"rexue_diff", "rexue_agents"})
+        self.assertTrue(all(p.get("enabled") for p in plugins))
         self.settings.write_text('projects = []')
         self.invoke(action="projects", failure="No Git projects")
         self.settings.write_text('projects = ["not-absolute"]')
@@ -755,6 +783,1126 @@ class Rexue(unittest.TestCase):
         self.rex("block", "close", "-s", self.sid, pbid, raw=True)
         time.sleep(0.8)
         self.assertEqual(self.server_warn_errors(), [])
+
+
+class RexueDiff(RexueBase):
+    def setUp(self):
+        super().setUp()
+        self.wait_for_diff_plugin()
+
+    def open_diff(self, bid=None, failure=None):
+        res = self.invoke(action="diff", bid=bid, failure=failure)
+        if failure:
+            return res
+        return res["created"]
+
+    def diff_info(self, diff_bid):
+        return json.loads(self.rex("block", "call", "-s", self.sid, "-b", diff_bid, "info", raw=True))
+
+    def diff_refresh(self, diff_bid):
+        return json.loads(self.rex("block", "call", "-s", self.sid, "-b", diff_bid, "refresh", raw=True))
+
+    def diff_resize(self, diff_bid, columns=120, rows=32):
+        payload = json.dumps({"columns": columns, "rows": rows})
+        self.rex("block", "call", "-s", self.sid, "-b", diff_bid, "resize", payload, raw=True)
+
+    def send_keys(self, diff_bid, *keys):
+        self.rex("block", "send-key", "-s", self.sid, "-b", diff_bid, *keys, raw=True)
+
+    def capture(self, diff_bid, fmt="text"):
+        return self.rex("capture", "-s", self.sid, "-b", diff_bid, "--format=" + fmt, "--trim", raw=True)
+
+    def wait_info(self, diff_bid, pred, timeout=8, render=True, size=(120, 32)):
+        last = {}
+        resized = False
+
+        def check():
+            nonlocal last, resized
+            if render and not resized:
+                self.diff_resize(diff_bid, size[0], size[1])
+                resized = True
+            last = self.diff_info(diff_bid)
+            return pred(last)
+        try:
+            self.wait(check, timeout=timeout)
+        except AssertionError:
+            self.fail(f"Diff info predicate timed out; last info={last!r}")
+        return last
+
+    def wait_capture(self, diff_bid, pred, fmt="text", timeout=8):
+        last = ""
+
+        def check():
+            nonlocal last
+            last = self.capture(diff_bid, fmt=fmt)
+            return pred(last)
+        try:
+            self.wait(check, timeout=timeout)
+        except AssertionError:
+            self.fail(f"Diff capture predicate timed out; last screen:\n{last}")
+        return last
+
+    def find_split_order(self, window_id):
+        snap = self.snapshot()
+        win = next(w for w in snap["windows"] if w["window_id"] == window_id)
+        for layer in win.get("layers", []):
+            node = layer.get("layout") or layer
+            found = self._walk_horizontal(node)
+            if found:
+                return found
+        # Fallback: inspect flat block list order inside layers.
+        blocks = []
+        for layer in win.get("layers", []):
+            for b in layer.get("blocks", []):
+                blocks.append((b["block_id"], b.get("flavor")))
+        return blocks
+
+    def _walk_horizontal(self, node):
+        if not isinstance(node, dict):
+            return None
+        if node.get("direction") == "horizontal" and node.get("children"):
+            out = []
+            for ch in node["children"]:
+                bid = ch.get("block_id") or (ch.get("block") or {}).get("block_id")
+                if bid:
+                    out.append(bid)
+            if len(out) >= 2:
+                return out
+        for key in ("children", "first", "second"):
+            val = node.get(key)
+            if isinstance(val, list):
+                for item in val:
+                    res = self._walk_horizontal(item)
+                    if res:
+                        return res
+            elif isinstance(val, dict):
+                res = self._walk_horizontal(val)
+                if res:
+                    return res
+        return None
+
+    def select_file(self, diff_bid, target_path, max_steps=20):
+        info = self.diff_info(diff_bid)
+        if info.get("selected_path") == target_path:
+            return info
+        for _ in range(max_steps):
+            self.send_keys(diff_bid, "n")
+            time.sleep(0.05)
+            info = self.diff_info(diff_bid)
+            if info.get("selected_path") == target_path:
+                return info
+        self.fail(f"Could not select {target_path!r}; last selected={info.get('selected_path')!r}")
+
+    def test_open_from_root_subdir_worktree_and_reuse(self):
+        (self.main / "tracked").write_text("fixture\nchanged\n")
+        orig_win = self.focus()[0]
+        created = self.open_diff()
+        self.assertFalse(created.get("reused"))
+        diff_bid = created["block_ids"][0]
+        snap = self.snapshot()
+        win = next(w for w in snap["windows"] if any(
+            b["block_id"] == diff_bid for layer in w.get("layers", []) for b in layer.get("blocks", [])
+        ))
+        self.assertEqual(win["window_id"], orig_win)
+        info = self.wait_info(diff_bid, lambda d: d.get("file_count") == 1 and d.get("last_width", 0) > 0)
+        self.assertEqual(info["repo"], str(self.main.resolve()))
+
+        # Confirm right split placement relative to invoking terminal pane.
+        snap = self.snapshot()
+        win = next(w for w in snap["windows"] if w["window_id"] == orig_win)
+        all_blocks = [b for layer in win.get("layers", []) for b in layer.get("blocks", [])]
+        self.assertEqual(len(all_blocks), 2)
+        diff_block = next(b for b in all_blocks if b["block_id"] == diff_bid)
+        self.assertEqual(diff_block.get("flavor"), "com.rexue.diff.view")
+        order = self.find_split_order(orig_win)
+        if order and all(isinstance(x, str) for x in order):
+            self.assertEqual(order, [self.bid, diff_bid])
+        elif order:
+            self.assertEqual([x[0] for x in order], [self.bid, diff_bid])
+
+        # Re-invoking from root reuses and refreshes existing block.
+        before_refresh = info["refresh_count"]
+        reused = self.open_diff()
+        self.assertTrue(reused.get("reused"))
+        self.assertTrue(reused.get("refreshed"))
+        self.assertEqual(reused["block_ids"], [diff_bid])
+        after_info = self.diff_info(diff_bid)
+        self.assertGreater(after_info["refresh_count"], before_refresh)
+
+        # Invoking from a subdirectory of the same repo reuses the same diff block.
+        sub = self.main / "nested/dir"
+        sub.mkdir(parents=True)
+        self.rex("send", "--submit", "-b", self.bid, "cd nested/dir", raw=True)
+        self.ready(self.bid, sub)
+        reused_sub = self.open_diff()
+        self.assertTrue(reused_sub.get("reused"))
+        self.assertEqual(reused_sub["block_ids"], [diff_bid])
+
+        # Linked worktree in a separate tab opens its own diff block for that worktree.
+        wt = self.home / "wt-diff"
+        self.git("worktree", "add", "-q", "-b", "wt-diff", wt)
+        (wt / "tracked").write_text("wt change\n")
+        wt_tab = self.rex("window", "new", "wt-diff", "-s", self.sid, "-c", wt)
+        wt_bid = wt_tab["block_ids"][0]
+        self.ready(wt_bid, wt)
+        wt_created = self.open_diff(bid=wt_bid)
+        self.assertFalse(wt_created.get("reused"))
+        wt_diff_bid = wt_created["block_ids"][0]
+        self.assertNotEqual(wt_diff_bid, diff_bid)
+        wt_info = self.wait_info(wt_diff_bid, lambda d: d.get("repo") == str(wt.resolve()))
+        self.assertEqual(wt_info["file_count"], 1)
+
+        # Re-invoking from worktree reuses worktree diff block.
+        wt_reused = self.open_diff(bid=wt_bid)
+        self.assertTrue(wt_reused.get("reused"))
+        self.assertEqual(wt_reused["block_ids"], [wt_diff_bid])
+
+        # Re-invoking from main repo tab reuses main repo diff block across tabs.
+        main_reused = self.open_diff(bid=self.bid)
+        self.assertTrue(main_reused.get("reused"))
+        self.assertEqual(main_reused["block_ids"], [diff_bid])
+        self.assertEqual(main_reused["window_id"], orig_win)
+
+    def test_non_git_directory_error(self):
+        plain = self.home / "not-a-repo"
+        plain.mkdir()
+        plain_tab = self.rex("window", "new", "plain", "-s", self.sid, "-c", plain)
+        plain_bid = plain_tab["block_ids"][0]
+        self.ready(plain_bid, plain)
+        self.open_diff(bid=plain_bid, failure="git repository")
+        snap = self.snapshot()
+        win = next(w for w in snap["windows"] if w["window_id"] == plain_tab["window_id"])
+        blocks = [b for layer in win.get("layers", []) for b in layer.get("blocks", [])]
+        self.assertEqual(len(blocks), 1)
+
+    def test_git_states_grouping_and_readonly(self):
+        # Seed committed files for M, D, R, binary, mode-only, and CJK+space.
+        (self.main / "src").mkdir()
+        (self.main / "docs").mkdir()
+        (self.main / "scripts").mkdir()
+        (self.main / "assets").mkdir()
+        (self.main / "notes").mkdir()
+
+        (self.main / "src/app.lua").write_text("line1\nline2\nline3\n")
+        (self.main / "docs/obsolete.txt").write_text("remove me\n")
+        (self.main / "src/old.lua").write_text("return 42\n")
+        (self.main / "scripts/run.sh").write_text("#!/bin/sh\necho ok\n")
+        (self.main / "assets/sample.bin").write_bytes(b"\x00\x01\x02\x03binary\x00")
+        (self.main / "docs/中文 笔记.md").write_text("第一行\n第二行\n")
+        self.git("add", ".", cwd=self.main)
+        self.commit(self.main, "seed")
+
+        # Create all requested states.
+        (self.main / "src/app.lua").write_text("line1\nline2 changed\nline3\n")  # M unstaged
+        (self.main / "src/added.lua").write_text("return true\n")
+        self.git("add", "src/added.lua", cwd=self.main)  # A staged
+        (self.main / "docs/obsolete.txt").unlink()  # D unstaged
+        self.git("mv", "src/old.lua", "src/new.lua", cwd=self.main)  # R staged
+        (self.main / "notes/untracked.txt").write_text("hello untracked\n")  # ??
+        (self.main / "assets/sample.bin").write_bytes(b"\x00\xff\xfe\x00updated\x00")  # binary
+        (self.main / "scripts/run.sh").chmod(0o755)  # mode-only
+        (self.main / "docs/中文 笔记.md").write_text("第一行\n第二行 修改\n")  # CJK + space
+
+        # Snapshot Git index and worktree status before opening Diff.
+        before_status = self.git_bytes("status", "--porcelain=v2", "-z", "--untracked-files=all")
+        before_diff = self.git_bytes("diff")
+        before_cached = self.git_bytes("diff", "--cached")
+        before_stage = self.git_bytes("ls-files", "--stage")
+
+        diff_bid = self.open_diff()["block_ids"][0]
+        info = self.wait_info(diff_bid, lambda d: d.get("file_count") == 8 and d.get("last_width", 0) > 0)
+        self.assertEqual(info["scope"], "grouped")
+        self.assertEqual(info["group_count"], 3)
+        self.assertFalse(info["flat"])
+        self.assertTrue(info["show_sidebar"])
+
+        screen = self.wait_capture(diff_bid, lambda s: "Staged Changes" in s and "Changes" in s)
+        self.assertIn("Untracked Files", screen)
+        self.assertIn("??", screen)
+        self.assertIn("bin", screen)
+        # Verify CJK filename is visible (either full or truncated prefix if sidebar narrow).
+        self.assertTrue("中文" in screen or "笔记" in screen, f"CJK filename missing:\n{screen}")
+
+        # Toggle to combined mode (HEAD vs Working Tree).
+        self.send_keys(diff_bid, "m")
+        comb = self.wait_info(diff_bid, lambda d: d.get("scope") == "combined")
+        self.assertEqual(comb["group_count"], 1)
+        comb_screen = self.wait_capture(diff_bid, lambda s: "Uncommitted Changes" in s or "combined" in s)
+        self.assertIn("combined", comb_screen)
+
+        # Toggle back to grouped, toggle tree/flat, toggle sidebar off/on.
+        self.send_keys(diff_bid, "m")
+        self.wait_info(diff_bid, lambda d: d.get("scope") == "grouped")
+
+        self.send_keys(diff_bid, "t")
+        self.wait_info(diff_bid, lambda d: d.get("flat") is True)
+        self.send_keys(diff_bid, "t")
+        self.wait_info(diff_bid, lambda d: d.get("flat") is False)
+
+        self.send_keys(diff_bid, "b")
+        self.wait_info(diff_bid, lambda d: d.get("show_sidebar") is False)
+        self.send_keys(diff_bid, "b")
+        self.wait_info(diff_bid, lambda d: d.get("show_sidebar") is True)
+
+        # Select binary file and mode-only file.
+        self.select_file(diff_bid, "assets/sample.bin")
+        bin_info = self.diff_info(diff_bid)
+        self.assertTrue(bin_info["binary"])
+        bin_screen = self.wait_capture(diff_bid, lambda s: "binary" in s.lower() or "Binary" in s)
+        self.assertIn("binary", bin_screen.lower())
+
+        self.select_file(diff_bid, "scripts/run.sh")
+        mode_screen = self.wait_capture(diff_bid, lambda s: "100644" in s or "100755" in s or "mode" in s.lower())
+        self.assertTrue("100644" in mode_screen or "100755" in mode_screen, mode_screen)
+
+        # Verify read-only guarantee: zero index/worktree mutation.
+        self.assertEqual(self.git_bytes("status", "--porcelain=v2", "-z", "--untracked-files=all"), before_status)
+        self.assertEqual(self.git_bytes("diff"), before_diff)
+        self.assertEqual(self.git_bytes("diff", "--cached"), before_cached)
+        self.assertEqual(self.git_bytes("ls-files", "--stage"), before_stage)
+
+    def test_empty_clean_repo_and_unborn_head(self):
+        # Clean repo (self.main has no modifications).
+        diff_bid = self.open_diff()["block_ids"][0]
+        info = self.wait_info(diff_bid, lambda d: d.get("last_width", 0) > 0 and d.get("refresh_count", 0) >= 1)
+        self.assertEqual(info["file_count"], 0)
+        self.assertIsNone(info.get("error"))
+        screen = self.wait_capture(diff_bid, lambda s: "No changes" in s or "clean" in s.lower())
+        self.assertTrue("No changes" in screen or "clean" in screen.lower(), screen)
+
+        # Unborn HEAD repo (no commit yet).
+        unborn = self.home / "unborn"
+        unborn.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=unborn)
+        (unborn / "staged.lua").write_text("local x = 1\n")
+        self.git("add", "staged.lua", cwd=unborn)
+        (unborn / "untracked.lua").write_text("local y = 2\n")
+        utab = self.rex("window", "new", "unborn", "-s", self.sid, "-c", unborn)
+        ubid = utab["block_ids"][0]
+        self.ready(ubid, unborn)
+        udiff = self.open_diff(bid=ubid)["block_ids"][0]
+        uinfo = self.wait_info(udiff, lambda d: d.get("unborn") is True and d.get("file_count") == 2)
+        self.assertIsNone(uinfo.get("error"))
+        self.send_keys(udiff, "m")
+        ucomb = self.wait_info(udiff, lambda d: d.get("scope") == "combined")
+        self.assertEqual(ucomb["file_count"], 2)
+        self.assertIsNone(ucomb.get("error"))
+
+    def test_diff_view_gutters_word_edits_folds_nav_refresh(self):
+        lines = [f"local line_{i} = {i}" for i in range(1, 51)]
+        lines[2] = 'local greeting = "hello world"'
+        lines[47] = "local ending = 100"
+        (self.main / "multi.lua").write_text("\n".join(lines) + "\n")
+        (self.main / "other.lua").write_text("alpha = 1\n")
+        self.git("add", "multi.lua", "other.lua", cwd=self.main)
+        self.commit(self.main, "multi")
+
+        changed = list(lines)
+        changed[2] = 'local greeting = "hello rexue"'
+        changed[47] = "local ending = 200"
+        (self.main / "multi.lua").write_text("\n".join(changed) + "\n")
+        (self.main / "other.lua").write_text("alpha = 2\n")
+
+        diff_bid = self.open_diff()["block_ids"][0]
+        self.wait_info(diff_bid, lambda d: d.get("file_count") == 2 and d.get("last_width", 0) > 0)
+        self.select_file(diff_bid, "multi.lua")
+        info = self.wait_info(diff_bid, lambda d: d.get("hunk_count", 0) >= 2)
+        collapsed_rows = info["view_row_count"]
+
+        screen = self.wait_capture(diff_bid, lambda s: "unchanged line" in s)
+        self.assertIn("│", screen)
+        self.assertIn("hello world", screen)
+        self.assertIn("hello rexue", screen)
+
+        # Verify VT capture contains ANSI styling (row tint + word-level highlight).
+        vt = self.capture(diff_bid, fmt="vt")
+        self.assertIn("\x1b[", vt)
+        # Distinct truecolor bg codes for base del/add and highlighted spans.
+        self.assertIn("48;2;", vt)
+
+        # Collapse and re-expand the group header in the file list via Enter.
+        self.send_keys(diff_bid, "g")
+        time.sleep(0.05)
+        rows_open = self.diff_info(diff_bid)["tree_row_count"]
+        self.send_keys(diff_bid, "enter")
+        rows_collapsed = self.wait_info(diff_bid, lambda d: d.get("tree_row_count", rows_open) < rows_open, render=False)["tree_row_count"]
+        self.assertEqual(rows_collapsed, 1)
+        self.send_keys(diff_bid, "enter")
+        self.wait_info(diff_bid, lambda d: d.get("tree_row_count") == rows_open, render=False)
+        self.select_file(diff_bid, "multi.lua")
+
+        # Switch focus to diff pane and jump hunks with ] and [.
+        self.send_keys(diff_bid, "tab")
+        self.wait_info(diff_bid, lambda d: d.get("focus") == "diff", render=False)
+        self.send_keys(diff_bid, "]")
+        h2 = self.wait_info(diff_bid, lambda d: d.get("current_hunk") == 2)
+        self.assertEqual(h2["current_hunk"], 2)
+        self.send_keys(diff_bid, "[")
+        h1 = self.wait_info(diff_bid, lambda d: d.get("current_hunk") == 1)
+        self.assertEqual(h1["current_hunk"], 1)
+
+        # Expand single fold via keyboard (move cursor down until on fold row, then Enter).
+        for _ in range(12):
+            self.send_keys(diff_bid, "j")
+            time.sleep(0.03)
+            cur_info = self.diff_info(diff_bid)
+            prev_exp = cur_info["expanded_fold_count"]
+            self.send_keys(diff_bid, "enter")
+            time.sleep(0.04)
+            after_enter = self.diff_info(diff_bid)
+            if after_enter["expanded_fold_count"] > prev_exp:
+                break
+        else:
+            self.fail("Could not expand a fold row via Enter")
+        self.assertGreater(after_enter["view_row_count"], collapsed_rows)
+
+        # Collapse that fold back with Space.
+        self.send_keys(diff_bid, "space")
+        after_space = self.wait_info(diff_bid, lambda d: d.get("expanded_fold_count") == 0)
+        self.assertEqual(after_space["view_row_count"], collapsed_rows)
+
+        # Expand all and collapse all folds via z.
+        self.send_keys(diff_bid, "z")
+        expanded_all = self.wait_info(diff_bid, lambda d: d.get("expanded_fold_count", 0) >= 1)
+        self.assertGreater(expanded_all["view_row_count"], collapsed_rows)
+        self.send_keys(diff_bid, "z")
+        recollapsed = self.wait_info(diff_bid, lambda d: d.get("expanded_fold_count") == 0)
+        self.assertEqual(recollapsed["view_row_count"], collapsed_rows)
+
+        # Horizontal scroll with l, shift+l (L), and reset with 0.
+        self.send_keys(diff_bid, "l")
+        self.wait_info(diff_bid, lambda d: d.get("hscroll") == 4, render=False)
+        self.send_keys(diff_bid, "shift+l")
+        self.wait_info(diff_bid, lambda d: d.get("hscroll") == 20, render=False)
+        self.send_keys(diff_bid, "0")
+        self.wait_info(diff_bid, lambda d: d.get("hscroll") == 0, render=False)
+
+        # Help overlay toggle with ? (shift+/) and Esc.
+        self.send_keys(diff_bid, "shift+[Slash]")
+        self.wait_capture(diff_bid, lambda s: "Keyboard Shortcuts" in s)
+        self.send_keys(diff_bid, "esc")
+        self.wait_capture(diff_bid, lambda s: "Keyboard Shortcuts" not in s)
+
+        # File switching with p / n.
+        self.send_keys(diff_bid, "n")
+        self.wait_info(diff_bid, lambda d: d.get("selected_path") == "other.lua")
+        self.send_keys(diff_bid, "p")
+        self.wait_info(diff_bid, lambda d: d.get("selected_path") == "multi.lua")
+
+        # Refresh picks up new disk changes.
+        before_ref = self.diff_info(diff_bid)["refresh_count"]
+        (self.main / "brand_new.txt").write_text("freshly added\n")
+        self.send_keys(diff_bid, "r")
+        ref_info = self.wait_info(diff_bid, lambda d: d.get("refresh_count", 0) > before_ref and d.get("file_count") == 3)
+        self.assertEqual(ref_info["file_count"], 3)
+
+    def test_sbs_independent_gutters_and_offset_word_edits(self):
+        short = ["use std::fmt;", "const TIMEOUT: u64 = 1200;", "fn dispatch() {}"]
+        long = [short[0], "// Request timeout", "// In milliseconds", "const TIMEOUT: u64 = 2400;", short[-1]]
+        cases = [("insert.rs", short, long, "+3 -1", "22;57;48"),
+                 ("remove.rs", long, short, "+1 -3", "72;40;46")]
+        for path, old, *_ in cases:
+            (self.main / path).write_text("\n".join(old) + "\n")
+        self.git("add", "insert.rs", "remove.rs")
+        self.commit(self.main, "Rust constants")
+        head = self.git("rev-parse", "--short", "HEAD")
+        for path, _, new, *_ in cases:
+            (self.main / path).write_text("\n".join(new) + "\n")
+
+        width = 164
+        diff_bid = self.open_diff()["block_ids"][0]
+        self.wait_info(diff_bid, lambda d: d.get("effective_layout") == "sbs", size=(width, 32))
+        self.send_keys(diff_bid, "m", "b")
+        self.wait_info(diff_bid, lambda d: d["scope"] == "combined" and not d["show_sidebar"], render=False)
+        for path, old, new, stats, comment_bg in cases:
+            with self.subTest(path=path):
+                self.select_file(diff_bid, path)
+                screen = self.wait_capture(diff_bid, lambda s: path in s and short[0] in s)
+                self.assertRegex(screen, rf"HEAD · {head}.*Working Tree.*{re.escape(stats)}")
+                self.assertNotIn("···", screen)
+
+                # Both panes start together and flow continuously past the two extra lines.
+                rows = screen.splitlines()
+                start = next(i for i, row in enumerate(rows) if short[0] in row)
+                for i, code in enumerate(old, 1):
+                    self.assertRegex(rows[start + i - 1][:width // 2], rf"{re.escape(code)}\s*[│▎]\s*{i}\b")
+                for i, code in enumerate(new, 1):
+                    self.assertRegex(rows[start + i - 1][width // 2:], rf"\b{i}\s*[│▎]\s*{re.escape(code)}")
+
+                # Rex resets the VT style between runs. Check the colors on the code itself.
+                runs = self.capture(diff_bid, fmt="vt").split("\x1b[0m")
+
+                def colors(token, channel=48):
+                    return [rgb for run in runs if token in run
+                            for rgb in re.findall(rf"\x1b\[{channel};2;(\d+;\d+;\d+)m", run)]
+
+                self.assertEqual(colors("//"), [comment_bg] * 2)
+                self.assertEqual(colors("const"), ["33;54;81"] * 2)
+                self.assertEqual(colors("1200"), ["55;90;132"])
+                self.assertEqual(colors("2400"), ["55;90;132"])
+                keywords, functions = colors("fn", 38), colors("dispatch", 38)
+                self.assertEqual((len(keywords), len(functions)), (2, 2))
+                self.assertNotEqual(keywords, functions)
+
+    def test_sbs_change_navigation_and_palette(self):
+        path = self.main / "settings.lua"
+        path.write_text('local n = 1\n\t-- 设置\nreturn n\n')
+        self.git("add", path)
+        self.commit(self.main, "settings")
+        path.write_text('local n = 2\n\t-- 设置\nprint(n)\nreturn n\n')
+        bid = self.open_diff()["block_ids"][0]
+        self.wait_info(bid, lambda d: d["effective_layout"] == "sbs", size=(153, 24))
+        self.send_keys(bid, "b")
+        initial = self.wait_capture(bid, lambda s: "1 / 2" in s)
+        self.assertEqual(initial.count("-- 设置"), 2)
+        self.assertIn("»", initial)
+        self.assertEqual(self.diff_info(bid)["hunk_count"], 1)
+        self.send_keys(bid, "]")
+        self.wait_capture(bid, lambda s: "2 / 2" in s)
+        self.assertEqual(self.diff_info(bid)["diff_cursor"], 3)
+        self.send_keys(bid, "c", "[")
+        self.wait_capture(bid, lambda s: "1 / 2" in s)
+        light = self.capture(bid, fmt="vt")
+        self.assertIn("48;2;217;228;247", light)
+        self.assertIn("48;2;216;233;228", light)
+        self.send_keys(bid, "c", "[")
+        self.wait_capture(bid, lambda s: "2 / 2" in s)
+        self.assertIn("48;2;33;54;81", self.capture(bid, fmt="vt"))
+        self.send_keys(bid, "v", "v")
+        self.wait_info(bid, lambda d: d["effective_layout"] == "unified", render=False)
+        unified = self.capture(bid)
+        self.assertIn("local n = 1", unified)
+        self.assertIn("local n = 2", unified)
+        self.assertIn("print(n)", unified)
+        self.assertNotIn("»", unified)
+
+    def test_sbs_expanded_gutter_width_and_binary_notice(self):
+        path = self.main / "lines.lua"
+        tail = "".join(f"-- row {i}\n" for i in range(2, 1004))
+        path.write_text("local value = 0\n" + tail)
+        self.git("add", "lines.lua")
+        self.commit(self.main, "long tail")
+        path.write_text("local value = 1\n" + tail)
+        (self.main / "image.dat").write_bytes(b"\x00\x01")
+        bid = self.open_diff()["block_ids"][0]
+        self.wait_info(bid, lambda d: d["effective_layout"] == "sbs", size=(140, 18))
+        self.send_keys(bid, "b", "z", "shift+g")
+        screen = self.wait_capture(bid, lambda s: "-- row 1003" in s)
+        last = next(row for row in screen.splitlines() if "-- row 1003" in row)
+        self.assertRegex(last, r"-- row 1003\s+▎\s+1003\s+1003\s+▎\s+-- row 1003")
+        self.send_keys(bid, "n")
+        binary = self.wait_capture(bid, lambda s: "binary file" in s)
+        self.assertEqual(binary.count("binary file"), 1)
+
+    def test_sbs_navigation_past_large_insertion_to_fold(self):
+        path = self.main / "items.lua"
+        lines = [f"local item_{i} = {i}\n" for i in range(1, 11)]
+        path.write_text("".join(lines))
+        self.git("add", path)
+        self.commit(self.main, "seed items")
+        inserted = [f"-- inserted {i}\n" for i in range(1, 49)]
+        path.write_text("".join(lines[:1] + inserted + lines[1:]))
+
+        diff_bid = self.open_diff()["block_ids"][0]
+        self.wait_info(diff_bid, lambda d: d.get("effective_layout") == "sbs", size=(164, 20))
+        self.send_keys(diff_bid, "b", "shift+g")
+        self.wait_info(diff_bid, lambda d: d["diff_cursor"] == d["view_row_count"], render=False)
+        screen = self.wait_capture(diff_bid, lambda s: "inserted 48" in s and "unchanged lines" in s)
+        # The short pane stays visible when the other pane scrolls to the trailing fold.
+        self.assertEqual(screen.count("item_1 = 1"), 1)
+        self.assertEqual(screen.count("item_2 = 2"), 2)
+        self.send_keys(diff_bid, "enter", "shift+g")
+        self.wait_info(diff_bid, lambda d: d["expanded_fold_count"] == 1, render=False)
+        expanded = self.wait_capture(diff_bid, lambda s: s.count("item_10 = 10") == 2)
+        self.assertNotIn("unchanged lines", expanded)
+        self.send_keys(diff_bid, "g")
+        self.wait_capture(diff_bid, lambda s: s.count("item_1 = 1") == 2 and "inserted 1" in s)
+
+    def test_layout_toggle_and_auto_fallback(self):
+        (self.main / "tracked").write_text("fixture\nnew line here\n")
+        diff_bid = self.open_diff()["block_ids"][0]
+        # Narrow pane (80 cols) -> right_w < 100 -> auto falls back to unified.
+        narrow = self.wait_info(diff_bid, lambda d: d.get("last_width") == 80, size=(80, 24))
+        self.assertEqual(narrow["layout_pref"], "auto")
+        self.assertLess(narrow["last_right_w"], 100)
+        self.assertEqual(narrow["effective_layout"], "unified")
+
+        # Wide pane (164 cols) -> right_w >= 100 -> auto switches to side-by-side.
+        self.diff_resize(diff_bid, 164, 32)
+        wide = self.wait_info(diff_bid, lambda d: d.get("last_width") == 164, render=False)
+        self.assertGreaterEqual(wide["last_right_w"], 100)
+        self.assertEqual(wide["effective_layout"], "sbs")
+        wide_screen = self.wait_capture(diff_bid, lambda s: "auto·sbs" in s)
+        self.assertIn("│", wide_screen)
+
+        # Back to narrow pane -> auto falls back to unified again.
+        self.diff_resize(diff_bid, 80, 24)
+        narrow2 = self.wait_info(diff_bid, lambda d: d.get("last_width") == 80 and d.get("effective_layout") == "unified", render=False)
+        self.assertEqual(narrow2["effective_layout"], "unified")
+
+        # Cycle manual layout overrides: auto -> sbs -> unified -> auto.
+        self.send_keys(diff_bid, "v")
+        sbs = self.wait_info(diff_bid, lambda d: d.get("layout_pref") == "sbs" and d.get("effective_layout") == "sbs", render=False)
+        self.assertEqual(sbs["effective_layout"], "sbs")
+        sbs_screen = self.wait_capture(diff_bid, lambda s: "sbs" in s)
+        self.assertIn("│", sbs_screen)
+
+        self.send_keys(diff_bid, "v")
+        uni = self.wait_info(diff_bid, lambda d: d.get("layout_pref") == "unified" and d.get("effective_layout") == "unified", render=False)
+        self.assertEqual(uni["effective_layout"], "unified")
+
+        self.send_keys(diff_bid, "v")
+        auto_back = self.wait_info(diff_bid, lambda d: d.get("layout_pref") == "auto" and d.get("effective_layout") == "unified", render=False)
+        self.assertEqual(auto_back["layout_pref"], "auto")
+
+    def test_close_reopen_and_config_reload(self):
+        (self.main / "tracked").write_text("fixture\nreload test\n")
+        diff_bid = self.open_diff()["block_ids"][0]
+        self.wait_info(diff_bid, lambda d: d.get("file_count") == 1)
+
+        # Close via q key (send press only; release can race self:close() and hit 404).
+        self.rex("block", "send-key", "-s", self.sid, "-b", diff_bid, "--action", "press", "q", raw=True)
+
+        def closed():
+            snap = self.snapshot()
+            ids = [b["block_id"] for w in snap["windows"] for layer in w.get("layers", []) for b in layer.get("blocks", [])]
+            return diff_bid not in ids
+        self.wait(closed)
+
+        # Reopen cleanly.
+        reopened = self.open_diff()
+        self.assertFalse(reopened.get("reused"))
+        new_bid = reopened["block_ids"][0]
+        self.assertNotEqual(new_bid, diff_bid)
+        self.wait_info(new_bid, lambda d: d.get("file_count") == 1)
+
+        # Config reload succeeds cleanly with zero diagnostics.
+        reloaded = self.rex("config", "reload")
+        self.assertFalse(reloaded.get("diagnostics"), reloaded)
+        self.wait_for_diff_plugin()
+        after = self.diff_refresh(new_bid)
+        self.assertIsNone(after.get("error"))
+        self.log.flush()
+        self.log.seek(0)
+        log_text = self.log.read()
+        self.assertNotIn("field \"output\" is not supported", log_text)
+
+    def test_merge_conflict_grouping(self):
+        (self.main / "conflict.txt").write_text("base\nend\n")
+        self.git("add", "conflict.txt", cwd=self.main)
+        self.commit(self.main, "base")
+        self.git("checkout", "-q", "-b", "side", cwd=self.main)
+        (self.main / "conflict.txt").write_text("side version\nend\n")
+        self.git("add", "conflict.txt", cwd=self.main)
+        self.commit(self.main, "side")
+        self.git("checkout", "-q", "main", cwd=self.main)
+        (self.main / "conflict.txt").write_text("main version\nend\n")
+        self.git("add", "conflict.txt", cwd=self.main)
+        self.commit(self.main, "main")
+        merge = subprocess.run(
+            ["git", "-C", self.main, "-c", "user.name=Test", "-c", "user.email=test@example.org", "merge", "side"],
+            capture_output=True, env=self.env, text=True,
+        )
+        self.assertNotEqual(merge.returncode, 0)
+        status = self.git("status", "--porcelain=v2", cwd=self.main)
+        self.assertTrue(
+            any(line.startswith("u ") and line.endswith("\tconflict.txt") or line.startswith("u ") and " conflict.txt" in line for line in status.splitlines()),
+            f"Expected real unmerged entry in porcelain=v2 status:\n{status}",
+        )
+
+        diff_bid = self.open_diff()["block_ids"][0]
+        info = self.wait_info(diff_bid, lambda d: d.get("file_count") >= 1 and d.get("last_width", 0) > 0)
+        self.assertEqual(info["selected_path"], "conflict.txt")
+        self.assertIsNone(info.get("error"))
+        screen = self.wait_capture(diff_bid, lambda s: "Conflicts" in s and "Ours" in s)
+        self.assertIn("Conflicts", screen)
+        self.assertIn("conflict.txt", screen)
+        self.assertIn("Ours", screen)
+        self.assertIn("main version", screen)
+        self.assertIn("side version", screen)
+        # In unified mode, shared line 2 `end` must carry old line number 2 (not shifted to 1).
+        end_lines = [line for line in screen.splitlines() if line.rstrip().endswith("end")]
+        self.assertTrue(end_lines, f"Missing shared 'end' line:\n{screen}")
+        self.assertRegex(end_lines[0], r"│\s*2│\s*\d+\s+end", msg=f"Bad line number for 'end':\n{screen}")
+        # Verify sidebar stats match rendered conflict diff (+4 -0 for the 4 conflict-marker/theirs lines).
+        self.assertRegex(screen, r"\+4\b", msg=f"Expected matching conflict add stat:\n{screen}")
+
+    def test_rename_rename_conflict_au_ua_dd(self):
+        self.git("checkout", "-q", "-b", "side", cwd=self.main)
+        self.git("mv", "tracked", "b-theirs", cwd=self.main)
+        self.commit(self.main, "rename to b-theirs")
+        self.git("checkout", "-q", "main", cwd=self.main)
+        self.git("mv", "tracked", "a-ours", cwd=self.main)
+        self.commit(self.main, "rename to a-ours")
+        merge = subprocess.run(
+            ["git", "-C", self.main, "-c", "user.name=Test", "-c", "user.email=test@example.org", "merge", "side"],
+            capture_output=True, env=self.env, text=True,
+        )
+        self.assertNotEqual(merge.returncode, 0)
+        short = self.git("status", "--short", cwd=self.main)
+        self.assertIn("AU a-ours", short)
+        self.assertIn("UA b-theirs", short)
+        self.assertIn("DD tracked", short)
+
+        diff_bid = self.open_diff()["block_ids"][0]
+        self.wait_info(diff_bid, lambda d: d.get("file_count") == 3 and d.get("last_width", 0) > 0)
+
+        self.select_file(diff_bid, "a-ours")
+        ours_screen = self.wait_capture(diff_bid, lambda s: "a-ours" in s and "Ours" in s)
+        self.assertIn("Ours", ours_screen)
+        self.assertNotIn("Theirs", ours_screen)
+
+        self.select_file(diff_bid, "b-theirs")
+        theirs_screen = self.wait_capture(diff_bid, lambda s: "b-theirs" in s and "Theirs" in s)
+        self.assertIn("Theirs", theirs_screen)
+
+        self.select_file(diff_bid, "tracked")
+        dd_screen = self.wait_capture(diff_bid, lambda s: "deleted" in s.lower() or "both" in s.lower())
+        self.assertIn("deleted", dd_screen.lower())
+        self.assertIn("both", dd_screen.lower())
+
+    def test_many_untracked_files_perf(self):
+        many = self.main / "untracked_many"
+        many.mkdir()
+        for i in range(1750):
+            (many / f"u_{i:04d}.txt").write_text(f"line {i}\n")
+
+        t0 = time.monotonic()
+        diff_bid = self.open_diff()["block_ids"][0]
+        info = self.wait_info(diff_bid, lambda d: d.get("file_count") == 1750 and d.get("last_width", 0) > 0, timeout=15)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self.assertIsNone(info.get("error"))
+        self.assertGreaterEqual(info["refresh_count"], 1)
+        screen = self.capture(diff_bid)
+        self.assertNotIn("deadline exceeded", screen.lower())
+        self.assertNotIn("watchdog", screen.lower())
+        print(f"\n[perf] open_1750_untracked_single_dir={elapsed_ms:.1f}ms", flush=True)
+
+    def test_file_list_truncation_2001_files(self):
+        many = self.main / "untracked_2001"
+        many.mkdir()
+        for i in range(2001):
+            (many / f"u_{i:04d}.txt").write_text(f"line {i}\n")
+        porcelain_lines = [ln for ln in self.git("status", "--porcelain", "--untracked-files=all", cwd=self.main).splitlines() if ln]
+        self.assertEqual(len(porcelain_lines), 2001)
+
+        t0 = time.monotonic()
+        diff_bid = self.open_diff()["block_ids"][0]
+        info = self.wait_info(
+            diff_bid,
+            lambda d: d.get("file_count") == 2000 and d.get("last_width", 0) > 0,
+            timeout=15,
+        )
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self.assertIsNone(info.get("error"))
+        self.assertIs(info.get("list_truncated"), True)
+        self.assertIs(info.get("diff_truncated"), False)
+        self.assertIs(info.get("truncated"), True)
+        grp_screen = self.wait_capture(diff_bid, lambda s: "truncat" in s.lower() and "2000" in s)
+        self.assertIn("2000", grp_screen)
+
+        # Esc must not dismiss the persistent truncation indicator.
+        self.send_keys(diff_bid, "esc")
+        time.sleep(0.05)
+        after_esc = self.diff_info(diff_bid)
+        self.assertIs(after_esc.get("list_truncated"), True)
+        esc_screen = self.capture(diff_bid)
+        self.assertIn("truncat", esc_screen.lower())
+        self.assertIn("2000", esc_screen)
+
+        # Combined mode keeps the notice; hiding the sidebar keeps the header indicator.
+        self.send_keys(diff_bid, "m")
+        comb = self.wait_info(diff_bid, lambda d: d.get("scope") == "combined", render=False)
+        self.assertEqual(comb["file_count"], 2000)
+        self.assertIs(comb.get("list_truncated"), True)
+        self.assertIs(comb.get("diff_truncated"), False)
+        self.assertIs(comb.get("truncated"), True)
+        comb_screen = self.wait_capture(diff_bid, lambda s: "truncat" in s.lower() and "2000" in s)
+        self.assertIn("2000", comb_screen)
+
+        self.send_keys(diff_bid, "b")
+        self.wait_info(diff_bid, lambda d: d.get("show_sidebar") is False, render=False)
+        hidden_screen = self.capture(diff_bid)
+        first_line = hidden_screen.splitlines()[0].lower()
+        self.assertIn("truncat", first_line, f"Header missing truncation tag with sidebar hidden:\n{hidden_screen}")
+        self.assertIn("2000", first_line)
+
+        # Resize narrow (50x19 -> sidebar auto-hides): header must remain non-blank and show truncation badge.
+        self.send_keys(diff_bid, "b")
+        self.wait_info(diff_bid, lambda d: d.get("show_sidebar") is True, render=False)
+        self.send_keys(diff_bid, "m")
+        self.wait_info(diff_bid, lambda d: d.get("scope") == "grouped", render=False)
+        self.diff_resize(diff_bid, 50, 19)
+        self.wait_info(diff_bid, lambda d: d.get("last_width") == 50 and d.get("last_height") == 19, render=False)
+        for key in (None, "j", "m", "esc", "r"):
+            if key == "r":
+                prev_ref = self.diff_info(diff_bid)["refresh_count"]
+                self.send_keys(diff_bid, key)
+                self.wait_info(diff_bid, lambda d: d.get("refresh_count", 0) > prev_ref, render=False, timeout=15)
+            elif key is not None:
+                self.send_keys(diff_bid, key)
+                time.sleep(0.05)
+            narrow_hdr = self.capture(diff_bid).splitlines()[0]
+            self.assertTrue(narrow_hdr.strip(), f"Header blank at 50x19 after key={key!r}")
+            self.assertIn("2000+", narrow_hdr, f"Missing truncation badge at 50x19 after key={key!r}: {narrow_hdr!r}")
+            self.assertIs(self.diff_info(diff_bid).get("list_truncated"), True)
+
+        # Trim below cap (1,999 files) and refresh at 50x19 -> truncation clears cleanly.
+        (many / "u_2000.txt").unlink()
+        (many / "u_1999.txt").unlink()
+        before_ref = self.diff_info(diff_bid)["refresh_count"]
+        self.send_keys(diff_bid, "r")
+        cleared = self.wait_info(
+            diff_bid,
+            lambda d: d.get("refresh_count", 0) > before_ref and d.get("file_count") == 1999,
+            render=False,
+            timeout=15,
+        )
+        self.assertIs(cleared.get("list_truncated"), False)
+        self.assertIs(cleared.get("diff_truncated"), False)
+        self.assertIs(cleared.get("truncated"), False)
+        cleared_narrow = self.capture(diff_bid)
+        self.assertNotIn("2000+", cleared_narrow.splitlines()[0], f"Stale narrow truncation badge:\n{cleared_narrow}")
+        self.assertNotIn("truncat", cleared_narrow.lower(), f"Stale truncation notice:\n{cleared_narrow}")
+
+        # Verify wide view (120x32) with sidebar visible also has no stale truncation banner.
+        self.diff_resize(diff_bid, 120, 32)
+        self.wait_info(diff_bid, lambda d: d.get("last_width") == 120, render=False)
+        cleared_screen = self.capture(diff_bid)
+        self.assertNotIn("truncat", cleared_screen.lower(), f"Stale truncation notice:\n{cleared_screen}")
+        print(f"\n[perf] open_2001_untracked_truncated={elapsed_ms:.1f}ms", flush=True)
+
+    def test_symlinks_never_followed(self):
+        ext_sentinel = "REXUE_OUTSIDE_SECRET_9f8e7d"
+        outside = self.home / "outside_secret.txt"
+        outside.write_text("\n".join(f"{ext_sentinel}_{i}" for i in range(7)) + "\n")
+        (self.main / "ext_link").symlink_to(outside)
+
+        inrepo_sentinel = "REXUE_INREPO_TARGET_4a5b6c"
+        (self.main / "tracked").write_text(inrepo_sentinel + "\n")
+        self.git("add", "tracked", cwd=self.main)
+        self.commit(self.main, "tracked sentinel")
+        (self.main / "int_link").symlink_to("tracked")
+
+        (self.main / "link_broken").symlink_to(self.home / "does_not_exist_target")
+
+        (self.main / "link_tracked").symlink_to("tracked")
+        self.git("add", "link_tracked", cwd=self.main)
+        self.commit(self.main, "add tracked symlink")
+        (self.main / "link_tracked").unlink()
+        (self.main / "link_tracked").symlink_to(outside)
+
+        diff_bid = self.open_diff()["block_ids"][0]
+        self.wait_info(diff_bid, lambda d: d.get("file_count") == 4 and d.get("last_width", 0) > 0)
+
+        # Neither Grouped nor Combined may display +7 stats for ext_link or +1 for int_link.
+        for scope in ("grouped", "combined"):
+            if scope == "combined":
+                self.send_keys(diff_bid, "m")
+                self.wait_info(diff_bid, lambda d: d.get("scope") == "combined", render=False)
+            screen = self.capture(diff_bid)
+            ext_rows = [line for line in screen.splitlines() if "ext_link" in line and ("??" in line or "A " in line)]
+            self.assertTrue(ext_rows, f"Missing ext_link row in {scope}:\n{screen}")
+            self.assertNotIn("+7", ext_rows[0], f"ext_link leaked target stats in {scope}:\n{ext_rows[0]}")
+            int_rows = [line for line in screen.splitlines() if "int_link" in line and ("??" in line or "A " in line)]
+            self.assertTrue(int_rows, f"Missing int_link row in {scope}:\n{screen}")
+            self.assertNotIn("+1", int_rows[0], f"int_link leaked target stats in {scope}:\n{int_rows[0]}")
+
+        # Return to grouped, grow external target to 11 lines, refresh -> still no +11 stat.
+        self.send_keys(diff_bid, "m")
+        self.wait_info(diff_bid, lambda d: d.get("scope") == "grouped", render=False)
+        outside.write_text("\n".join(f"{ext_sentinel}_{i}" for i in range(11)) + "\n")
+        before_ref = self.diff_info(diff_bid)["refresh_count"]
+        self.send_keys(diff_bid, "r")
+        self.wait_info(diff_bid, lambda d: d.get("refresh_count", 0) > before_ref, render=False)
+        ref_screen = self.capture(diff_bid)
+        ext_rows = [line for line in ref_screen.splitlines() if "ext_link" in line and "??" in line]
+        self.assertTrue(ext_rows, ref_screen)
+        self.assertNotIn("+11", ext_rows[0], f"ext_link leaked updated target stats:\n{ext_rows[0]}")
+
+        # Inspect every symlink preview (including pressing z to expand folds).
+        for name in ("ext_link", "int_link", "link_broken", "link_tracked"):
+            self.select_file(diff_bid, name)
+            self.send_keys(diff_bid, "z")
+            time.sleep(0.05)
+            screen = self.capture(diff_bid)
+            self.assertNotIn(ext_sentinel, screen, f"External secret leaked via {name}:\n{screen}")
+            if name == "int_link":
+                self.assertNotIn(inrepo_sentinel, screen, f"In-repo target leaked via int_link:\n{screen}")
+                self.assertIn("symlink", screen.lower(), f"Expected symlink notice for int_link:\n{screen}")
+            elif name == "ext_link":
+                self.assertIn("symlink", screen.lower(), f"Expected symlink notice for ext_link:\n{screen}")
+            elif name == "link_broken":
+                self.assertIn("symlink", screen.lower(), f"Expected symlink notice for link_broken:\n{screen}")
+                self.assertIn("broken", screen.lower(), f"Expected broken symlink notice:\n{screen}")
+            else:
+                # Tracked symlink diff shows literal link target path change, never target file contents.
+                self.assertIn("outside_secret.txt", screen, f"Expected tracked symlink target path:\n{screen}")
+
+    def test_literal_pathspecs_and_colon_filename(self):
+        (self.main / "a[1].txt").write_text("bracket-old\n")
+        (self.main / "a1.txt").write_text("plain-old\n")
+        (self.main / "foo:bar.txt").write_text("colon-old\n")
+        self.git("add", "a[1].txt", "a1.txt", "foo:bar.txt", cwd=self.main)
+        self.commit(self.main, "pathspec files")
+
+        (self.main / "a[1].txt").write_text("bracket-new\n")
+        (self.main / "a1.txt").write_text("plain-new\n")
+        (self.main / "foo:bar.txt").write_text("colon-new\n")
+
+        diff_bid = self.open_diff()["block_ids"][0]
+        self.wait_info(diff_bid, lambda d: d.get("file_count") == 3 and d.get("last_width", 0) > 0)
+
+        self.select_file(diff_bid, "a[1].txt")
+        bracket_screen = self.wait_capture(diff_bid, lambda s: "bracket-new" in s)
+        self.assertIn("bracket-old", bracket_screen)
+        self.assertNotIn("plain-old", bracket_screen)
+        self.assertNotIn("plain-new", bracket_screen)
+
+        self.select_file(diff_bid, "foo:bar.txt")
+        colon_screen = self.wait_capture(diff_bid, lambda s: "colon-new" in s)
+        self.assertIn("colon-old", colon_screen)
+
+    def test_head_filename_and_removed_repo_error(self):
+        (self.main / "HEAD").write_text("root HEAD file old\n")
+        self.git("add", "HEAD", cwd=self.main)
+        self.commit(self.main, "add root HEAD file")
+        (self.main / "HEAD").write_text("root HEAD file new\n")
+        (self.main / "tracked").write_text("fixture\nalso changed\n")
+
+        diff_bid = self.open_diff()["block_ids"][0]
+        self.wait_info(diff_bid, lambda d: d.get("file_count") == 2 and d.get("last_width", 0) > 0)
+
+        # Combined mode must disambiguate HEAD revision from root file named HEAD.
+        self.send_keys(diff_bid, "m")
+        comb = self.wait_info(diff_bid, lambda d: d.get("scope") == "combined", render=False)
+        self.assertIsNone(comb.get("error"))
+        self.assertEqual(comb["file_count"], 2)
+
+        # Verify Esc clears transient status_msg when healthy.
+        self.send_keys(diff_bid, "r")
+        self.wait_capture(diff_bid, lambda s: "Refreshed" in s)
+        self.send_keys(diff_bid, "esc")
+        self.wait_capture(diff_bid, lambda s: "Refreshed" not in s)
+
+        # Remove/move the repo directory and refresh -> explicit error, not "Working tree is clean".
+        moved = self.home / "projects/app-gone"
+        self.main.rename(moved)
+        self.send_keys(diff_bid, "r")
+        err_info = self.wait_info(diff_bid, lambda d: bool(d.get("error")), render=False)
+        self.assertTrue(err_info["error"])
+        err_screen = self.wait_capture(diff_bid, lambda s: "Working tree is clean" not in s)
+        self.assertNotIn("Working tree is clean", err_screen)
+        self.assertNotIn("No changes", err_screen)
+
+        # Pressing Esc while repo_data is nil must preserve the load error (not revert to "clean").
+        self.send_keys(diff_bid, "esc")
+        time.sleep(0.05)
+        after_esc = self.diff_info(diff_bid)
+        self.assertTrue(after_esc.get("error"), f"Expected error to persist after Esc: {after_esc}")
+        after_esc_screen = self.capture(diff_bid)
+        self.assertNotIn("Working tree is clean", after_esc_screen)
+        self.assertNotIn("No changes", after_esc_screen)
+
+    def test_selection_header_body_consistency_on_tree_toggle(self):
+        (self.main / "a").write_text("staged a\n")
+        self.git("add", "a", cwd=self.main)
+        (self.main / "b").write_text("unstaged b\n")
+
+        diff_bid = self.open_diff()["block_ids"][0]
+        start = self.wait_info(diff_bid, lambda d: d.get("file_count") == 2 and d.get("last_width", 0) > 0)
+        self.assertEqual(start["selected_path"], "a")
+
+        # k -> Staged Changes group header, left -> collapse it, t -> toggle flat mode.
+        self.send_keys(diff_bid, "k")
+        time.sleep(0.05)
+        self.send_keys(diff_bid, "left")
+        time.sleep(0.05)
+        self.send_keys(diff_bid, "t")
+        after = self.wait_info(diff_bid, lambda d: d.get("flat") is True, render=False)
+        screen = self.capture(diff_bid)
+        sel_path = after["selected_path"]
+        sel_key = after["selected_key"]
+        self.assertTrue(sel_path and sel_key and sel_key.endswith(":" + sel_path), f"Desynced info: {after}")
+        first_line = screen.splitlines()[0]
+        self.assertIn(sel_path, first_line, f"Header does not match selected_path={sel_path}:\n{screen}")
+        # Verify diff body corresponds to the selected file.
+        if sel_path == "a":
+            self.assertIn("staged a", screen)
+        else:
+            self.assertIn("unstaged b", screen)
+
+    def test_no_newline_at_eof_indicator(self):
+        (self.main / "eof.txt").write_text("hello\n")
+        self.git("add", "eof.txt", cwd=self.main)
+        self.commit(self.main, "with trailing newline")
+        (self.main / "eof.txt").write_text("hello")  # remove trailing newline only
+
+        diff_bid = self.open_diff()["block_ids"][0]
+        self.wait_info(diff_bid, lambda d: d.get("selected_path") == "eof.txt" and d.get("last_width", 0) > 0)
+        uni_screen = self.wait_capture(diff_bid, lambda s: "No newline at end of file" in s)
+        self.assertIn("No newline at end of file", uni_screen)
+
+        # Verify in side-by-side mode too (right side shows the indicator).
+        self.diff_resize(diff_bid, 164, 32)
+        self.wait_info(diff_bid, lambda d: d.get("effective_layout") == "sbs", render=False)
+        sbs_screen = self.wait_capture(diff_bid, lambda s: "auto·sbs" in s and "No newline at end of file" in s)
+        meta_lines = [line for line in sbs_screen.splitlines() if "No newline at end of file" in line]
+        self.assertTrue(meta_lines, sbs_screen)
+        self.assertIn("│", meta_lines[0])
+        left_part, right_part = meta_lines[0].split("│", 1)
+        self.assertNotIn("No newline at end of file", left_part)
+        self.assertIn("No newline at end of file", right_part)
+
+    def test_staged_folds_and_word_diff_highlight(self):
+        lines = [f"local item_{i} = {i}" for i in range(1, 22)]
+        lines[8] = 'local greeting = "hello world"'
+        (self.main / "staged_folds.lua").write_text("\n".join(lines) + "\n")
+        self.git("add", "staged_folds.lua", cwd=self.main)
+        self.commit(self.main, "seed 21 lines")
+
+        changed = list(lines)
+        changed[8] = 'local greeting = "hello rexue"'
+        (self.main / "staged_folds.lua").write_text("\n".join(changed) + "\n")
+        self.git("add", "staged_folds.lua", cwd=self.main)
+
+        diff_bid = self.open_diff()["block_ids"][0]
+        info = self.wait_info(diff_bid, lambda d: d.get("selected_path") == "staged_folds.lua" and d.get("last_width", 0) > 0)
+        self.assertEqual(info["effective_layout"], "unified")
+
+        screen = self.wait_capture(diff_bid, lambda s: "6 unchanged lines" in s and "10 unchanged lines" in s)
+        self.assertIn("6 unchanged lines", screen)
+        self.assertIn("10 unchanged lines", screen)
+
+        # Verify intra-line word-diff highlight spans actually rendered (dark palette: add_hl=#236432, del_hl=#78262b).
+        vt = self.capture(diff_bid, fmt="vt")
+        self.assertIn("48;2;35;100;50", vt, f"Missing add_hl word-diff bg in VT capture")
+        self.assertIn("48;2;120;38;43", vt, f"Missing del_hl word-diff bg in VT capture")
+
+        # Expand all folds -> both leading and trailing folds expand (22 rows in unified, 21 in SBS).
+        self.send_keys(diff_bid, "tab")
+        self.wait_info(diff_bid, lambda d: d.get("focus") == "diff", render=False)
+        self.send_keys(diff_bid, "z")
+        expanded = self.wait_info(diff_bid, lambda d: d.get("expanded_fold_count") == 2, render=False)
+        self.assertEqual(expanded["view_row_count"], 22)
+        exp_screen = self.wait_capture(diff_bid, lambda s: "item_1 = 1" in s and "item_21 = 21" in s)
+        self.assertIn("item_1 = 1", exp_screen)
+        self.assertIn("item_21 = 21", exp_screen)
+
+        # Switch to SBS -> 21 aligned rows.
+        self.diff_resize(diff_bid, 164, 32)
+        sbs = self.wait_info(diff_bid, lambda d: d.get("effective_layout") == "sbs", render=False)
+        self.assertEqual(sbs["view_row_count"], 21)
+
+    def test_narrow_auto_hide_focus_and_idempotent_expand(self):
+        (self.main / "a.txt").write_text("old a\n")
+        (self.main / "b.txt").write_text("old b\n")
+        self.git("add", "a.txt", "b.txt", cwd=self.main)
+        self.commit(self.main, "two files")
+        (self.main / "a.txt").write_text("new a\n")
+        (self.main / "b.txt").write_text("new b\n")
+
+        diff_bid = self.open_diff()["block_ids"][0]
+        self.wait_info(diff_bid, lambda d: d.get("file_count") == 2 and d.get("last_width", 0) > 0)
+
+        # Pressing right on an already-expanded group header must stay expanded (idempotent).
+        self.send_keys(diff_bid, "g")
+        time.sleep(0.05)
+        rows_before = self.diff_info(diff_bid)["tree_row_count"]
+        self.send_keys(diff_bid, "right")
+        time.sleep(0.05)
+        self.assertEqual(self.diff_info(diff_bid)["tree_row_count"], rows_before)
+
+        # Narrow width (50x24) auto-hides sidebar and forces focus to diff.
+        self.diff_resize(diff_bid, 50, 24)
+        narrow = self.wait_info(diff_bid, lambda d: d.get("last_width") == 50 and d.get("focus") == "diff", render=False)
+        selected_before = narrow["selected_path"]
+        self.send_keys(diff_bid, "j")
+        time.sleep(0.05)
+        self.assertEqual(self.diff_info(diff_bid)["selected_path"], selected_before)
+        self.send_keys(diff_bid, "tab")
+        time.sleep(0.05)
+        self.assertEqual(self.diff_info(diff_bid)["focus"], "diff")
+
+    def test_minimal_install_without_diff(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            minimal = Path(td).resolve()
+            shutil.copy(ROOT / "rexue.lua", minimal)
+            shutil.copy(ROOT / "examples/rexue.toml", minimal)
+            (minimal / "init.lua").write_text(
+                'do\n'
+                '  local dir = rex.fs.script_dir()\n'
+                '  dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml")\n'
+                'end\n'
+            )
+            p = subprocess.run(
+                ["rex", "config", "check", minimal / "init.lua", "--json"],
+                capture_output=True, env=self.env, text=True, timeout=15,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            report = json.loads(p.stdout)
+            self.assertFalse(report.get("diagnostics"), report)
+            self.assertEqual({a["name"] for a in report["actions"]}, {"rexue_projects", "rexue_worktrees"})
+            self.assertFalse(report.get("plugins"), report)
+
+    def test_performance_large_repo_and_pathological_line(self):
+        # 50 changed files, one 2,000+ line diff, one 5,000-char pathological single line.
+        big_dir = self.main / "bulk"
+        big_dir.mkdir()
+        for i in range(48):
+            (big_dir / f"file_{i:02d}.lua").write_text(f"local v = {i}\nreturn v\n")
+        big_base = [f"local item_{i} = {i}" for i in range(1, 2101)]
+        (self.main / "z_large.lua").write_text("\n".join(big_base) + "\n")
+        path_old = " ".join(f"a{i}b" for i in range(1000))  # ~5,000 chars
+        (self.main / "z_pathological.lua").write_text(path_old + "\n")
+        self.git("add", ".", cwd=self.main)
+        self.commit(self.main, "bulk base")
+
+        for i in range(48):
+            (big_dir / f"file_{i:02d}.lua").write_text(f"local v = {i + 100}\nreturn v\n")
+        big_new = [f"local item_{i} = {i + 10000}" for i in range(1, 2101)]
+        (self.main / "z_large.lua").write_text("\n".join(big_new) + "\n")
+        path_new = " ".join(f"x{i}y" for i in range(1000))
+        (self.main / "z_pathological.lua").write_text(path_new + "\n")
+
+        t0 = time.monotonic()
+        diff_bid = self.open_diff()["block_ids"][0]
+        info = self.wait_info(diff_bid, lambda d: d.get("file_count") == 50 and d.get("last_width", 0) > 0, timeout=15)
+        open_ms = (time.monotonic() - t0) * 1000.0
+        self.assertIsNone(info.get("error"))
+        screen = self.capture(diff_bid)
+        self.assertNotIn("watchdog", screen.lower())
+        self.assertNotIn("panic", screen.lower())
+
+        # Cold single-key wrap-around: p -> z_pathological.lua, then p -> z_large.lua.
+        t1 = time.monotonic()
+        self.send_keys(diff_bid, "p")
+        path_info = self.wait_info(diff_bid, lambda d: d.get("selected_path") == "z_pathological.lua", render=False, timeout=15)
+        path_ms = (time.monotonic() - t1) * 1000.0
+        self.assertIsNone(path_info.get("error"))
+
+        t2 = time.monotonic()
+        self.send_keys(diff_bid, "p")
+        large_info = self.wait_info(diff_bid, lambda d: d.get("selected_path") == "z_large.lua", render=False, timeout=15)
+        large_ms = (time.monotonic() - t2) * 1000.0
+        self.assertIsNone(large_info.get("error"))
+        self.assertGreaterEqual(large_info["view_row_count"], 2000)
+
+        # Toggle to SBS on the 2,100-line diff, then switch to pathological line in SBS.
+        self.send_keys(diff_bid, "v")
+        sbs = self.wait_info(diff_bid, lambda d: d.get("effective_layout") == "sbs", render=False)
+        self.assertIsNone(sbs.get("error"))
+        self.send_keys(diff_bid, "n")
+        self.wait_info(diff_bid, lambda d: d.get("selected_path") == "z_pathological.lua", render=False)
+        final_screen = self.capture(diff_bid)
+        self.assertNotIn("watchdog", final_screen.lower())
+        self.assertNotIn("panic", final_screen.lower())
+        print(
+            f"\n[perf] open_50_files={open_ms:.1f}ms "
+            f"cold_switch_5000_char_line={path_ms:.1f}ms "
+            f"cold_switch_2100_lines={large_ms:.1f}ms ({large_info['view_row_count']} rows)",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

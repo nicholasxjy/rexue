@@ -1,8 +1,8 @@
 # Rexue
 
-Open a Git project in a new Rex session, manage its worktrees in tabs, and monitor active AI agent panes in a live side panel. Rexue adds **Projects**, **Worktrees**, and **Agents** to the Rex Command Palette.
+Open a Git project in a new Rex session, manage its worktrees in tabs, inspect repository diffs in a split pane, and monitor active AI agent panes in a live side panel. Rexue adds **Projects**, **Worktrees**, **Diff**, and **Agents** to the Rex Command Palette.
 
-Rexue runs as two Lua files (`rexue.lua` and `rexue_agents.lua`) in Rex. **Projects** and **Worktrees** need Git on the local Rex server's PATH and a Rex client with [Custom UI](https://www.superlogical.com/rex/docs/customize/custom-ui). **Agents** additionally needs Rex `1.1.0-preview.4`+ (`rex.plugin`, `rex.block_type`, and `rex.tui`). Tested on macOS with Rex Server `1.1.0-preview.4` (API revision 69), Rex for Mac `1.0.2-snapshot.2516`, and Git `2.98.0`. Older Rex builds may lack these APIs.
+Rexue runs inside Rex. **Projects** and **Worktrees** need Git on the local Rex server's PATH and a Rex client with [Custom UI](https://www.superlogical.com/rex/docs/customize/custom-ui) (tested on macOS with Rex Server 1.1.0-preview.2+, Rex for Mac 1.0.2-snapshot.2516, and Git 2.98.0). **Diff** and **Agents** use Rex's experimental `rex.plugin` / `rex.block_type` / `rex.tui` Lua block plugin API (tested on macOS with Rex Server `1.1.0-preview.4`, API revision 69). Older Rex builds may lack these APIs.
 
 ## Install
 
@@ -11,7 +11,7 @@ From this checkout, copy the modules and initial settings beside Rex's `init.lua
 ```sh
 dir="${XDG_CONFIG_HOME:-$HOME/.config}/rex"
 mkdir -p "$dir"
-cp rexue.lua rexue_agents.lua "$dir/"
+cp rexue.lua rexue_diff.lua rexue_diff_git.lua rexue_diff_sbs.lua rexue_diff_syntax.lua rexue_agents.lua "$dir/"
 cp -n examples/rexue.toml "$dir/"
 ```
 
@@ -20,12 +20,13 @@ Add the following to `init.lua` once. If the file doesn't exist, copy [examples/
 ```lua
 do
   local dir = rex.fs.script_dir()
-  dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml")
+  dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml", { diff = true, agents = true })
 end
 ```
 
-Run `rex config check` and then `rex config reload`. Open the Command Palette from the Rex tab bar and search for **Projects**, **Worktrees**, or **Agents** in the Rexue category. To find your shortcut, look for `client.palette.toggle` in `rex keymap`. The action names for custom bindings are `rexue_projects`, `rexue_worktrees`, and `rexue_agents`.
+Run `rex config check` and then `rex config reload`. Open the Command Palette from the Rex tab bar and search for **Projects**, **Worktrees**, **Diff**, or **Agents** in the Rexue category. To find your shortcut, look for `client.palette.toggle` in `rex keymap`. The action names for custom bindings are `rexue_projects`, `rexue_worktrees`, `rexue_diff`, and `rexue_agents`.
 
+If you only want **Projects** and **Worktrees**, omit `{ diff = true, agents = true }` and the plugin files. You can also enable `diff = true` or `agents = true` independently and copy only the corresponding `rexue_diff*.lua` or `rexue_agents.lua` files.
 When upgrading from the old command-line tool, remove its picker bindings and use the new settings below. The actions need no separate executable. To uninstall, remove the registration block and reload the config. Existing checkouts and branches stay in place.
 
 ## Projects
@@ -62,6 +63,28 @@ Rexue checks open tabs across local sessions before removal. If multiple tabs us
 
 If Git registered a worktree but a hook or tab creation failed, inspect the checkout and choose it in **Worktrees** to open it. If Rex refuses `session.select`, select the existing tab manually and check the client's Remote Control setting. After a timeout, check the session list and `git worktree list` before retrying. If Git removed the checkout but Rex could not verify or close its tab, the error identifies the tab to inspect.
 
+## Diff
+
+Run **Diff** from a local terminal in a Git repository, linked worktree, or subdirectory. Rexue opens a read-only `com.rexue.diff.view` pane split to the right of the invoking terminal. Invoking **Diff** again for the same checkout in the same session focuses and refreshes the existing pane instead of opening a duplicate.
+
+The Diff view is strictly read-only—it never stages, unstages, discards, or edits repository files.
+
+- **Scope (`m`)**: toggles between **Grouped** (`Conflicts`, `Staged Changes`, `Changes`, `Untracked Files` with `??` badge) and **Combined** (`HEAD` vs Working Tree, including untracked files).
+- **File list**: shows status badges (`M`, `A`, `D`, `R`, `C`, `U`, `??`), `+N`/`-M` stats (or `bin`), and collapsible group/directory headers. Press `t` to toggle **tree** vs **flat**, and `b` to show/hide the left sidebar.
+- **Diff layout (`v`)** cycles `auto` → `sbs` (side-by-side) → `unified`. In `auto`, the diff area needs 100 columns for side-by-side. Hide the sidebar with `b` to give the code more space.
+- **Side-by-side** places line numbers in the middle and lets each file flow continuously. Bands between the files connect blue replacements, green additions and red deletions. Stronger backgrounds mark changed words. The header shows the compared versions, file path, current change, and line counts as space allows.
+- Press **`c`** to switch between light and dark colors for this pane. Rexue uses the client's theme when Rex reports it and defaults to dark otherwise. Side-by-side uses simple line-based syntax highlighting for Rust, Lua, Python, JavaScript, TypeScript, Go, C-family files and JSON. Other files and lines over 1,024 bytes keep the diff coloring.
+- Rexue runs Git diff with `--unified=2 --inter-hunk-context=0` and folds **unchanged regions** into `⋯ N unchanged lines ⋯`. Press `Enter` or `Space` on a fold row to toggle it, or `z` / `f` to expand/collapse all folds.
+- **Navigation**:
+  - `Tab` switches focus between the file list and the diff pane.
+  - `j` / `k` or `↑` / `↓` moves the selection or scrolls the diff.
+  - `]` / `[` jumps between change blocks in side-by-side and between Git hunks in unified. `n` / `p` (or `}` / `{`) jumps to the next or previous file.
+  - `h` / `l` (or `←` / `→`) scrolls horizontally by 4 columns; `H` / `L` by 16 columns; `0` resets horizontal scroll.
+  - `r` refreshes repository status and the active file diff; `q` closes the diff pane.
+  - `?` toggles the compact help overlay.
+
+The file list is capped at 2,000 entries and shows a persistent truncation notice in the sidebar banner and header (`truncated(2000+)`) whenever additional files are omitted. Long lines over 1,000 bytes skip intra-line word diffing, word-diff DP matrices are capped at 16,000 cells (falling back to prefix/suffix or full-line tint), and diffs over 10,000 lines are truncated with a notice. Tabs are expanded to 4-column stops before CJK-aware display width slicing.
+
 ## Agents
 
 Run **Agents** (`rexue_agents`) to open a live dashboard (`rexue.agents.view`, registered via `rex.plugin` from `rexue_agents.lua`) tracking AI coding CLIs in the current session.
@@ -96,9 +119,11 @@ Status updates are driven by Rex events (`terminal.program_status_changed`, `ter
 
 ## Verification
 
-Run `python3 tests/acceptance.py` on macOS with Rex, Git and Python 3.10+ installed. The suite starts a private Rex server with a temporary HOME, config, socket and state directory (copying `rexue.lua`, `rexue_agents.lua`, `examples/init.lua`, `examples/rexue.toml`, and `tests/driver.lua`). It exercises real Git repositories, real Rex sessions/tabs/splits, the **Agents** block plugin (`rexue.agents.view`), fake PTY CLI fixtures (all 6 CLIs, child-subprocess survival, spoofed OSC 7501 rejection, urgency sorting, L1/L3 fusion, lifecycle, narrow/wide `capture`, jump/dismiss/drawer, and teardown). The test driver supplies picker answers and records client selection requests.
+Run `python3 tests/acceptance.py` on macOS with Rex, Git and Python 3.10+ installed. The suite starts a private Rex server with a temporary HOME, config, socket and state directory (copying `rexue.lua`, `rexue_diff*.lua`, `rexue_agents.lua`, `examples/init.lua`, `examples/rexue.toml`, and `tests/driver.lua`). It exercises real Git repositories, real Rex sessions, tabs, splits, Lua block plugins (**Diff** and **Agents**), terminal directories, and fake PTY CLI fixtures (all 6 CLIs, child-subprocess survival, spoofed OSC 7501 rejection, urgency sorting, L1/L3 fusion, lifecycle, narrow/wide `capture`, jump/dismiss/drawer, pixel bee indicators, and teardown). The test driver supplies picker answers and records client selection requests.
 
-For the native client check, register all three actions in a test configuration and use a disposable repository:
+For the client check, register all four actions and both plugins (`rexue_diff` and `rexue_agents`) in a test configuration and use a disposable repository containing modified, staged, deleted, renamed, untracked, binary, and CJK-named files plus multi-hunk unchanged stretches.
 
-1. **Projects & Worktrees**: Open **Projects**, select the project, then run **Worktrees → New Worktree**. Check that **← Back to Worktrees** returns without creating a branch or tab. Enter **New Worktree** again and create a checkout. Check the selected tab in the app, its working directory and `git worktree list --porcelain`. Select the checkout again to verify reuse. Delete it through **Worktrees**, verify the completion prompt, and check that the original tab and the branch remain.
-2. **Agents**: Open **Agents** in a tab and confirm it opens as a right split pane; invoke **Agents** again from another tab and confirm singleton reuse/selection. Resize between `<60` and `>=60` columns to verify single-line vs. two-line layout and immediate live redraw (`b:redraw()` flushing). Rename a tab, press `Enter` on an agent row to confirm `focus_block` switches the visible tab to the renamed tab while keeping the Agents panel open (block plugins cannot call `client.perform` directly in Rex `1.1.0-preview.4`), toggle `d` for details, dismiss a `done`/exited-`error` row with `x`, and close with `q`.
+1. Open **Projects**, select the project, then run **Worktrees → New Worktree**. Check that **← Back to Worktrees** returns without creating a branch or tab. Enter **New Worktree** again and create a checkout. Check the selected tab in the app, its working directory and `git worktree list --porcelain`. Select the checkout again to verify reuse. Delete it through **Worktrees**, verify the completion prompt, and check that the original tab and the branch remain.
+2. Run **Diff** inside the repository. Verify the pane opens as a right split with grouped sections (`Staged Changes`, `Changes`, `Untracked Files`). Toggle `m` (grouped/combined), `t` (tree/flat), `b` (sidebar), `v` (auto/sbs/unified) and `z` (expand/collapse all folds). Resize below 100 diff columns to verify auto-unified fallback. Invoke **Diff** again to verify focus and refresh reuse.
+3. In a wide side-by-side view, check a file with an insertion before a replacement. Verify continuous line numbers, a sloped band joining the offset lines, word highlights and accurate `[` / `]` navigation. Press `c` and compare both palettes, including CJK and tab alignment. The bands use terminal block characters, so their edges depend on the client's font and cell size.
+4. Open **Agents** in a tab and confirm it opens as a right split pane; invoke **Agents** again from another tab and confirm singleton reuse/selection. Resize between `<60` and `>=60` columns to verify single-line vs. two-line layout and immediate live redraw (`b:redraw()` flushing). Rename a tab, press `Enter` on an agent row to confirm `focus_block` switches the visible tab to the renamed tab while keeping the Agents panel open (block plugins cannot call `client.perform` directly in Rex `1.1.0-preview.4`), toggle `d` for details, dismiss a `done`/exited-`error` row with `x`, and close with `q`.
