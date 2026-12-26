@@ -43,17 +43,39 @@ local function quote_end(text, i, quote)
   return #text
 end
 
+-- Compact run-length token cache: maps lang -> { [text] = runs }
+-- Each run is { start_byte, end_byte, role } (only non-plain spans stored, sorted).
+local TOKEN_CACHE_MAX = 512
+local token_cache = {}
+local token_cache_count = 0
+
+function M.clear_cache()
+  token_cache = {}
+  token_cache_count = 0
+end
+
 -- Byte offsets keep a token's role intact across word boundaries and clipping.
-local function token_roles(text, lang)
-  local roles, i = {}, 1
-  while i <= #text do
+local function token_runs(text, lang)
+  local by_lang = token_cache[lang]
+  if by_lang then
+    local hit = by_lang[text]
+    if hit then return hit end
+  else
+    by_lang = {}
+    token_cache[lang] = by_lang
+  end
+
+  local runs, n = {}, 0
+  local i = 1
+  local len = #text
+  while i <= len do
     local c, pair = text:sub(i, i), text:sub(i, i + 1)
     local role, last = nil, i
     if c == lang.comment or pair == lang.comment then
-      role, last = "comment", #text
+      role, last = "comment", len
     elseif lang.comment == "//" and pair == "/*" then
       local _, close = text:find("*/", i + 2, true)
-      role, last = "comment", close or #text
+      role, last = "comment", close or len
     elseif c == "'" and lang == rust and text:match("^'[%a_]", i) and text:sub(i + 2, i + 2) ~= "'" then
       -- Skip the whole Rust lifetime so 'static isn't parsed as a keyword.
       last = text:match("^'[%w_]+()", i) - 1
@@ -82,14 +104,74 @@ local function token_roles(text, lang)
         end
       end
     else
-      last = (text:find("[%w_\"'`/#%-]", i + 1) or (#text + 1)) - 1
+      last = (text:find("[%w_\"'`/#%-]", i + 1) or (len + 1)) - 1
     end
     if role then
-      for j = i, last do roles[j] = role end
+      -- Merge adjacent runs with the same role
+      local prev = runs[n]
+      if prev and prev[3] == role and prev[2] + 1 == i then
+        prev[2] = last
+      else
+        n = n + 1
+        runs[n] = { i, last, role }
+      end
     end
     i = last + 1
   end
-  return roles
+
+  if token_cache_count >= TOKEN_CACHE_MAX then
+    token_cache = { [lang] = { [text] = runs } }
+    token_cache_count = 1
+  else
+    by_lang[text] = runs
+    token_cache_count = token_cache_count + 1
+  end
+  return runs
+end
+
+-- Single-pass byte offset finder matching slice_cols left-edge semantics exactly.
+local function utf8_next_byte(s, i, len)
+  local b1 = s:byte(i)
+  if not b1 then return len + 1, 0 end
+  if b1 < 0x80 then
+    return i + 1, (b1 < 0x20 or b1 == 0x7F) and 0 or 1
+  elseif b1 >= 0xC2 and b1 <= 0xDF and i + 1 <= len then
+    return i + 2, -1
+  elseif b1 >= 0xE0 and b1 <= 0xEF and i + 2 <= len then
+    return i + 3, -1
+  elseif b1 >= 0xF0 and b1 <= 0xF4 and i + 3 <= len then
+    return i + 4, -1
+  end
+  return i + 1, -1
+end
+
+local function skipped_byte_offset(text, start_col, width_fn, git_mod)
+  if start_col <= 0 then return 0 end
+  local col = 0
+  local i = 1
+  local len = #text
+  while i <= len do
+    local ni, w = utf8_next_byte(text, i, len)
+    if w == -1 then
+      local ch = text:sub(i, ni - 1)
+      w = width_fn and width_fn(ch) or git_mod.display_width(ch)
+    end
+    local next_col = col + w
+    if w == 0 then
+      if col > start_col then return i - 1 end
+    elseif next_col <= start_col then
+      -- completely skipped
+    elseif col < start_col and next_col > start_col then
+      -- wide glyph straddles left edge: slice_cols emits (next_col - start_col) space bytes
+      -- before continuing at byte ni, so align offset accordingly.
+      return (ni - 1) - (next_col - start_col)
+    else
+      return i - 1
+    end
+    col = next_col
+    i = ni
+  end
+  return len
 end
 
 -- Git normally passes already-expanded spans. For raw spans carry the tab
@@ -128,31 +210,58 @@ function M.paint(path, text, spans, start_col, max_cols, git_mod, style_fn)
 
   local ext = #text <= MAX_BYTES and path and path:match("%.(%w+)$")
   local lang = ext and languages[ext:lower()]
-  local roles, offset = nil, 0
+  local runs, offset, run_idx = nil, 0, 1
   if lang and #sliced > 0 then
-    roles = token_roles(text, lang)
-    if start_col > 0 or sliced[1].text:byte(1) ~= text:byte(1) then
-      -- The suffix accounts for skipped zero-width characters at the left
-      -- edge and the space used in place of a clipped wide glyph.
-      local tail = git_mod.slice_cols(text, start_col, 2 * #text, width)
-      offset = #text - #tail
+    runs = token_runs(text, lang)
+    if #runs > 0 then
+      if start_col > 0 or sliced[1].text:byte(1) ~= text:byte(1) then
+        offset = skipped_byte_offset(text, start_col, width, git_mod)
+      else
+        offset = 0
+      end
+      -- Advance run_idx to first run ending after offset
+      while run_idx <= #runs and runs[run_idx][2] <= offset do
+        run_idx = run_idx + 1
+      end
     end
   end
 
-  local out = {}
+  local out, out_n = {}, 0
+  local total_runs = runs and #runs or 0
   for _, sp in ipairs(sliced) do
-    local first, role = 1, roles and roles[offset + 1]
-    if roles then
-      for j = 2, #sp.text do
-        local next_role = roles[offset + j]
-        if next_role ~= role then
-          out[#out + 1] = style_fn(role or "plain", sp.hl)(sp.text:sub(first, j - 1))
-          first, role = j, next_role
+    local s = sp.text
+    local slen = #s
+    if total_runs == 0 or run_idx > total_runs then
+      out_n = out_n + 1
+      out[out_n] = style_fn("plain", sp.hl)(s)
+    else
+      local sp_start = offset + 1
+      local sp_end = offset + slen
+      local pos = 1
+      while run_idx <= total_runs do
+        local r = runs[run_idx]
+        local rs, re, role = r[1], r[2], r[3]
+        if rs > sp_end then break end
+        if re >= sp_start then
+          local ov_s = rs > sp_start and (rs - offset) or 1
+          local ov_e = re < sp_end and (re - offset) or slen
+          if ov_s > pos then
+            out_n = out_n + 1
+            out[out_n] = style_fn("plain", sp.hl)(s:sub(pos, ov_s - 1))
+          end
+          out_n = out_n + 1
+          out[out_n] = style_fn(role, sp.hl)(s:sub(ov_s, ov_e))
+          pos = ov_e + 1
+          if re >= sp_end then break end
         end
+        run_idx = run_idx + 1
+      end
+      if pos <= slen then
+        out_n = out_n + 1
+        out[out_n] = style_fn("plain", sp.hl)(s:sub(pos))
       end
     end
-    out[#out + 1] = style_fn(role or "plain", sp.hl)(sp.text:sub(first))
-    offset = offset + #sp.text
+    offset = offset + slen
   end
   return out, used
 end

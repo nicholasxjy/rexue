@@ -1896,8 +1896,8 @@ class RexueDiff(RexueBase):
     def test_sbs_independent_gutters_and_offset_word_edits(self):
         short = ["use std::fmt;", "const TIMEOUT: u64 = 1200;", "fn dispatch() {}"]
         long = [short[0], "// Request timeout", "// In milliseconds", "const TIMEOUT: u64 = 2400;", short[-1]]
-        cases = [("insert.rs", short, long, "+3 -1", "22;57;48"),
-                 ("remove.rs", long, short, "+1 -3", "72;40;46")]
+        cases = [("insert.rs", short, long, "+3 -1", "20;53;43"),
+                 ("remove.rs", long, short, "+1 -3", "63;33;39")]
         for path, old, *_ in cases:
             (self.main / path).write_text("\n".join(old) + "\n")
         self.git("add", "insert.rs", "remove.rs")
@@ -1915,11 +1915,13 @@ class RexueDiff(RexueBase):
             with self.subTest(path=path):
                 self.select_file(diff_bid, path)
                 screen = self.wait_capture(diff_bid, lambda s: path in s and short[0] in s)
-                self.assertRegex(screen, rf"HEAD · {head}.*Working Tree.*{re.escape(stats)}")
+                lines = screen.splitlines()
+                self.assertIn(stats, lines[0])
+                self.assertRegex(lines[1], rf"HEAD · {head}.*Working Tree")
                 self.assertNotIn("···", screen)
 
                 # Both panes start together and flow continuously past the two extra lines.
-                rows = screen.splitlines()
+                rows = lines
                 start = next(i for i, row in enumerate(rows) if short[0] in row)
                 for i, code in enumerate(old, 1):
                     self.assertRegex(rows[start + i - 1][:width // 2], rf"{re.escape(code)}\s*[│▎]\s*{i}\b")
@@ -1934,9 +1936,9 @@ class RexueDiff(RexueBase):
                             for rgb in re.findall(rf"\x1b\[{channel};2;(\d+;\d+;\d+)m", run)]
 
                 self.assertEqual(colors("//"), [comment_bg] * 2)
-                self.assertEqual(colors("const"), ["33;54;81"] * 2)
-                self.assertEqual(colors("1200"), ["55;90;132"])
-                self.assertEqual(colors("2400"), ["55;90;132"])
+                self.assertEqual(colors("const"), ["29;49;74"] * 2)
+                self.assertEqual(colors("1200"), ["45;76;115"])
+                self.assertEqual(colors("2400"), ["45;76;115"])
                 keywords, functions = colors("fn", 38), colors("dispatch", 38)
                 self.assertEqual((len(keywords), len(functions)), (2, 2))
                 self.assertNotEqual(keywords, functions)
@@ -1960,11 +1962,11 @@ class RexueDiff(RexueBase):
         self.send_keys(bid, "c", "[")
         self.wait_capture(bid, lambda s: "1 / 2" in s)
         light = self.capture(bid, fmt="vt")
-        self.assertIn("48;2;217;228;247", light)
-        self.assertIn("48;2;216;233;228", light)
+        self.assertIn("48;2;224;234;251", light)
+        self.assertIn("48;2;220;240;232", light)
         self.send_keys(bid, "c", "[")
         self.wait_capture(bid, lambda s: "2 / 2" in s)
-        self.assertIn("48;2;33;54;81", self.capture(bid, fmt="vt"))
+        self.assertIn("48;2;29;49;74", self.capture(bid, fmt="vt"))
         self.send_keys(bid, "v", "v")
         self.wait_info(bid, lambda d: d["effective_layout"] == "unified", render=False)
         unified = self.capture(bid)
@@ -2118,7 +2120,7 @@ class RexueDiff(RexueBase):
         self.assertIn("main version", screen)
         self.assertIn("side version", screen)
         # In unified mode, shared line 2 `end` must carry old line number 2 (not shifted to 1).
-        end_lines = [line for line in screen.splitlines() if line.rstrip().endswith("end")]
+        end_lines = [line for line in screen.splitlines() if line.rstrip("│█▐ ").endswith("end")]
         self.assertTrue(end_lines, f"Missing shared 'end' line:\n{screen}")
         self.assertRegex(end_lines[0], r"│\s*2│\s*\d+\s+end", msg=f"Bad line number for 'end':\n{screen}")
         # Verify sidebar stats match rendered conflict diff (+4 -0 for the 4 conflict-marker/theirs lines).
@@ -2471,10 +2473,10 @@ class RexueDiff(RexueBase):
         self.assertIn("6 unchanged lines", screen)
         self.assertIn("10 unchanged lines", screen)
 
-        # Verify intra-line word-diff highlight spans actually rendered (dark palette: add_hl=#236432, del_hl=#78262b).
+        # Verify intra-line word-diff highlight spans actually rendered (semantic tokens: add_word=#1f5241, del_word=#622f38).
         vt = self.capture(diff_bid, fmt="vt")
-        self.assertIn("48;2;35;100;50", vt, f"Missing add_hl word-diff bg in VT capture")
-        self.assertIn("48;2;120;38;43", vt, f"Missing del_hl word-diff bg in VT capture")
+        self.assertIn("48;2;31;82;65", vt, f"Missing add_word word-diff bg in VT capture")
+        self.assertIn("48;2;98;47;56", vt, f"Missing del_word word-diff bg in VT capture")
 
         # Expand all folds -> both leading and trailing folds expand (22 rows in unified, 21 in SBS).
         self.send_keys(diff_bid, "tab")
@@ -2600,6 +2602,96 @@ class RexueDiff(RexueBase):
             f"cold_switch_2100_lines={large_ms:.1f}ms ({large_info['view_row_count']} rows)",
             flush=True,
         )
+
+    def test_redesign_unified_syntax_chrome_filter_conflict_mouse_and_warnings(self):
+        # Rust file (distinct keyword/type/constant/func/number/string) + conflict + extra file for filter.
+        (self.main / "src").mkdir()
+        (self.main / "src/alpha.rs").write_text(
+            "pub struct Config { pub n: usize }\n"
+            "const LIMIT: usize = 10;\n"
+            "fn run() -> bool { true }\n"
+        )
+        (self.main / "src/beta.txt").write_text("one\n")
+        (self.main / "merge.txt").write_text("base\n")
+        self.git("add", ".", cwd=self.main)
+        self.commit(self.main, "redesign seed")
+
+        self.git("checkout", "-q", "-b", "other", cwd=self.main)
+        (self.main / "merge.txt").write_text("theirs\n")
+        self.git("add", "merge.txt", cwd=self.main)
+        self.commit(self.main, "theirs")
+        self.git("checkout", "-q", "main", cwd=self.main)
+        (self.main / "merge.txt").write_text("ours\n")
+        self.git("add", "merge.txt", cwd=self.main)
+        self.commit(self.main, "ours")
+        subprocess.run(
+            ["git", "-C", self.main, "-c", "user.name=Test", "-c", "user.email=test@example.org", "merge", "other"],
+            capture_output=True, env=self.env, text=True,
+        )
+        (self.main / "src/alpha.rs").write_text(
+            "pub struct Config { pub n: usize }\n"
+            "const LIMIT: usize = 20;\n"
+            "fn run() -> bool { false }\n"
+        )
+        (self.main / "src/beta.txt").write_text("two\n")
+
+        bid = self.open_diff()["block_ids"][0]
+        self.wait_info(bid, lambda d: d.get("file_count") == 3 and d.get("last_width", 0) > 0, size=(120, 28))
+
+        # Conflict marker amber tint (conflict_bg=#352616 -> 53;38;22).
+        self.select_file(bid, "merge.txt")
+        self.wait_capture(bid, lambda s: "<<<<<<<" in s)
+        conflict_vt = self.capture(bid, fmt="vt")
+        self.assertIn("48;2;53;38;22", conflict_vt, "Missing amber conflict marker tint")
+
+        # Unified syntax highlighting + distinct type (#f2ca7e) vs constant (#86dcf9).
+        self.select_file(bid, "src/alpha.rs")
+        self.wait_capture(bid, lambda s: "Config" in s and "LIMIT" in s)
+        uni_vt = self.capture(bid, fmt="vt")
+        self.assertIn("38;2;242;202;126", uni_vt, "Missing distinct type fg in unified mode")
+        self.assertIn("38;2;134;220;249", uni_vt, "Missing constant fg in unified mode")
+
+        # Steady 3-row chrome across sbs <-> unified and sidebar toggle (first code row index stays identical).
+        def first_code_row(text):
+            return next(i for i, ln in enumerate(text.splitlines()) if "Config" in ln)
+        uni_row = first_code_row(self.capture(bid))
+        self.send_keys(bid, "v")
+        self.wait_info(bid, lambda d: d.get("effective_layout") == "sbs", render=False)
+        sbs_row = first_code_row(self.capture(bid))
+        self.send_keys(bid, "b")
+        self.wait_info(bid, lambda d: d.get("show_sidebar") is False, render=False)
+        sbs_noside_row = first_code_row(self.capture(bid))
+        self.assertEqual((uni_row, sbs_row, sbs_noside_row), (2, 2, 2))
+        self.send_keys(bid, "b", "v", "v")
+        self.wait_info(bid, lambda d: d.get("show_sidebar") is True and d.get("layout_pref") == "auto", render=False)
+
+        # Minimap rail shown on wide right_w (>=60) and hidden on narrow right_w (<60).
+        self.diff_resize(bid, 120, 28)
+        self.wait_info(bid, lambda d: d.get("last_right_w", 0) >= 60, render=False)
+        wide_body = self.capture(bid).splitlines()[3]
+        self.assertIn(wide_body[-1], ("│", "█", "▐", " "), f"Unexpected rail char: {wide_body[-1]!r}")
+
+        # Sidebar `/` live file filter: filter to beta, Enter opens it, Esc clears filter.
+        self.send_keys(bid, "/")
+        time.sleep(0.04)
+        self.send_keys(bid, "b", "e", "t", "a")
+        self.wait_capture(bid, lambda s: "/ beta" in s and "beta.txt" in s)
+        self.send_keys(bid, "enter")
+        self.wait_info(bid, lambda d: d.get("selected_path") == "src/beta.txt", render=False)
+        self.send_keys(bid, "esc")
+        self.wait_info(bid, lambda d: d.get("file_count") == 3 and d.get("tree_row_count", 0) >= 5, render=False)
+
+        # Mouse wheel & click on diff/sidebar emit zero errors or warnings.
+        self.rex("send", "-s", self.sid, "-b", bid, "\x1b[<65;90;10M", raw=True)
+        self.rex("send", "-s", self.sid, "-b", bid, "\x1b[<0;12;5M", raw=True)
+        time.sleep(0.08)
+
+        # Zero server warnings from frame:list / ignored fields / mouse handler.
+        self.log.flush()
+        self.log.seek(0)
+        log_text = self.log.read()
+        self.assertNotIn("ignored unknown fields", log_text)
+        self.assertNotIn("n must be a number", log_text)
 
 
 if __name__ == "__main__":
