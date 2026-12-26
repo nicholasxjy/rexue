@@ -26,6 +26,9 @@ class RexueBase(unittest.TestCase):
                   "rexue_diff_syntax.lua", "rexue_diff_sbs.lua", "rexue_agents.lua",
                   "examples/init.lua", "examples/rexue.toml", "tests/driver.lua"):
             shutil.copy(ROOT / f, home)
+        kitty = ROOT / "rexue_agents_kitty.lua"
+        if kitty.is_file():
+            shutil.copy(kitty, home)
         self.settings = home / "rexue.toml"
         self.log = (home / "server.log").open("w+")
         self.addCleanup(self.log.close)
@@ -464,6 +467,175 @@ class Rexue(RexueBase):
         self.assertNotEqual(fallback["window_id"], orig_win)
         self.assertEqual(self.server_warn_errors(), [])
 
+    def install_test_bees(self, suffix=""):
+        # Only this private server gets the image pack. Each pose uses one amber RGBA pixel.
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4v1vlPwAHeQLer/c4+QAAAABJRU5ErkJggg=="
+        names = ("queen", "pi", "agy", "codex", "claude", "opencode", "grok")
+        (self.home / "rexue_bees.json").write_text(json.dumps({name: [png + suffix] * 5 for name in names}))
+
+    def test_agents_kitty_terminal(self):
+        self.install_test_bees()
+
+        def member(name, app, state, message):
+            status = self.osc7501(state, app=app, msg=message)
+            body = f"import time\nprint('{status}', flush=True)\ntime.sleep(60)\n"
+            return self.open_agent_pane(name + "-tab", self.make_fake_cli(name, body))
+
+        # An ordinary shell with the same label must never become the singleton.
+        self.rex("block", "rename", "-s", self.sid, self.bid, "Agents", raw=True)
+        _, pi_bid = member("pi", "pi", "working", "Editing notes")
+        panel = self.invoke(action="agents", bid=pi_bid)["created"]
+        self.assertFalse(panel["reused"])
+        self.assertEqual(panel["session_id"], self.sid)
+        wid, pbid = panel["window_id"], panel["block_id"]
+        self.assertNotEqual(pbid, self.bid)
+        self.assertEqual(self.focus(), (wid, pbid))
+
+        def blocks():
+            return {b["block_id"]: b for w in self.snapshot()["windows"]
+                    for layer in w["layers"] for b in layer["blocks"]}
+
+        block = blocks()[pbid]
+        self.assertEqual(block["flavor"], "com.superlogical.terminal.shell")
+        self.assertEqual(block["label"], "Agents")
+
+        def wait_screen(predicate):
+            screen = ""
+
+            def check():
+                nonlocal screen
+                screen = self.rex("capture", "-s", self.sid, "-b", pbid, "--trim", raw=True)
+                return predicate(screen)
+
+            try:
+                self.wait(check)
+            except AssertionError as error:
+                self.fail(f"{error}\nLast Agents screen:\n{screen}")
+            return screen
+
+        def press(key):
+            self.rex("send-key", "-s", self.sid, "-b", pbid, key, raw=True)
+
+        screen = wait_screen(lambda s: "Editing notes" in s.partition("Message")[2])
+        for text in ("Roster", "Activity", "Message", "pi"):
+            self.assertIn(text, screen)
+        self.assertNotIn(pi_bid, screen)
+
+        def controllers():
+            listed = self.rex("do", "-s", self.sid, "-e",
+                              'return rex.call("session.list_blocks", { session_id = rex.session_id })')
+            return [b["block_id"] for b in listed["blocks"]
+                    if b["placement"] == "detached" and b["flavor"] == "rexue.agents.view"]
+
+        controller, = controllers()
+        frame = self.agent_call(controller, "image_frame")
+        self.assertEqual(frame["target"], pbid)
+        bee, = [image for image in frame["images"] if image["agent"] == "pi"]
+        self.assertEqual((bee["cols"], bee["rows"], bee["x"]), (6, 3, 3))
+        self.assertNotIn("▗▖▘██▖", screen)
+        self.wait(lambda: any(i["agent"] == "pi" and i["pose"] != bee["pose"]
+                              for i in self.agent_call(controller, "image_frame")["images"]))
+        press("d")
+        wait_screen(lambda s: pi_bid in s)
+        press("d")
+        wait_screen(lambda s: pi_bid not in s and "Editing notes" in s)
+        press("enter")
+        self.wait(lambda: self.focus() == (wid, pi_bid))
+
+        agy_wid, agy_bid = member("agy", "antigravity", "idle", "Awaiting input")
+
+        def reopen():
+            reused = self.invoke(action="agents", bid=agy_bid)["created"]
+            self.assertTrue(reused["reused"])
+            self.assertEqual((reused["session_id"], reused["window_id"], reused["block_id"]),
+                             (self.sid, wid, pbid))
+            self.assertEqual(self.focus(), (wid, pbid))
+
+        reopen()
+        screen = wait_screen(lambda s: "agy" in s.partition("Activity")[0])
+        self.assertIn("Editing notes", screen.partition("Message")[2])
+        press("right")
+        wait_screen(lambda s: "Awaiting input" in s.partition("Message")[2])
+        press("enter")
+        self.wait(lambda: self.focus() == (agy_wid, agy_bid))
+        reopen()
+        press("q")
+        self.wait(lambda: pbid not in blocks() and not controllers())
+        self.assertTrue({self.bid, pi_bid, agy_bid} <= blocks().keys())
+
+        # Untrusted data must never enter an escape sequence. A malformed
+        # image pack uses text, and closing the split releases the controller.
+        self.install_test_bees(suffix="\x1b[31m")
+        pbid = self.invoke(action="agents", bid=pi_bid)["created"]["block_id"]
+        wait_screen(lambda s: "▗▖▘██▖" in s and "Editing notes" in s)
+        controller, = controllers()
+        self.assertEqual(self.agent_call(controller, "image_frame")["images"], [])
+        self.rex("api", "call", "block.close", json.dumps({"session_id": self.sid, "block_id": pbid}), raw=True)
+        self.wait(lambda: not controllers())
+
+    def test_agents_enter_selects_the_app_tab_and_exact_pane(self):
+        # A real terminal and detached controller with a stand-in for Rex.app.
+        # Record the visible tab separately from the server's active window.
+        self.install_test_bees()
+        terminal = self.home / "rexue_agents_kitty.lua"
+        terminal.write_text(r"""
+local real_call, dir = rex.call, rex.fs.script_dir()
+rex.call = function(name, args)
+  if name == "client.list" then
+    assert(args.session_id == rex.session_id)
+    return {clients = {{client_id = "other"}, {client_id = "local-app"}}}
+  elseif name == "client.perform" then
+    assert(args.client_id == "local-app" and args.action == "session.select")
+    assert(args.args.session_id == rex.session_id)
+    assert(rex.fs.write(dir .. "/requested", args.args.window_id))
+    if rex.fs.exists(dir .. "/refuse") then return nil, "refused" end
+    assert(rex.fs.write(dir .. "/visible", args.args.window_id))
+    return {performed_by = args.client_id}
+  end
+  local result, err = real_call(name, args)
+  if name == "session.list_blocks" then
+    for _, b in ipairs(result.blocks) do
+      b.owner = b.block_id == os.getenv("REX_BLOCK") and "local-app" or "other"
+    end
+  end
+  return result, err
+end
+""" + terminal.read_text())
+        status = self.osc7501("done", app="pi", msg="Ready to review")
+        cli = self.make_fake_cli("pi", f"import time\nprint('{status}', flush=True)\ntime.sleep(60)\n")
+        source_win, _ = self.focus()
+        dest_win, dest = self.open_agent_pane("duplicate", cli)
+        # The destination tab has another pane focused, and both tabs have the same label.
+        sibling = self.rex("split", "-s", self.sid, "-b", dest, "-c", self.main)["block_ids"][0]
+        self.assertEqual(self.focus(), (dest_win, sibling))
+        self.rex("window", "rename", source_win, "duplicate", raw=True)
+        board = self.invoke(action="agents", bid=self.bid)["created"]
+        host = board["block_id"]
+
+        def screen():
+            return self.rex("capture", "-b", host, "--trim", raw=True)
+
+        self.wait(lambda: "Ready to review" in screen())
+        requested, visible = self.home / "requested", self.home / "visible"
+        refused = self.home / "refuse"
+        refused.touch()
+        self.rex("send-key", "-b", host, "enter", raw=True)
+        self.wait(lambda: requested.exists() or self.focus() == (dest_win, dest))
+        self.assertTrue(requested.exists(), "Enter only changed the server focus, leaving the app on the board")
+        self.assertEqual(requested.read_text(), dest_win)
+        self.assertFalse(visible.exists())
+        self.wait(lambda: "Remote Control" in screen())
+        self.assertIn("unread", screen())
+        refused.unlink()
+        for key in ("\r", "\n", "\x1bOM", "\x1b[13u", "\x1b[57414u"):
+            self.rex("focus", host, raw=True)
+            visible.unlink(missing_ok=True)
+            self.agent_call(host, "write", {"data": key})
+            self.wait(lambda: visible.exists() and self.focus() == (dest_win, dest))
+            self.assertEqual(visible.read_text(), dest_win)
+        self.wait(lambda: "unread" not in screen())
+        self.rex("send-key", "-b", host, "q", raw=True)
+
     def test_agents_detects_all_six_clis_and_rejects_spoofing(self):
         idle_body = (
             "import sys, time\n"
@@ -518,7 +690,9 @@ class Rexue(RexueBase):
         spoof = self.osc7501("blocked", kind="permission", app="claude-code", msg="SPOOFED")
         self.rex("send", "--submit", "-b", spoof_bid, f"printf '{spoof}'", raw=True)
 
-        snap = self.wait_agents(pbid, lambda s: len(s["items"]) == 6)
+        # The process list can include Claude before its first OSC status arrives.
+        snap = self.wait_agents(pbid, lambda s: len(s["items"]) == 6 and any(
+            it["agent"] == "claude" and it["source"] == "L1" for it in s["items"]))
         found = {it["agent"]: it for it in snap["items"]}
         self.assertEqual(set(found.keys()), {"pi", "agy", "codex", "claude", "opencode", "grok"})
         # claude stays detected while `sleep 60` runs as its child subprocess!
@@ -649,6 +823,27 @@ class Rexue(RexueBase):
         self.assertNotIn(bid_err, {it["block_id"] for it in snap["items"]})
         self.assertEqual(self.server_warn_errors(), [])
 
+    def test_agents_directory_display(self):
+        panel = self.invoke(action="agents")["created"]["block_id"]
+        worktree = self.bucket / "agents-view"
+        worktree.mkdir(parents=True)
+        self.agent_call(panel, "resize", {"columns": 80, "rows": 30})
+        for agent, cwd, message, expected in (
+            ("pi", worktree, None, "~/.rex/worktrees/app/agents-view"),
+            ("codex", self.main, "Editing notes", "~/projects/app"),
+            ("grok", self.home, None, "~"),
+            ("opencode", self.home.parent, "Running tests", str(self.home.parent)),
+        ):
+            status = self.osc7501("working", app=agent, msg=message)
+            cli = self.make_fake_cli(agent, f"import time\nprint('{status}', flush=True)\ntime.sleep(60)\n")
+            _, bid = self.open_agent_pane(agent, cli, cwd=cwd)
+            snap = self.wait_agents(panel, lambda s: any(
+                it["block_id"] == bid and it["source"] == "L1" for it in s["items"]))
+            self.assertEqual(next(it["cwd"] for it in snap["items"] if it["block_id"] == bid), str(cwd))
+            self.agent_call(panel, "select", {"block_id": bid})
+            screen = self.rex("capture", "-b", panel, "--trim", raw=True)
+            self.assertIn("  Directory · " + expected, screen.splitlines())
+
     def test_agents_layout_drawer_jump_and_teardown(self):
         panel = self.invoke(action="agents")["created"]
         pbid = panel["block_id"]
@@ -662,7 +857,7 @@ class Rexue(RexueBase):
         self.rex("window", "rename", wid_t, "renamed-agent", raw=True)
         self.wait_agents(pbid, lambda s: any(it["block_id"] == bid_t and it["window_label"] == "renamed-agent" for it in s["items"]))
 
-        # Narrow split (<60 cols): single-line layout.
+        # Narrow split (<60 cols): compact hints and a single roster column.
         self.agent_call(pbid, "resize", {"columns": 45, "rows": 18})
         snap_n = self.agent_call(pbid, "refresh")
         self.assertEqual(snap_n["mode"], "narrow")
@@ -670,7 +865,7 @@ class Rexue(RexueBase):
         self.assertIn("Agents", cap_n)
         self.assertIn("claude", cap_n)
 
-        # Wide layout (>=60 cols): two-line Swarm-Board rows + detail drawer.
+        # A short board keeps the roster, selected message and optional details.
         self.agent_call(pbid, "resize", {"columns": 120, "rows": 24})
         snap_w = self.agent_call(pbid, "refresh")
         self.assertEqual(snap_w["mode"], "wide")
@@ -707,15 +902,25 @@ class Rexue(RexueBase):
     def test_agents_bee_sprites_vt_and_animation(self):
         panel = self.invoke(action="agents")["created"]
         pbid = panel["block_id"]
-        self.agent_call(pbid, "resize", {"columns": 120, "rows": 20})
+        self.agent_call(pbid, "resize", {"columns": 120, "rows": 47})
 
-        # Empty state: resting bee shown, animation timer idle.
+        # The header queen occupies 12 columns and six rows.
         snap_empty = self.wait_agents(pbid, lambda s: s["counts"]["total"] == 0)
         self.assertFalse(snap_empty["animating"])
         self.assertEqual(snap_empty["anim_frame"], 0)
         cap_empty = self.rex("capture", "-b", pbid, "--trim", raw=True)
         self.assertIn("No running agents in this session", cap_empty)
-        self.assertTrue(any(ch in cap_empty for ch in ("▀", "▄", "█")))
+        queen = [ln[:12].ljust(12) for ln in cap_empty.splitlines()[:6]]
+        self.assertEqual(len(queen), 6)
+        self.assertTrue(all(re.search("[▀▄█]", row) for row in queen))
+        self.assertEqual(queen[3][-1], "█")
+        self.assertIn("Agents", cap_empty.splitlines()[2][14:])
+
+        self.agent_call(pbid, "resize", {"columns": 50, "rows": 6})
+        short = self.rex("capture", "-b", pbid, "--trim", raw=True)
+        self.assertIn("No running agents in this session", short)
+        self.assertNotRegex(short, "[▀▄█]")
+        self.agent_call(pbid, "resize", {"columns": 120, "rows": 47})
 
         def emitter(state, msg=None, kind=None, app="agent"):
             pairs = [f"state={state}", f"app={app}"]
@@ -736,39 +941,97 @@ class Rexue(RexueBase):
         self.assertFalse(self.agent_call(pbid, "snapshot")["animating"])
         self.assertEqual(self.agent_call(pbid, "snapshot")["anim_frame"], 0)
 
-        # Add blocked, error, working -> animation starts and all 5 poses are distinct.
+        # Add blocked, error, working to start the animation and fill five cards.
         wid_blk, _ = self.open_agent_pane("blk", self.make_fake_cli("claude", emitter("blocked", "Allow bash?", "permission", "claude-code"), "bee3"))
         wid_err, _ = self.open_agent_pane("err", self.make_fake_cli("agy", emitter("error", "Boom", app="antigravity"), "bee4"))
         wid_wrk, _ = self.open_agent_pane("wrk", self.make_fake_cli("codex", emitter("working", "Running", app="codex"), "bee5"))
         snap_all = self.wait_agents(pbid, lambda s: len(s["items"]) == 5 and all(it["source"] == "L1" for it in s["items"]))
         self.assertTrue(snap_all["animating"])
         frames = {snap_all["anim_frame"]}
-        self.wait(lambda: (frames.add(self.agent_call(pbid, "snapshot")["anim_frame"]) or len(frames) >= 2))
-        self.assertEqual(frames, {0, 1})
 
-        # Wide (120x20): half-block bees + truecolor VT + pill bg preserved + 5 distinct poses.
-        cap_w = self.rex("capture", "-b", pbid, "--trim", raw=True)
-        vt_w = self.agent_call(pbid, "format", {"format": "vt"})["content"]
-        self.assertIn("38;2;", vt_w)
-        self.assertIn("48;2;", vt_w)
-        # Selected row is blocked (top item); permission pill keeps its dark/light bg.
-        self.assertTrue("48;2;69;26;3" in vt_w or "48;2;254;243;199" in vt_w)
-        w_lines = cap_w.splitlines()
-        poses = {}
-        for st in ("blocked", "error", "working", "done", "idle"):
-            idx = next(i for i, ln in enumerate(w_lines) if i > 0 and f" {st} " in ln)
-            poses[st] = (w_lines[idx][:6], w_lines[idx + 1][:6] if idx + 1 < len(w_lines) else "")
-            self.assertTrue(any(ch in poses[st][0] + poses[st][1] for ch in ("▀", "▄", "█")), f"missing bee for {st}")
-        self.assertEqual(len(set(poses.values())), 5, f"expected 5 distinct bee poses: {poses}")
+        # A 120-column board fits four 30-column cards and wraps the fifth.
+        def capture():
+            return self.rex("capture", "-b", pbid, "--trim", raw=True).splitlines()
 
-        # Narrow (45x18): compact 3-col mini-bees + truecolor VT.
-        self.agent_call(pbid, "resize", {"columns": 45, "rows": 18})
-        self.agent_call(pbid, "refresh")
-        cap_n = self.rex("capture", "-b", pbid, "--trim", raw=True)
-        vt_n = self.agent_call(pbid, "format", {"format": "vt"})["content"]
-        self.assertTrue(any(ch in cap_n for ch in ("▀", "▄", "█")))
-        self.assertIn("38;2;", vt_n)
-        self.assertIn("48;2;", vt_n)
+        def cards():
+            lines = capture()
+            top = next(i for i, line in enumerate(lines) if line.startswith("Roster")) + 1
+            self.assertIn("5 members", lines[top - 1])
+            self.assertTrue(any(line.startswith("Activity") for line in lines))
+            self.assertTrue(any(line.startswith("Message") for line in lines))
+            result = {}
+            for i, name in enumerate(("claude", "agy", "codex", "pi", "opencode")):
+                x, y = i % 4 * 30, top + i // 4 * 4
+                self.assertTrue(lines[y][x + 9:].startswith(name), lines[y])
+                # Exclude the marker, label and state so text cannot fake the animation.
+                result[name] = tuple(line[x + 2:x + 8] for line in lines[y:y + 3])
+            return result
+
+        poses = cards()
+        self.assertEqual(poses["claude"], poses["codex"])
+        self.assertEqual(poses["codex"][1], "▗▖▘██▖")
+        self.assertEqual(poses["agy"][1], "▝▘▖██▘")
+        self.assertTrue(poses["opencode"][0].startswith("z"))
+        self.assertEqual(len(set(poses.values())), 4)
+
+        def wings_moved():
+            # A plugin call flushes pending redraws on the private server.
+            frames.add(self.agent_call(pbid, "snapshot")["anim_frame"])
+            current = cards()
+            for name in ("claude", "codex"):
+                self.assertEqual(current[name][1:], poses[name][1:])
+            for name in ("opencode", "pi", "agy"):
+                self.assertEqual(current[name], poses[name])
+            return frames == {0, 1} and all(current[name][0] != poses[name][0] for name in ("claude", "codex"))
+
+        self.wait(wings_moved)
+
+        ids = [it["block_id"] for it in snap_all["items"]]
+        self.agent_call(pbid, "select", {"block_id": ids[0]})
+        # Card widths change at 28-column multiples. The bee stays six cells wide.
+        for width, columns in ((120, 4), (84, 3), (83, 2), (62, 2), (56, 2), (55, 1), (28, 1)):
+            self.agent_call(pbid, "resize", {"columns": width, "rows": 35})
+            lines = capture()
+            top = next(i for i, ln in enumerate(lines) if ln.startswith("Roster")) + 1
+            self.assertEqual(lines[top + 1][2:8], poses["claude"][1])
+            self.assertTrue(lines[top][9:].startswith("claude"))
+            if columns > 1:
+                self.assertTrue(lines[top][width // columns + 9:].startswith("agy"))
+            else:
+                self.assertNotIn("agy", lines[top])
+
+        self.agent_call(pbid, "resize", {"columns": 62, "rows": 35})
+        for scheme, bg in (("light", "226;232;240"), ("dark", "31;41;55")):
+            self.agent_call(pbid, "set_theme", {"scheme": scheme})
+            self.agent_call(pbid, "refresh")
+            vt = self.agent_call(pbid, "format", {"format": "vt"})["content"]
+            self.assertIn("38;2;", vt)
+            self.assertIn("48;2;" + bg, vt)
+            self.assertIn("permission", capture()[10])
+
+        def press(key, selected):
+            self.rex("send-key", "-b", pbid, key, raw=True)
+            self.wait(lambda: self.agent_call(pbid, "snapshot")["selected_id"] == ids[selected])
+
+        press("right", 1)
+        press("down", 3)
+        press("left", 2)
+        press("up", 0)
+        press("j", 1)
+        press("k", 0)
+        press("down", 2)
+        press("down", 4)
+        self.assertIn("Message · #5 opencode", "\n".join(capture()))
+        # Preserve selection and show complete cards when the whole roster won't fit.
+        self.agent_call(pbid, "resize", {"columns": 62, "rows": 11})
+        short = "\n".join(capture())
+        self.assertIn("opencode", short)
+        self.assertNotIn("claude", short)
+        self.assertIn(poses["opencode"][1], short)
+        self.agent_call(pbid, "resize", {"columns": 17, "rows": 8})
+        small = "\n".join(capture())
+        self.assertIn("open", small)
+        self.assertNotRegex(small, "[▖▗▘▝▜▟▀▄█]")
 
         # Removing working & blocked stops animation automatically.
         self.rex("window", "close", "-s", self.sid, wid_blk, raw=True)

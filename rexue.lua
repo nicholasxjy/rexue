@@ -5,6 +5,7 @@ local store = home .. "/.rex/worktrees"
 local terminal = "com.superlogical.terminal"
 local diff_flavor = "com.rexue.diff.view"
 local agents_flavor = "rexue.agents.view"
+local script_dir = fs.script_dir()
 
 local function check(value, message)
   if not value then error(message, 0) end
@@ -477,10 +478,20 @@ local function open_diff(ctx)
 end
 
 local function find_agents_block(sid)
+  local targets = {}
+  local list = rex.call("session.list_blocks", { session_id = sid })
+  for _, block in ipairs(list and list.blocks or {}) do
+    if block.flavor == agents_flavor and block.placement == "detached" then
+      local frame = rex.call("block.method", {
+        session_id = sid, block_id = block.block_id, method = "image_frame",
+      })
+      if frame and frame.target then targets[frame.target] = true end
+    end
+  end
   local snapshot = view(sid)
   for _, window in ipairs(snapshot.windows or {}) do
     for _, b in ipairs(blocks(window)) do
-      if b.flavor == agents_flavor then
+      if b.flavor == agents_flavor or (b.creator_name == terminal and targets[b.block_id]) then
         return { window_id = window.window_id, block_id = b.block_id }
       end
     end
@@ -499,6 +510,27 @@ local function find_block_window(sid, bid)
   return nil
 end
 
+local function agents_layout(sid)
+  -- Only the local PTY accepts Kitty images. Pin the child to this server,
+  -- including when running against a private or non-default Rex socket.
+  local script = script_dir .. "/rexue_agents_kitty.lua"
+  if fs.exists(script) and fs.exists(script_dir .. "/rexue_bees.json") then
+    local server = rex.call("server.status")
+    for _, listener in ipairs(server and server.listeners or {}) do
+      if listener.primary and listener.transport == "unix" then
+        return rex.layout.block{
+          flavor = terminal .. ".shell", label = "Agents",
+          options = {
+            shell = "none",
+            command = { "rex", "-S", listener.endpoint, "--autostart=false", "do", script, "-s", sid },
+          },
+        }
+      end
+    end
+  end
+  return rex.layout.block{ flavor = agents_flavor, label = "Agents", options = { session_id = sid } }
+end
+
 local function open_agents(ctx)
   check(ctx.client_id and ctx.session_id and not ctx.server, "Open Agents from a local Rex session")
   local sid = ctx.session_id
@@ -508,7 +540,7 @@ local function open_agents(ctx)
     show_tab(sid, existing.window_id)
     return { reused = true, session_id = sid, window_id = existing.window_id, block_id = existing.block_id }
   end
-  local layout = rex.layout.block{ flavor = agents_flavor, label = "Agents", options = { session_id = sid } }
+  local layout = agents_layout(sid)
   local anchor_window = find_block_window(sid, ctx.block_id)
   local bid, wid
   if anchor_window and rex.session.new_split then

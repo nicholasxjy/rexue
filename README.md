@@ -11,7 +11,7 @@ From this checkout, copy the modules and initial settings beside Rex's `init.lua
 ```sh
 dir="${XDG_CONFIG_HOME:-$HOME/.config}/rex"
 mkdir -p "$dir"
-cp rexue.lua rexue_diff.lua rexue_diff_git.lua rexue_diff_sbs.lua rexue_diff_syntax.lua rexue_agents.lua "$dir/"
+cp rexue.lua rexue_diff.lua rexue_diff_git.lua rexue_diff_sbs.lua rexue_diff_syntax.lua rexue_agents.lua rexue_agents_kitty.lua "$dir/"
 cp -n examples/rexue.toml "$dir/"
 ```
 
@@ -93,13 +93,20 @@ Run **Agents** (`rexue_agents`) to open a live dashboard (`rexue.agents.view`, r
 - **Sort order**: Flat urgency order: `blocked` > `error` > `working` > `done` > `idle` > `unknown`, ties broken by `updated_at` descending, then full `block_id` ascending.
 - **Lifecycle**: `done` stays visible with an unread badge until you jump to it (`Enter`) or dismiss it (`x`). Normal exit (back to shell or pane closed) removes the row automatically. Exiting in `error` state or with a non-zero exit code keeps a dismissible error entry until cleared with `x` (bounded cap).
 - **Keys**:
-  - `j` / `k` or Arrow keys: move selection (tracked by full `block_id` across redraws)
+  - Use `←` / `→` or `h` / `l` to step through members, and `↑` / `↓` to move between card rows. `j` / `k` still select the next or previous member. The selection follows the full `block_id` across redraws.
   - `Enter`: recheck live `rex.session.view`, clear unread state, and focus/select the target pane while keeping the Agents panel open (vanished panes are handled safely)
-  - `d`: toggle the bottom detail drawer (full `msg`, `kind`, `agent`, `tab`, `cwd`, `pid`, `block_id`, signal source `L1`/`L3`)
+  - `d` toggles the selected member’s process ID, block ID, full working directory and status details in the Message pane.
   - `x`: dismiss the selected unread `done` or exited `error` entry
   - `r`: refresh immediately
   - `q`: close the Agents block
-- **Adaptive layout**: Header shows `Agents` and live counts (`needs action · working · idle`). Each row includes a colorful half-block pixel bee indicator whose pose and palette reflect the agent's state (`working` flaps wings with a spark, `blocked` pulses alert wings/`!`, `error`/`exited` flips red with drooped wings, `done` raises blue V-wings with `✓`/unread `●`, `idle` rests lower with `z`, and `unknown` dims with `?`). A lightweight animation timer runs only while an agent is `working` or `blocked`. Narrow splits (`<60` cols) render single-line rows with a compact 3×1 mini-bee and compact hints. Wide splits/tabs (`>=60` cols) render compact two-line Swarm-Board rows with a 6×2 bee (line 1: status badge, agent, tab label, `kind` pill, unread dot, right-aligned age; line 2: activity/action summary and `cwd_base · tab · L1/L3`). Empty sessions show the resting bee beside `No running agents in this session`.
+- **Roster** follows the Antigravity CLI Swarm Board layout. Cards fill each row from left to right, one column per 28 terminal cells, with at least one column. Each three-line card shows a `6×3` truecolor bee, CLI name, tab, state and age. Working and blocked bees flap their wings. The `12×6` queen appears in the header from 60 columns and 35 rows, or in a smaller empty board when space permits. The default Lua view draws these icons with half-block and quadrant glyphs.
+- **Activity** lists the latest status of each agent in roster order. **Message** shows the selected member’s tab, signal source, directory and wrapped status. The board keeps the selected card visible when space runs out. Below 18 columns or three available rows it uses a compact text list.
+
+### Optional PNG icons
+
+On macOS or Linux with a local Unix socket, place `rexue_agents_kitty.lua` and a local `rexue_bees.json` beside `rexue.lua`. Close the existing Agents pane with `q` and reopen **Agents**. Rexue runs the image view in a regular Rex terminal and keeps the same `rexue.agents.view` block detached for status, layout and keyboard handling. Closing the terminal releases the detached block. Remove the JSON file and reopen to use the default view.
+
+The JSON object maps `queen`, `pi`, `agy`, `codex`, `claude`, `opencode` and `grok` to arrays of five base64-encoded PNGs each. The order is wings up, wings down, idle, done and error. Blocked agents use the two flight frames. Use square, transparent canvases with the art centered and upscaled by an integer factor. Each encoded PNG must fit in one Kitty graphics transmission (4,096 base64 characters). The artwork stays local and is not included with Rexue. A missing image set or unavailable Kitty graphics support falls back to text. To verify the images, use the native client. A text capture only shows the space reserved for them.
 
 ### Detection and signals
 
@@ -126,4 +133,4 @@ For the client check, register all four actions and both plugins (`rexue_diff` a
 1. Open **Projects**, select the project, then run **Worktrees → New Worktree**. Check that **← Back to Worktrees** returns without creating a branch or tab. Enter **New Worktree** again and create a checkout. Check the selected tab in the app, its working directory and `git worktree list --porcelain`. Select the checkout again to verify reuse. Delete it through **Worktrees**, verify the completion prompt, and check that the original tab and the branch remain.
 2. Run **Diff** inside the repository. Verify the pane opens as a right split with grouped sections (`Staged Changes`, `Changes`, `Untracked Files`). Toggle `m` (grouped/combined), `t` (tree/flat), `b` (sidebar), `v` (auto/sbs/unified) and `z` (expand/collapse all folds). Resize below 100 diff columns to verify auto-unified fallback. Invoke **Diff** again to verify focus and refresh reuse.
 3. In a wide side-by-side view, check a file with an insertion before a replacement. Verify continuous line numbers, a sloped band joining the offset lines, word highlights and accurate `[` / `]` navigation. Press `c` and compare both palettes, including CJK and tab alignment. The bands use terminal block characters, so their edges depend on the client's font and cell size.
-4. Open **Agents** in a tab and confirm it opens as a right split pane; invoke **Agents** again from another tab and confirm singleton reuse/selection. Resize between `<60` and `>=60` columns to verify single-line vs. two-line layout and immediate live redraw (`b:redraw()` flushing). Rename a tab, press `Enter` on an agent row to confirm `focus_block` switches the visible tab to the renamed tab while keeping the Agents panel open (block plugins cannot call `client.perform` directly in Rex `1.1.0-preview.4`), toggle `d` for details, dismiss a `done`/exited-`error` row with `x`, and close with `q`.
+4. Open **Agents** in a tab and verify the right split. Invoke it from another tab and confirm that it reuses the same panel. With several agents, try 55, 56, 84 and 112 columns and check for one, two, three and four roster columns. Compare the bees in both themes. Navigate across and down, resize with the last member selected and check that Activity and Message follow the selection. Toggle `d` for details, rename the target tab and press `Enter` to jump to it. Use `x` to clear an unread completion or exited error and `q` to close the board.

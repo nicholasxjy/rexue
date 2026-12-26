@@ -30,22 +30,10 @@ local VALID_KINDS = {
   auth = true,
 }
 
-local GLYPH = {
-  blocked = "!",
-  error = "✕",
-  working = "●",
-  done = "✓",
-  idle = "z",
-  unknown = "?",
-}
-
 local SEL_BG_COLOR = { light = "#e2e8f0", dark = "#1f2937" }
 local BAR_BG_COLOR = { light = "#f3f4f6", dark = "#111827" }
-local DRAWER_BG_COLOR = { light = "#f8fafc", dark = "#0f172a" }
-
 local MUTED_COLOR = { light = "#64748b", dark = "#94a3b8" }
 local UNREAD_COLOR = { light = "#0284c7", dark = "#38bdf8" }
-local ERR_NOTICE_COLOR = { light = "#b91c1c", dark = "#f87171" }
 local WORKING_FG = { light = "#15803d", dark = "#22c55e" }
 local WORKING_SPARK_FG = { light = "#16a34a", dark = "#4ade80" }
 local BLOCKED_FG = { light = "#b45309", dark = "#f59e0b" }
@@ -80,12 +68,7 @@ local bold = cached_style(nil, nil, true, false)
 local dim = cached_style(nil, nil, false, true)
 local bar_bg = cached_style(nil, BAR_BG_COLOR, false, false)
 local sel_bg = cached_style(nil, SEL_BG_COLOR, false, false)
-local drawer_bg = cached_style(nil, DRAWER_BG_COLOR, false, false)
 local muted = cached_style(MUTED_COLOR, nil, false, false)
-local err_notice_style = cached_style(ERR_NOTICE_COLOR, BAR_BG_COLOR, true, false)
-local bar_bold = cached_style(nil, BAR_BG_COLOR, true, false)
-local bar_dim = cached_style(nil, BAR_BG_COLOR, false, true)
-local bar_muted = cached_style(MUTED_COLOR, BAR_BG_COLOR, false, false)
 
 local pill_style = cached_style(
   { light = "#92400e", dark = "#fde68a" },
@@ -103,119 +86,162 @@ local STATE_FG = {
   unknown = MUTED_COLOR,
 }
 
--- Truecolor half-block pixel-art bee palettes (adaptive light/dark colors).
-local BEE_PALETTES = {
-  working = {
-    Y = { light = "#eab308", dark = "#facc15" },
-    S = { light = "#1e293b", dark = "#1e293b" },
-    W = { light = "#0ea5e9", dark = "#38bdf8" },
-    E = { light = "#0f172a", dark = "#0f172a" },
-    G = { light = "#16a34a", dark = "#22c55e" },
-  },
-  blocked = {
-    Y = { light = "#d97706", dark = "#f59e0b" },
-    S = { light = "#451a03", dark = "#451a03" },
-    A = { light = "#fde047", dark = "#fef08a" },
-    E = { light = "#451a03", dark = "#451a03" },
-  },
-  error = {
-    Y = { light = "#dc2626", dark = "#ef4444" },
-    S = { light = "#450a0a", dark = "#450a0a" },
-    W = { light = "#9ca3af", dark = "#6b7280" },
-    E = { light = "#450a0a", dark = "#450a0a" },
-  },
-  done = {
-    Y = { light = "#ca8a04", dark = "#fde047" },
-    S = { light = "#1e293b", dark = "#1e293b" },
-    C = { light = "#0284c7", dark = "#38bdf8" },
-    E = { light = "#0f172a", dark = "#0f172a" },
-  },
-  idle = {
-    Y = { light = "#78716c", dark = "#a8a29e" },
-    S = { light = "#475569", dark = "#475569" },
-    E = { light = "#334155", dark = "#334155" },
-  },
-  unknown = {
-    Y = { light = "#94a3b8", dark = "#64748b" },
-    S = { light = "#334155", dark = "#334155" },
-    E = { light = "#1e293b", dark = "#1e293b" },
-  },
+-- Keep the same CLI colors in the roster and activity feed.
+local AGENT_HUE = {
+  agy = 46,
+  claude = 28,
+  codex = 150,
+  pi = 196,
+  opencode = 262,
+  grok = 350,
+}
+local FALLBACK_HUES = { 12, 150, 262, 330, 196, 228, 96, 28, 290, 175, 350, 60 }
+
+local function hash_name(s)
+  local h = 7
+  for i = 1, #s do
+    h = (h * 31 + s:byte(i)) % 4294967296
+  end
+  return h
+end
+
+local function hue_for_agent(agent, state)
+  if state == "error" then return 4 end
+  if state == "unknown" then return 215 end
+  local h = AGENT_HUE[agent]
+  if h then return h end
+  return FALLBACK_HUES[(hash_name(tostring(agent or "agent")) % #FALLBACK_HUES) + 1]
+end
+
+local function shift_hue(h, target, amt)
+  local d = ((target - h + 540.0) % 360.0) - 180.0
+  return h + d * amt
+end
+
+local function hsl_to_rgb(h, s, l)
+  h = ((h % 360.0) + 360.0) % 360.0
+  s = s / 100.0
+  l = l / 100.0
+  local a = s * math.min(l, 1.0 - l)
+  local function f(n)
+    local k = (n + h / 30.0) % 12.0
+    return l - a * math.max(-1.0, math.min(k - 3.0, math.min(9.0 - k, 1.0)))
+  end
+  return {
+    math.floor(f(0) * 255 + 0.5),
+    math.floor(f(8) * 255 + 0.5),
+    math.floor(f(4) * 255 + 0.5),
+  }
+end
+
+local function rgb_hex(rgb)
+  return string.format("#%02x%02x%02x", rgb[1], rgb[2], rgb[3])
+end
+
+-- In agy the queen occupies 12×6 terminal cells and each member occupies 6×3.
+-- Rex's Lua frame accepts styled text. Draw at that size with single-cell blocks.
+local QUEEN_WIDTH, QUEEN_ROWS = 12, 6
+local BEE_WIDTH, CARD_ROWS, MIN_CARD_WIDTH = 6, 3, 28
+local CARD_TEXT = 2 + BEE_WIDTH + 1
+local ACCENT = { light = "#2563a8", dark = "#89baff" }
+local RULE_COLOR = { light = "#c3cbd6", dark = "#465367" }
+local accent = cached_style(ACCENT, nil, true, false)
+local rule = cached_style(RULE_COLOR, nil, false, false)
+local live = cached_style(WORKING_FG, nil, false, false)
+
+local function hue_color(h, s, l)
+  return rgb_hex(hsl_to_rgb(h, s, l))
+end
+
+local function agent_color(h, s, light, dark)
+  return { light = hue_color(h, s, light), dark = hue_color(h, s, dark) }
+end
+
+-- One character represents one pixel. Two adjacent scanlines share a cell.
+local QUEEN = {
+  "............",
+  ".....g......",
+  "...g.g.g....",
+  "...ccrcc.ee.",
+  "..ohhhkeewe.",
+  ".ohHHhkmkmo.",
+  ".hhEhhkmkmso",
+  ".hbmmmkmkmso",
+  "..mmsmkmkso.",
+  "...ssskkso..",
+  "....oooo....",
+  "............",
+}
+local QUEEN_COLORS = {
+  g = "#ffe08a", c = "#e5a429", r = "#ed5875",
+  h = "#ffdc67", H = "#fff0b4", m = "#f9bd3c", s = "#cf7730",
+  k = "#483238", o = "#723d2a", E = "#191520", b = "#f38b84",
+  w = { light = "#d9eeff", dark = "#dceaff" },
+  e = { light = "#8ba4bf", dark = "#93accb" },
 }
 
--- Wide 5x4 pixel bee sprites (paired into 5x2 half-block cells + col 6 state glyph).
-local WIDE_SPRITES = {
-  working = {
-    { ".WW..", "YSYEY", "SYYSY", ".Y.Y." },
-    { "W.W.G", "YSYEY", "SYYSY", "..Y.Y" },
-  },
-  blocked = {
-    { ".A.A.", "YSYEY", "SYYSY", ".Y.Y." },
-    { "A...A", "YSYEY", "SYYSY", ".Y.Y." },
-  },
-  error = {
-    { ".Y.Y.", "SYYSY", "YSYEY", ".WW.." },
-  },
-  done = {
-    { "C..C.", "YSYEY", "SYYSY", ".Y.Y." },
-  },
-  idle = {
-    { ".....", ".....", "YSYEY", "SYYSY" },
-  },
-  unknown = {
-    { ".....", ".....", "YSYEY", "SYYSY" },
-  },
-}
+local function draw_queen(frame, x, y)
+  for row = 1, QUEEN_ROWS do
+    local upper, lower = QUEEN[2 * row - 1], QUEEN[2 * row]
+    for col = 1, QUEEN_WIDTH do
+      local a = QUEEN_COLORS[upper:sub(col, col)]
+      local b = QUEEN_COLORS[lower:sub(col, col)]
+      if a or b then
+        local ch = a == b and "█" or (a and "▀" or "▄")
+        frame:print(x + col - 1, y + row - 1, cached_style(a or b, a and b or nil, false, false)(ch))
+      end
+    end
+  end
+end
 
--- Narrow 3x2 pixel mini-bee sprites (rendered in 3x1 half-block cells + col 4 state glyph).
-local NARROW_SPRITES = {
-  working = {
-    { ".W.", "YSY" },
-    { "W.W", "YSY" },
-  },
-  blocked = {
-    { ".A.", "YSY" },
-    { "A.A", "YSY" },
-  },
-  error = {
-    { "YSY", ".W." },
-  },
-  done = {
-    { "C.C", "YSY" },
-  },
-  idle = {
-    { "...", "YSY" },
-  },
-  unknown = {
-    { "...", "YSY" },
-  },
-}
+-- Quadrants keep the antennae, wing tips, eye and stinger distinct at six columns.
+-- Each pose is built once. Only the top row changes between the two flight frames.
+local bee_cache = {}
+local function member_bee(agent, state, frame, selected)
+  local flying = state == "working" or state == "blocked"
+  local down = flying and frame == 1
+  local key = table.concat({agent, state, down and "1" or "0", selected and "1" or "0"}, "|")
+  if bee_cache[key] then return bee_cache[key] end
+
+  local hue = hue_for_agent(agent, state)
+  local quiet = state == "idle" or state == "unknown"
+  local bg = selected and SEL_BG_COLOR or nil
+  local body = agent_color(hue, quiet and 44 or 81, 54, 62)
+  local hi = agent_color(shift_hue(hue, 55, 0.16), quiet and 52 or 90, 70, 76)
+  local shadow = agent_color(hue, quiet and 36 or 72, 43, 48)
+  local ink = agent_color(hue, 22, 17, 15)
+  local tip = agent_color(hue, 46, 23, 54)
+  local wing = { light = "#add5fa", dark = "#c9e4ff" }
+  local edge = { light = "#7399c5", dark = "#879fbd" }
+  local function cell(ch, fg, back)
+    return cached_style(fg, back or bg, false, false)(ch)
+  end
+  local blank = cell(" ")
+  local top = { blank, cell("▖", tip), cell("▖", tip), cell("▟", wing), cell("▜", edge), blank }
+  if down then
+    top[4], top[5], top[6] = cell("▄", wing), cell("▄", edge), cell("▖", edge)
+  elseif not flying and state ~= "error" then
+    top[4], top[5] = cell("▄", edge), cell("▄", wing)
+  end
+  local face = state == "idle" and "▄" or "▖"
+  if state == "idle" then top[1] = cell("z", MUTED_COLOR) end
+  local middle = {
+    cell("▗", body), cell(face, ink, hi), cell("▘", hi, body),
+    cell("█", ink, ink), cell("█", body, body), cell("▖", tip),
+  }
+  local bottom = { blank, cell("▀", shadow), cell("▀", shadow), cell("▀", ink), cell("▀", shadow), blank }
+  if state == "error" then
+    top = { blank, cell("▄", shadow), cell("▄", shadow), cell("▄", ink), cell("▄", shadow), blank }
+    middle[1], middle[2], middle[3], middle[6] = cell("▝", body), cell("▘", ink, hi), cell("▖", hi, body), cell("▘", tip)
+    bottom = { blank, cell("▘", tip), cell("▘", tip), cell("▜", wing), cell("▟", edge), blank }
+  end
+  local bee = { top, middle, bottom }
+  bee_cache[key] = bee
+  return bee
+end
 
 local function row_bg(is_sel)
   return is_sel and SEL_BG_COLOR or nil
-end
-
-local function draw_half_block_row(frame, x, y, top_px, bot_px, palette, bg_fallback)
-  local w = #top_px
-  for col = 1, w do
-    local tc = palette[top_px:sub(col, col)]
-    local bc = palette[bot_px:sub(col, col)]
-    if tc == nil and bc == nil then
-      if bg_fallback then
-        x = frame:print(x, y, cached_style(nil, bg_fallback, false, false)(" "))
-      else
-        x = frame:print(x, y, " ")
-      end
-    elseif tc ~= nil and bc == nil then
-      x = frame:print(x, y, cached_style(tc, bg_fallback, false, false)("▀"))
-    elseif tc == nil and bc ~= nil then
-      x = frame:print(x, y, cached_style(bc, bg_fallback, false, false)("▄"))
-    elseif tc == bc then
-      x = frame:print(x, y, cached_style(tc, bg_fallback, false, false)("█"))
-    else
-      x = frame:print(x, y, cached_style(tc, bc, false, false)("▀"))
-    end
-  end
-  return x
 end
 
 local function state_mark(state, anim_frame, unread, is_sel)
@@ -236,38 +262,9 @@ local function state_mark(state, anim_frame, unread, is_sel)
     end
     return cached_style(DONE_FG, bg, true, false)("✓")
   elseif state == "idle" then
-    return cached_style(MUTED_COLOR, bg, false, false)("z")
+    return cached_style(MUTED_COLOR, bg, false, false)("○")
   end
   return cached_style(MUTED_COLOR, bg, false, false)("?")
-end
-
-local function draw_wide_bee(r1, r2, state, anim_frame, is_sel)
-  local sprite_key = BEE_PALETTES[state] and state or "unknown"
-  local frames = WIDE_SPRITES[sprite_key]
-  local px = frames[(anim_frame % #frames) + 1]
-  local palette = BEE_PALETTES[sprite_key]
-  local bg = row_bg(is_sel)
-  local x1 = draw_half_block_row(r1, 1, 1, px[1], px[2], palette, bg)
-  local x2 = draw_half_block_row(r2, 1, 1, px[3], px[4], palette, bg)
-  -- Col 6 holds the per-state glyph (aligned with body top for active, lower for idle/unknown).
-  if sprite_key == "idle" or sprite_key == "unknown" then
-    r1:print(x1, 1, bg and cached_style(nil, bg, false, false)(" ") or " ")
-    r2:print(x2, 1, state_mark(sprite_key, anim_frame, false, is_sel))
-  else
-    r1:print(x1, 1, state_mark(sprite_key, anim_frame, false, is_sel))
-    r2:print(x2, 1, bg and cached_style(nil, bg, false, false)(" ") or " ")
-  end
-end
-
-local function draw_narrow_bee(r, state, anim_frame, unread, is_sel)
-  local sprite_key = BEE_PALETTES[state] and state or "unknown"
-  local frames = NARROW_SPRITES[sprite_key]
-  local px = frames[(anim_frame % #frames) + 1]
-  local palette = BEE_PALETTES[sprite_key]
-  local bg = row_bg(is_sel)
-  local x = draw_half_block_row(r, 1, 1, px[1], px[2], palette, bg)
-  x = r:print(x, 1, state_mark(sprite_key, anim_frame, unread, is_sel))
-  return x
 end
 
 local function one_line(s)
@@ -567,6 +564,7 @@ local function get_or_init_instance(b)
     block = b,
     block_id = b.id,
     session_id = sid,
+    image_target = b.options and b.options.image_target,
     width = 80,
     height = 24,
     mode = "wide",
@@ -702,6 +700,20 @@ local function refresh_instance(inst)
     return
   end
 
+  -- A terminal image view has one detached controller. Never leave it running
+  -- after its terminal has gone, including when the split is closed externally.
+  if inst.image_target then
+    local list = rex.call("session.list_blocks", { session_id = sid })
+    if list and list.blocks then
+      local target, detached = false, false
+      for _, block in ipairs(list.blocks) do
+        if block.block_id == inst.image_target and block.creator_name == TERMINAL then target = true end
+        if block.block_id == inst.block_id and block.placement == "detached" then detached = true end
+      end
+      if not target and detached then inst.block:close() return end
+    end
+  end
+  inst.session_label = one_line(view.label)
   local now_sec = os.time()
   local live_items = {}
   local seen_agents = {}
@@ -909,10 +921,17 @@ local function ensure_timers(inst)
   end)
 end
 
-local function move_selection(inst, delta)
+local function board_columns(width)
+  return math.max(1, math.floor(width / MIN_CARD_WIDTH))
+end
+
+local function move_selection(inst, delta, by_row)
   if #inst.items == 0 then return end
   local cur = sync_selection(inst)
-  local next_i = math.max(1, math.min(#inst.items, cur + delta))
+  local columns = by_row and board_columns(inst.width) or 1
+  local row = math.floor((cur - 1) / columns) + delta
+  if row < 0 or row * columns >= #inst.items then return end
+  local next_i = math.min(#inst.items, cur + delta * columns)
   inst.selected_id = inst.items[next_i].block_id
   inst.notice = nil
   inst.block:redraw()
@@ -970,15 +989,6 @@ local function jump_to_item(inst, bid)
     return { ok = false, reason = "pane_closed" }
   end
 
-  -- Clear unread mark for completed agent before focusing target.
-  local live_item = inst.tracked[target_id]
-  if live_item and live_item.state == "done" and live_item.unread then
-    live_item.unread = false
-    if live_item.done_key then inst.dismissed_done[target_id] = live_item.done_key end
-    inst.counts = count_items(inst.items)
-  end
-
-  -- Rex block plugins cannot call rex.client.perform directly; focus_block activates both window and pane on the server.
   local focused, ferr = rex.session.focus_block{ session_id = sid, block_id = target_id }
   if not focused then
     inst.notice = "Focus failed"
@@ -986,218 +996,300 @@ local function jump_to_item(inst, bid)
     return { ok = false, reason = "focus_failed: " .. tostring(ferr) }
   end
 
+  -- A failed jump must leave the completion unread.
+  local live_item = inst.tracked[target_id]
+  if live_item and live_item.state == "done" and live_item.unread then
+    live_item.unread = false
+    if live_item.done_key then inst.dismissed_done[target_id] = live_item.done_key end
+    inst.counts = count_items(inst.items)
+  end
+
   inst.notice = nil
   inst.block:redraw()
   return { ok = true, window_id = target_window, block_id = target_id }
 end
 
-local function render_header(inst, hdr, w)
-  hdr:fill(bar_bg)
-  local c = inst.counts
-  local left
-  if w < 60 then
-    left = string.format("Agents · %d! %d● %d○", c.needs_action, c.working, c.idle)
-    hdr:print(1, 1, bar_bold(trunc(left, w)))
-    return
+local function render_compact_row(r, w, it, sprite_state, anim_frame, is_sel, now_sec)
+  local bg = row_bg(is_sel)
+  local col = r:print(1, 1, state_mark(sprite_state, anim_frame, it.unread, is_sel))
+  local age = format_age(now_sec, it.updated_at_sec)
+  local age_w = rex.text.width(age)
+  local right_x = math.max(col + 2, w - age_w + 1)
+
+  local s_plain = cached_style(nil, bg, false, false)
+  local s_dim = cached_style(nil, bg, false, true)
+  local s_muted = cached_style(MUTED_COLOR, bg, false, false)
+  local s_bold = cached_style(nil, bg, true, false)
+
+  local agent_w = (w < 42) and 5 or 7
+  local tab_w = (w < 42) and 7 or 9
+  col = r:print(col, 1, s_plain(" "))
+  if col < right_x then
+    col = r:print(col, 1, s_bold(trunc(it.agent, math.min(agent_w, right_x - col))))
   end
-  local parts = {
-    string.format("%d needs action", c.needs_action),
-    string.format("%d working", c.working),
-  }
-  if c.done > 0 then parts[#parts + 1] = string.format("%d done", c.done) end
-  parts[#parts + 1] = string.format("%d idle", c.idle)
-  local summary = table.concat(parts, " · ")
-  local right = inst.notice and trunc(inst.notice, math.floor(w / 3)) or ""
-  local max_left = w - (right ~= "" and (rex.text.width(right) + 2) or 0)
-  local full = "Agents  ·  " .. summary
-  if rex.text.width(full) > max_left then
-    hdr:print(1, 1, bar_bold(trunc(full, max_left)))
+  if it.window_label and it.window_label ~= "" and col + 2 < right_x then
+    col = r:print(col, 1, s_plain(" "), s_dim(trunc(it.window_label, math.min(tab_w, right_x - col - 1))))
+  end
+  local avail = right_x - col - 2
+  if avail > 1 then
+    local summary = it.msg ~= "" and it.msg or (it.kind or it.state)
+    if it.exited then summary = "exit: " .. summary end
+    r:print(col, 1, s_plain(" "), s_dim(trunc(summary, avail)))
+  end
+  if age ~= "" and right_x <= w then
+    r:print(right_x, 1, s_muted(age))
+  end
+end
+
+-- Labels may include intentional spacing between separately styled runs.
+local function fit(text, width)
+  if width < 1 then return "" end
+  if rex.text.width(text) <= width then return text end
+  return rex.text.truncate(text, width, "…")
+end
+
+local function divider(ui, y)
+  ui:print(1, y, rule(string.rep("─", ui.width)))
+end
+
+local function counts_text(c)
+  local parts = {}
+  if c.needs_action > 0 then
+    parts[#parts + 1] = c.needs_action == 1 and "1 needs action" or c.needs_action .. " need action"
+  end
+  parts[#parts + 1] = c.working .. " working"
+  if c.done > 0 then parts[#parts + 1] = c.done .. " done" end
+  if c.idle > 0 then parts[#parts + 1] = c.idle .. " idle" end
+  if c.unknown > 0 then parts[#parts + 1] = c.unknown .. " unknown" end
+  return table.concat(parts, " · ")
+end
+
+local function render_header(inst, ui)
+  local w, h = ui.width, ui.height
+  local empty = #inst.items == 0
+  local queen = (w >= 60 and h >= 34) or (empty and w >= 30 and h >= QUEEN_ROWS)
+  local x = queen and QUEEN_WIDTH + 3 or 1
+  local y = queen and 3 or 1
+  if queen then
+    if inst.images then
+      inst.images[1] = { agent = "queen", pose = 1, x = 1, y = 1, cols = QUEEN_WIDTH, rows = QUEEN_ROWS }
+    else
+      draw_queen(ui, 1, 1)
+    end
+  end
+  local label = inst.session_label or ""
+  local title = label ~= "" and ("  " .. label) or ""
+  local suffix = (not empty and not inst.notice and w - x >= 24) and "  [live]" or ""
+  local room = w - x + 1 - 6 - rex.text.width(suffix)
+  ui:print(x, y, accent("Agents"), bold(fit(title, room)), live(suffix))
+  local message = inst.notice or (empty and "No running agents in this session" or counts_text(inst.counts))
+  if not empty and not inst.notice and rex.text.width(message) > w - x + 1 then
+    local c = inst.counts
+    message = string.format("%d! · %d● · %d✓ · %d○", c.needs_action, c.working, c.done, c.idle)
+  end
+  if y < h then
+    local style = inst.notice and cached_style(ERROR_FG, nil, true, false) or muted
+    ui:print(x, y + 1, style(trunc(message, w - x + 1)))
+  end
+  if empty and queen then
+    ui:print(x, y + 2, dim(trunc("pi · agy · codex · claude · opencode · grok", w - x + 1)))
+  end
+  return queen and QUEEN_ROWS or math.min(h, 2)
+end
+
+local function name_style(agent, bg, images)
+  local hue = images and FALLBACK_HUES[(hash_name(agent) % #FALLBACK_HUES) + 1] or hue_for_agent(agent)
+  return cached_style(agent_color(hue, 69, 35, 70), bg, true, false)
+end
+
+local function render_card(inst, ui, x, y, width, it, selected, now)
+  local bg = row_bg(selected)
+  if selected then
+    local fill = sel_bg(string.rep(" ", width - 1))
+    for row = 0, CARD_ROWS - 1 do ui:print(x, y + row, fill) end
+    ui:print(x, y, cached_style(ACCENT, bg, true, false)("›"))
+  end
+  local state = it.exited and "error" or it.state
+  if inst.images then
+    local flying = state == "working" or state == "blocked"
+    local pose = flying and (1 + inst.anim_frame) or (state == "error" and 5 or state == "done" and 4 or 3)
+    inst.images[#inst.images + 1] = {
+      agent = it.agent, pose = pose, x = x + 2, y = y, cols = BEE_WIDTH, rows = CARD_ROWS,
+    }
   else
-    hdr:print(1, 1, bar_bold("Agents"), bar_dim("  ·  "), bar_muted(summary))
+    local bee = member_bee(it.agent, state, inst.anim_frame, selected)
+    for row = 1, CARD_ROWS do
+      ui:print(x + 2, y + row - 1, unpack(bee[row]))
+    end
   end
-  if right ~= "" then
-    hdr:print(math.max(1, w - rex.text.width(right) + 1), 1, err_notice_style(right))
+
+  local text_x, room = x + CARD_TEXT, width - CARD_TEXT - 1
+  local name = trunc(it.agent, room)
+  local secondary = cached_style(MUTED_COLOR, bg, false, false)
+  local tab = it.window_label or ""
+  local rest = room - rex.text.width(name)
+  local tail = (tab ~= "" and rest >= 4) and " · " .. trunc(tab, rest - 3) or ""
+  ui:print(text_x, y, name_style(it.agent, bg, inst.images)(name), secondary(tail))
+
+  local badge = trunc(it.exited and "exited" or state, room - 2)
+  local pos = ui:print(text_x, y + 1, state_mark(state, inst.anim_frame, it.unread, selected),
+    cached_style(STATE_FG[state], bg, false, false)(" " .. badge))
+  local show_kind = it.kind and pos + rex.text.width(it.kind) + 3 <= text_x + room
+  if show_kind then
+    ui:print(pos + 1, y + 1, pill_style(" " .. it.kind .. " "))
+  end
+  local age = format_age(now, it.updated_at_sec)
+  local ago = age == "0s" and "just now" or (age ~= "" and age .. " ago" or "")
+  local extra = it.unread and "unread" or (not show_kind and it.kind)
+  if extra then
+    ago = extra .. (ago ~= "" and " · " .. ago or "")
+  end
+  ui:print(text_x, y + 2, secondary(trunc(ago, room)))
+end
+
+local function render_roster(inst, ui, y, height, sel_idx, now)
+  local cols = board_columns(ui.width)
+  local width = math.floor(ui.width / cols)
+  local total = #inst.items
+  local nrows = math.ceil(total / cols)
+  local titled = height >= CARD_ROWS + 2
+  local visible = math.min(nrows, math.floor((height - (titled and 2 or 0)) / CARD_ROWS))
+  local selected_row = math.floor((sel_idx - 1) / cols)
+  local first = math.max(0, selected_row - visible + 1)
+  if titled then
+    divider(ui, y)
+    local count = total .. (total == 1 and " member" or " members")
+    if visible < nrows then count = count .. " · " .. sel_idx .. "/" .. total end
+    ui:print(1, y + 1, bold("Roster"), muted(fit(" · " .. count, ui.width - 6)))
+    y = y + 2
+  end
+  -- Use spare rows for separation only when all activity and the message still fit.
+  local gap = height >= 2 + nrows * (CARD_ROWS + 1) + total + 2 and 1 or 0
+  for row = 0, visible - 1 do
+    for column = 0, cols - 1 do
+      local i = (first + row) * cols + column + 1
+      local it = inst.items[i]
+      if not it then break end
+      render_card(inst, ui, 1 + column * width, y + row * (CARD_ROWS + gap), width, it, i == sel_idx, now)
+    end
+  end
+  return y + visible * CARD_ROWS + (visible - 1) * gap
+end
+
+local function activity_text(it)
+  if it.msg ~= "" then return it.msg end
+  local tab = it.window_label ~= "" and it.window_label or it.cwd_base
+  local status = it.exited and "exited" or it.kind or it.state
+  return tab and tab ~= "" and (tab .. " · " .. status) or status
+end
+
+local function render_activity(inst, ui, y, rows, sel_idx)
+  local w, total = ui.width, #inst.items
+  divider(ui, y)
+  ui:print(1, y + 1, accent("Activity"), muted(fit(" · " .. total .. " total", w - 8)))
+  local first = math.max(1, sel_idx - rows + 1)
+  local digits = #tostring(total)
+  for offset = 0, rows - 1 do
+    local i = first + offset
+    local it, line = inst.items[i], y + 2 + offset
+    local selected = i == sel_idx
+    local num = string.format("%s #%" .. digits .. "d  ", selected and "›" or " ", i)
+    local x = ui:print(1, line, (selected and accent or muted)(num))
+    if w >= 36 then
+      local time = it.updated_at_sec and os.date("%H:%M", it.updated_at_sec) or "--:--"
+      x = ui:print(x, line, muted(time .. "  "))
+    end
+    local name = trunc(it.agent, 8)
+    x = ui:print(x, line, name_style(it.agent, nil, inst.images)(name))
+    x = x + 10 - rex.text.width(name)
+    if x <= w then ui:print(x, line, (selected and bold or muted)(trunc(activity_text(it), w - x + 1))) end
+  end
+  return y + rows + 2
+end
+
+local HOME = rex.fs.home_dir()
+local function display_directory(path)
+  if path == HOME then return "~" end
+  if path:sub(1, #HOME + 1) == HOME .. "/" then return "~" .. path:sub(#HOME + 1) end
+  return path
+end
+
+local function render_message(inst, ui, y, index)
+  local it, w = inst.items[index], ui.width
+  divider(ui, y)
+  local tab = it.window_label or ""
+  local caption = " · #" .. index .. " " .. it.agent .. (tab ~= "" and " · " .. tab or "")
+  local source = " · " .. (it.source or "?")
+  ui:print(1, y + 1, bold("Message"), muted(fit(caption, w - 7 - rex.text.width(source)) .. source))
+  local line = y + 2
+  local function write(text, style)
+    local wrapped = rex.text.wrap(text, w - 2)
+    if type(wrapped) == "string" then wrapped = { wrapped } end
+    for _, part in ipairs(wrapped or {}) do
+      if line > ui.height then return end
+      ui:print(3, line, style(trunc(part, w - 2)))
+      line = line + 1
+    end
+  end
+  if inst.detail_open then
+    local status = it.exited and "exit " .. tostring(it.exit_code or "?") or it.state
+    write(status .. (it.kind and " · " .. it.kind or "") .. " · pid " .. tostring(it.pid or "-"), muted)
+    write(it.block_id, muted)
+    write(it.cwd ~= "" and it.cwd or "-", muted)
+  elseif it.cwd ~= "" and line < ui.height then
+    write(trunc("Directory · " .. display_directory(it.cwd), w - 2), muted)
+  end
+  if it.msg ~= "" then
+    write(it.msg, cached_style(nil, nil, false, false))
+  else
+    local status = it.exited and "Exited with error" or it.kind or it.state
+    local time = it.updated_at_sec and os.date("%H:%M:%S", it.updated_at_sec)
+    write(status .. (time and " · updated " .. time or ""), dim)
   end
 end
 
-local function render_detail_drawer(inst, drawer, item)
-  local w, h = drawer.width, drawer.height
+local function render_board(inst, ui, sel_idx)
+  local h, w = ui.height, ui.width
   if h <= 0 or w <= 0 then return end
-  drawer:fill(drawer_bg)
-  local sep = string.rep("─", w)
-  drawer:print(1, 1, cached_style(MUTED_COLOR, DRAWER_BG_COLOR, false, false)(sep))
-  if h == 1 then return end
-  if not item then
-    drawer:print(2, 2, cached_style(MUTED_COLOR, DRAWER_BG_COLOR, false, false)("No agent selected"))
+  local total = #inst.items
+  if total == 0 then render_header(inst, ui) return end
+  local now = os.time()
+  local y = h >= 5 and render_header(inst, ui) + 1 or 1
+  local available = h - y + 1
+  if w < 18 or available < CARD_ROWS then
+    local first = math.max(1, sel_idx - available + 1)
+    for i = first, math.min(total, first + available - 1) do
+      local item = inst.items[i]
+      local row = ui:row(y + i - first)
+      if i == sel_idx then row:fill(sel_bg) end
+      render_compact_row(row, w, item, item.exited and "error" or item.state, inst.anim_frame, i == sel_idx, now)
+    end
     return
   end
-  local line = 2
-  local state_lbl = item.state .. (item.exited and (" (exit " .. tostring(item.exit_code or "?") .. ")") or "")
-  if item.kind then state_lbl = state_lbl .. " · " .. item.kind end
-  local meta1 = string.format("%s  [%s]  %s  pid:%s  %s",
-    item.agent, state_lbl, item.window_label or "", tostring(item.pid or "-"), item.source or "?")
-  drawer:print(2, line, cached_style(nil, DRAWER_BG_COLOR, true, false)(trunc(meta1, math.max(1, w - 2))))
-  line = line + 1
-  if line <= h then
-    local meta2 = string.format("cwd: %s  ·  %s", item.cwd ~= "" and item.cwd or "-", item.block_id)
-    drawer:print(2, line, cached_style(MUTED_COLOR, DRAWER_BG_COLOR, false, false)(trunc(meta2, math.max(1, w - 2))))
-    line = line + 1
+
+  -- Always fit one complete card row. Prefer the selected message over a clipped row.
+  local reserve = inst.detail_open and 7 or 4
+  if available < CARD_ROWS + reserve then reserve = 0 end
+  y = render_roster(inst, ui, y, available - reserve, sel_idx, now)
+  local remaining = h - y + 1
+  local activity_rows = math.min(total, remaining - reserve - 2)
+  if activity_rows > 0 and w >= 28 then
+    y = render_activity(inst, ui, y, activity_rows, sel_idx)
   end
-  if line <= h then
-    local body_msg = item.msg ~= "" and item.msg or "(no status message)"
-    local wrapped = rex.text.wrap(body_msg, math.max(1, w - 3))
-    local d_txt = cached_style(nil, DRAWER_BG_COLOR, false, false)
-    if type(wrapped) == "table" then
-      for _, wl in ipairs(wrapped) do
-        if line > h then break end
-        drawer:print(2, line, d_txt(wl))
-        line = line + 1
-      end
-    elseif type(wrapped) == "string" then
-      for wl in (wrapped .. "\n"):gmatch("([^\r\n]*)\r?\n") do
-        if line > h then break end
-        drawer:print(2, line, d_txt(wl))
-        line = line + 1
-      end
-    end
-  end
-end
-
-local function compute_top_idx(sel_idx, visible, total)
-  if total <= visible then return 1 end
-  local top_idx = 1
-  if sel_idx > visible then
-    top_idx = sel_idx - visible + 1
-  end
-  return math.max(1, math.min(top_idx, total - visible + 1))
-end
-
-local function render_narrow_rows(inst, body, sel_idx, now_sec)
-  local w, h = body.width, body.height
-  if h <= 0 or w <= 0 then return end
-  local visible = math.max(1, h)
-  local top_idx = compute_top_idx(sel_idx, visible, #inst.items)
-  local y = 1
-  for i = top_idx, #inst.items do
-    if y > h then break end
-    local it = inst.items[i]
-    local is_sel = (i == sel_idx)
-    local bg = row_bg(is_sel)
-    local r = body:row(y)
-    if is_sel then r:fill(sel_bg) end
-    local sprite_state = it.exited and "error" or it.state
-    local col = draw_narrow_bee(r, sprite_state, inst.anim_frame, it.unread, is_sel)
-    local age = format_age(now_sec, it.updated_at_sec)
-    local age_w = rex.text.width(age)
-    local right_x = math.max(col + 2, w - age_w + 1)
-
-    local s_plain = cached_style(nil, bg, false, false)
-    local s_dim = cached_style(nil, bg, false, true)
-    local s_muted = cached_style(MUTED_COLOR, bg, false, false)
-    local s_bold = cached_style(nil, bg, true, false)
-
-    local agent_w = (w < 42) and 5 or 7
-    local tab_w = (w < 42) and 7 or 9
-    col = r:print(col, 1, s_plain(" "))
-    if col < right_x then
-      col = r:print(col, 1, s_bold(trunc(it.agent, math.min(agent_w, right_x - col))))
-    end
-    if it.window_label and it.window_label ~= "" and col + 2 < right_x then
-      col = r:print(col, 1, s_plain(" "), s_dim(trunc(it.window_label, math.min(tab_w, right_x - col - 1))))
-    end
-    local avail = right_x - col - 2
-    if avail > 1 then
-      local summary = it.msg ~= "" and it.msg or (it.kind or it.state)
-      if it.exited then summary = "exit: " .. summary end
-      r:print(col, 1, s_plain(" "), s_dim(trunc(summary, avail)))
-    end
-    if age ~= "" and right_x <= w then
-      r:print(right_x, 1, s_muted(age))
-    end
-    y = y + 1
-  end
-end
-
-local function render_wide_rows(inst, body, sel_idx, now_sec)
-  local w, h = body.width, body.height
-  if h < 2 or w <= 0 then return end
-  local rows_per = 2
-  local visible = math.max(1, math.floor(h / rows_per))
-  local top_idx = compute_top_idx(sel_idx, visible, #inst.items)
-  local y = 1
-  for i = top_idx, #inst.items do
-    if y + 1 > h then break end
-    local it = inst.items[i]
-    local is_sel = (i == sel_idx)
-    local bg = row_bg(is_sel)
-    local r1 = body:row(y)
-    local r2 = body:row(y + 1)
-    if is_sel then
-      r1:fill(sel_bg)
-      r2:fill(sel_bg)
-    end
-
-    local sprite_state = it.exited and "error" or it.state
-    draw_wide_bee(r1, r2, sprite_state, inst.anim_frame, is_sel)
-
-    local s_state = cached_style(STATE_FG[sprite_state] or MUTED_COLOR, bg, true, false)
-    local s_bold = cached_style(nil, bg, true, false)
-    local s_plain = cached_style(nil, bg, false, false)
-    local s_dim = cached_style(nil, bg, false, true)
-    local s_muted = cached_style(MUTED_COLOR, bg, false, false)
-    local s_unread = cached_style(UNREAD_COLOR, bg, true, false)
-
-    local age = format_age(now_sec, it.updated_at_sec)
-    local badge = it.exited and "exited" or it.state
-    local right_x = math.max(8, w - rex.text.width(age) + 1)
-    local col = 8
-    col = r1:print(col, 1, s_state(badge), s_plain("  "), s_bold(it.agent))
-    if it.window_label and it.window_label ~= "" and col + 3 < right_x then
-      col = r1:print(col, 1, s_dim("  "), s_plain(trunc(it.window_label, math.max(1, right_x - col - 4))))
-    end
-    if it.kind and col + rex.text.width(it.kind) + 4 < right_x then
-      col = r1:print(col, 1, s_plain("  "), pill_style(" " .. it.kind .. " "))
-    end
-    if it.unread and col + 3 < right_x then
-      r1:print(col, 1, s_plain(" "), s_unread("●"))
-    end
-    r1:print(right_x, 1, s_muted(age))
-
-    local tag_cwd = it.cwd_base ~= "" and it.cwd_base or "-"
-    local tag_tab = it.window_label or ""
-    local tag = tag_cwd .. (tag_tab ~= "" and (" · " .. tag_tab) or "") .. " · " .. (it.source or "?")
-    local max_tag = math.min(rex.text.width(tag), math.max(10, math.floor(w * 0.42)))
-    local tag_s = trunc(tag, max_tag)
-    local tag_x = math.max(9, w - rex.text.width(tag_s) + 1)
-    local sum_max = math.max(1, tag_x - 9)
-    local summary = it.msg ~= "" and it.msg or (it.exited and "Exited with error" or it.state)
-    r2:print(8, 1, s_dim(trunc(summary, sum_max)))
-    r2:print(tag_x, 1, s_muted(tag_s))
-
-    y = y + rows_per
-  end
+  if h - y + 1 >= 3 then render_message(inst, ui, y, sel_idx) end
 end
 
 local function render_footer(inst, ftr, w)
   ftr:fill(bar_bg)
-  if w < 60 then
-    ftr:hints{
-      { key = "j/k", label = "nav" },
-      { key = "↵", label = "go" },
-      { key = "d", label = "info" },
-      { key = "x", label = "clr" },
-      { key = "q", label = "quit" },
-    }
-  else
-    ftr:hints{
-      { key = "j/k", label = "move" },
-      { key = "↵", label = "jump" },
-      { key = "d", label = inst.detail_open and "hide detail" or "detail" },
-      { key = "x", label = "dismiss" },
-      { key = "r", label = "refresh" },
-      { key = "q", label = "close" },
-    }
-  end
+  local hints = {
+    { key = w < 56 and "↑↓" or "←→↑↓", label = "move" },
+    { key = "Enter", label = "jump" },
+    { key = "d", label = inst.detail_open and "less" or "info" },
+  }
+  if w >= 54 then hints[#hints + 1] = { key = "x", label = "clear" } end
+  if w >= 70 then hints[#hints + 1] = { key = "r", label = "refresh" } end
+  hints[#hints + 1] = { key = "q", label = "quit" }
+  ftr:hints(hints)
 end
 
 -- Subscribe once globally to Rex invalidation events.
@@ -1248,40 +1340,10 @@ local bt = rex.block_type{
       end)
     end
 
-    local hdr, rest = ui:cut_top(1)
-    local body, ftr = rest:cut_bottom(1)
+    inst.images = inst.image_target and not b.options.text_only and {} or nil
+    local board, ftr = ui:cut_bottom(1)
     local sel_idx = sync_selection(inst)
-    local sel_item = (sel_idx > 0) and inst.items[sel_idx] or nil
-
-    local drawer = nil
-    if inst.detail_open and body.height >= 5 then
-      body, drawer = body:cut_bottom(math.min(6, math.floor(body.height / 2)))
-    end
-
-    render_header(inst, hdr, ui.width)
-
-    if #inst.items == 0 then
-      local msg_y = math.max(1, math.min(body.height, 2))
-      if body.height >= 2 and body.width >= 16 then
-        local r1 = body:row(msg_y)
-        local r2 = body:row(math.min(body.height, msg_y + 1))
-        draw_wide_bee(r1, r2, "idle", 0, false)
-        r1:print(8, 1, muted(trunc("No running agents in this session", math.max(1, body.width - 8))))
-        if msg_y + 1 <= body.height then
-          r2:print(8, 1, dim(trunc("Supported: pi, agy, codex, claude, opencode, grok", math.max(1, body.width - 8))))
-        end
-      else
-        body:print(2, msg_y, muted(trunc("No running agents in this session", math.max(1, body.width - 2))))
-      end
-    elseif inst.mode == "narrow" then
-      render_narrow_rows(inst, body, sel_idx, os.time())
-    else
-      render_wide_rows(inst, body, sel_idx, os.time())
-    end
-
-    if drawer then
-      render_detail_drawer(inst, drawer, sel_item)
-    end
+    render_board(inst, board, sel_idx)
     render_footer(inst, ftr, ui.width)
   end,
   close = function(b)
@@ -1312,9 +1374,13 @@ bt.on.resize = function(b, ev)
 end
 
 bt.keys["j"] = function(b) move_selection(get_or_init_instance(b), 1) end
-bt.keys["down"] = function(b) move_selection(get_or_init_instance(b), 1) end
 bt.keys["k"] = function(b) move_selection(get_or_init_instance(b), -1) end
-bt.keys["up"] = function(b) move_selection(get_or_init_instance(b), -1) end
+bt.keys["right"] = bt.keys["j"]
+bt.keys["left"] = bt.keys["k"]
+bt.keys["l"] = bt.keys["right"]
+bt.keys["h"] = bt.keys["left"]
+bt.keys["down"] = function(b) move_selection(get_or_init_instance(b), 1, true) end
+bt.keys["up"] = function(b) move_selection(get_or_init_instance(b), -1, true) end
 bt.keys["enter"] = function(b) jump_to_item(get_or_init_instance(b)) end
 bt.keys["d"] = function(b)
   local inst = get_or_init_instance(b)
@@ -1329,6 +1395,18 @@ bt.keys["r"] = function(b)
   b:redraw()
 end
 bt.keys["q"] = function(b) b:close() end
+
+-- Report the image slots reserved during the latest draw.
+bt.methods["image_frame"] = {
+  description = "Return the presentation block ID and the current PNG placements.",
+  run = function(b)
+    local inst = get_or_init_instance(b)
+    return {
+      target = inst.image_target,
+      images = rex.json.array(inst.images or {}),
+    }
+  end,
+}
 
 bt.methods["snapshot"] = {
   description = "Return the current Agents view snapshot and counters.",
@@ -1377,7 +1455,7 @@ bt.methods["select"] = {
 }
 
 bt.methods["toggle_detail"] = {
-  description = "Toggle the bottom detail drawer.",
+  description = "Toggle extra details about the selected agent.",
   run = function(b)
     local inst = get_or_init_instance(b)
     inst.detail_open = not inst.detail_open
