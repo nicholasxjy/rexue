@@ -240,6 +240,187 @@ class AgentsSteps(RexueBase):
             assert(s4.ring[#s4.ring].kind == "prompt")
         """)
 
+    def test_streaming_merge_pi_tools_and_summary_cap(self):
+        self.check(r"""
+            -- Streaming prefix growth merges in place instead of creating half + full duplicates.
+            local st = steps.new_state()
+            assert(steps.ingest_frame(st, "pi", "我会按 commit 技能的流程核对工作区", 1))
+            assert(steps.ingest_frame(st, "pi", "我会按 commit 技能的流程核对工作区，确认提交内容与刚才验收的版本一致，再创建本地提交。", 2))
+            assert(#st.ring == 1, "expected 1 merged entry, got " .. #st.ring)
+            assert(st.ring[1].text:find("再创建本地提交", 1, true), st.ring[1].text)
+            -- Reverse truncation is ignored.
+            assert(not steps.ingest_frame(st, "pi", "我会按 commit 技能的流程核对工作区", 3))
+            assert(#st.ring == 1)
+
+            local st2 = steps.new_state()
+            assert(steps.ingest_frame(st2, "pi", "工作区已干净，本地领先 origin/main 两", 1))
+            assert(steps.ingest_frame(st2, "pi", "工作区已干净，本地领先 origin/main 两个提交，尚未推送。", 2))
+            assert(#st2.ring == 1, "expected 1 merged entry, got " .. #st2.ring)
+
+            local st3 = steps.new_state()
+            assert(steps.ingest_frame(st3, "agy", "请重新打", 1))
+            assert(steps.ingest_frame(st3, "agy", "请重新打开一次 Agents 面板", 2))
+            assert(#st3.ring == 1, "expected 1 merged entry, got " .. #st3.ring)
+
+            -- Wrapped-line suffix merge eliminates re-flowed trailing fragments.
+            local st4 = steps.new_state()
+            assert(steps.ingest_frame(st4, "agy", "config check && rex config reload（已通过，重载至 generation: 62）。", 1))
+            assert(steps.ingest_frame(st4, "agy", "已将工作区的 rexue_agents.lua 同步，并执行 rex config check && rex config reload（已通过，重载至 generation: 62）。", 2))
+            assert(#st4.ring == 1, "expected 1 suffix-merged entry, got " .. #st4.ring)
+
+            -- Digit boundary guard: "Running step 1" must NOT merge into "Running step 10".
+            local st5 = steps.new_state()
+            assert(steps.ingest_frame(st5, "codex", "• Running step 1", 1))
+            assert(steps.ingest_frame(st5, "codex", "• Running step 10", 2))
+            assert(#st5.ring == 2, "expected 2 entries across digit boundary, got " .. #st5.ring)
+
+            -- Real pi screen markers: ▎ header echo filtered, New session started filtered,
+            -- │ ✓ Skill commit / │ ✓ Ran 2 commands recognized as result steps,
+            -- and summary cap preserves tool steps.
+            assert(steps.is_prompt_input_echo("▎ 提交改动 7:16 PM"))
+            local st6 = steps.new_state()
+            assert(not steps.ingest_frame(st6, "pi", "    ✓ New session started\n  ▎ 提交改动 7:16 PM", 1))
+            assert(#st6.ring == 0, "expected 0 entries for pi idle/header, got " .. #st6.ring)
+            assert(steps.ingest_frame(st6, "pi", "  │ ✓ Skill commit\n  │ ✓ Ran 2 commands", 2))
+            assert(#st6.ring == 2, "expected 2 pi tool entries, got " .. #st6.ring)
+            assert(st6.ring[1].kind == "result" and st6.ring[1].text == "Skill commit", st6.ring[1].text)
+            assert(st6.ring[2].kind == "result" and st6.ring[2].text == "Ran 2 commands", st6.ring[2].text)
+            for i = 1, 5 do
+              steps.ingest_frame(st6, "pi", string.format("这是第 %d 条独立的中文说明摘要内容，用来验证上限。", i), 10 + i)
+            end
+            local summaries, tools = 0, 0
+            local kept_summaries = {}
+            for _, e in ipairs(st6.ring) do
+              if e.kind == "summary" then
+                summaries = summaries + 1
+                kept_summaries[#kept_summaries + 1] = e.text
+              end
+              if e.text == "Skill commit" or e.text == "Ran 2 commands" then tools = tools + 1 end
+            end
+            assert(tools == 2, "tool steps were evicted by summaries: " .. tools)
+            assert(summaries == steps.MAX_SUMMARIES, "expected exact summary cap " .. steps.MAX_SUMMARIES .. ", got " .. summaries)
+            assert(kept_summaries[1]:find("第 4 条", 1, true), kept_summaries[1])
+            assert(kept_summaries[2]:find("第 5 条", 1, true), kept_summaries[2])
+        """)
+
+    def test_status_transitions_distinct_tools_cross_source_and_banner(self):
+        self.check(r"""
+            -- Item 1: same-text tool status transitions update kind/fingerprint in place;
+            -- stable repeats do not churn; multi-line simultaneous transitions update right entries.
+            local s1 = steps.new_state()
+            assert(steps.ingest_frame(s1, "pi", "  │ ✓ Skill commit", 1))
+            assert(#s1.ring == 1 and s1.ring[1].kind == "result" and s1.ring[1].text == "Skill commit")
+            local fp_ok = steps.fingerprint(s1)
+            assert(steps.ingest_frame(s1, "pi", "  │ ✗ Skill commit", 2))
+            assert(#s1.ring == 1 and s1.ring[1].kind == "error" and s1.ring[1].text == "Skill commit")
+            assert(steps.fingerprint(s1) ~= fp_ok)
+            assert(not steps.ingest_frame(s1, "pi", "  │ ✗ Skill commit", 3))
+
+            local s1b = steps.new_state()
+            assert(steps.ingest_frame(s1b, "pi", "  │ ● Skill commit", 1))
+            assert(s1b.ring[1].kind == "step")
+            assert(steps.ingest_frame(s1b, "pi", "  │ ✓ Skill commit", 2))
+            assert(#s1b.ring == 1 and s1b.ring[1].kind == "result")
+            assert(steps.ingest_frame(s1b, "pi", "  │ ✗ Skill commit", 3))
+            assert(#s1b.ring == 1 and s1b.ring[1].kind == "error")
+
+            local s1c = steps.new_state()
+            assert(steps.ingest_frame(s1c, "pi", "  │ ● Skill commit\n  │ ● Ran 2 commands", 1))
+            assert(#s1c.ring == 2 and s1c.ring[1].kind == "step" and s1c.ring[2].kind == "step")
+            assert(steps.ingest_frame(s1c, "pi", "  │ ✓ Skill commit\n  │ ✗ Ran 2 commands", 2))
+            assert(#s1c.ring == 2)
+            assert(s1c.ring[1].text == "Skill commit" and s1c.ring[1].kind == "result")
+            assert(s1c.ring[2].text == "Ran 2 commands" and s1c.ring[2].kind == "error")
+
+            local s1d = steps.new_state()
+            assert(steps.ingest_frame(s1d, "pi", "  │ ✗ Ran 2 commands: 0 passed", 1))
+            assert(#s1d.ring == 1 and s1d.ring[1].kind == "error", "expected error, got " .. tostring(s1d.ring[1] and s1d.ring[1].kind))
+
+            -- Item 2: distinct tool commands and file paths are never swallowed by streaming merge.
+            local s2a = steps.new_state()
+            assert(steps.ingest_frame(s2a, "agy", "▸ Reading src/foo\n▸ Reading src/foo.lua", 1))
+            assert(#s2a.ring == 2, "expected 2 entries, got " .. #s2a.ring)
+            assert(s2a.ring[1].text == "Reading src/foo" and s2a.ring[2].text == "Reading src/foo.lua")
+
+            local s2b = steps.new_state()
+            assert(steps.ingest_frame(s2b, "agy", "▸ Reading src/foo.lua\n▸ Reading src/foo", 1))
+            assert(#s2b.ring == 2, "expected 2 entries (reverse), got " .. #s2b.ring)
+            assert(s2b.ring[1].text == "Reading src/foo.lua" and s2b.ring[2].text == "Reading src/foo")
+
+            local s2c = steps.new_state()
+            assert(steps.ingest_frame(s2c, "codex", "• Running make\n• Reading docs", 1))
+            assert(steps.ingest_frame(s2c, "codex", "• Running make\n• Reading docs\n• Running make test", 2))
+            assert(#s2c.ring == 3, "expected 3 entries, got " .. #s2c.ring)
+            assert(s2c.ring[1].text == "Running make" and s2c.ring[2].text == "Reading docs" and s2c.ring[3].text == "Running make test")
+
+            -- Item 3: cross-source exact-key dedup preserves authoritative L1 entry.
+            local s3 = steps.new_state()
+            assert(steps.push_anchor(s3, "Reading main.lua", "L1", "L1", 0))
+            assert(not steps.ingest_frame(s3, "pi", "Reading main.lua", 1))
+            assert(#s3.ring == 1 and s3.ring[1].source == "L1" and s3.ring[1].kind == "L1")
+
+            -- Item 4: only standalone startup banner is suppressed; errors/commands mentioning it stay.
+            local s4a = steps.new_state()
+            assert(not steps.ingest_frame(s4a, "pi", "    ✓ New session started", 1))
+            assert(#s4a.ring == 0)
+            local s4b = steps.new_state()
+            assert(steps.ingest_frame(s4b, "pi", "Error: new session started unexpectedly", 1))
+            assert(#s4b.ring == 1 and s4b.ring[1].kind == "error")
+            local s4c = steps.new_state()
+            assert(steps.ingest_frame(s4c, "pi", "$ echo new session started", 1))
+            assert(#s4c.ring == 1 and s4c.ring[1].kind == "step")
+        """)
+
+    def test_same_name_tool_slot_binding(self):
+        self.check(r"""
+            -- Helper to read exact kinds sequence.
+            local function kinds(st)
+              local out = {}
+              for i, e in ipairs(st.ring) do out[i] = e.kind end
+              return table.concat(out, ",")
+            end
+
+            -- 1. Separated same-name simultaneous transition (error/result/result, never result/result/error).
+            local a = steps.new_state()
+            assert(steps.ingest_frame(a, "pi", "  │ ● Ran 2 commands\n  │ ● Write file\n  │ ● Ran 2 commands", 1))
+            assert(#a.ring == 3 and kinds(a) == "step,step,step", kinds(a))
+            assert(steps.ingest_frame(a, "pi", "  │ ✗ Ran 2 commands\n  │ ✓ Write file\n  │ ✓ Ran 2 commands", 2))
+            assert(#a.ring == 3 and kinds(a) == "error,result,result", kinds(a))
+            assert(not steps.ingest_frame(a, "pi", "  │ ✗ Ran 2 commands\n  │ ✓ Write file\n  │ ✓ Ran 2 commands", 3))
+
+            -- 2. Separated same-name single transition (1st fails, 3rd remains step, then 3rd succeeds).
+            local b = steps.new_state()
+            assert(steps.ingest_frame(b, "pi", "  │ ● Ran 2 commands\n  │ ● Write file\n  │ ● Ran 2 commands", 1))
+            assert(steps.ingest_frame(b, "pi", "  │ ✗ Ran 2 commands\n  │ ● Write file\n  │ ● Ran 2 commands", 2))
+            assert(#b.ring == 3 and kinds(b) == "error,step,step", kinds(b))
+            assert(steps.ingest_frame(b, "pi", "  │ ✗ Ran 2 commands\n  │ ● Write file\n  │ ✓ Ran 2 commands", 3))
+            assert(#b.ring == 3 and kinds(b) == "error,step,result", kinds(b))
+
+            -- 3. Adjacent same-name tools: simultaneous, single, and incremental arrival.
+            local c = steps.new_state()
+            assert(steps.ingest_frame(c, "pi", "  │ ● Ran 2 commands\n  │ ● Ran 2 commands", 1))
+            assert(#c.ring == 2 and kinds(c) == "step,step", kinds(c))
+            assert(steps.ingest_frame(c, "pi", "  │ ✗ Ran 2 commands\n  │ ● Ran 2 commands", 2))
+            assert(#c.ring == 2 and kinds(c) == "error,step", kinds(c))
+            assert(steps.ingest_frame(c, "pi", "  │ ✗ Ran 2 commands\n  │ ✓ Ran 2 commands", 3))
+            assert(#c.ring == 2 and kinds(c) == "error,result", kinds(c))
+            assert(not steps.ingest_frame(c, "pi", "  │ ✗ Ran 2 commands\n  │ ✓ Ran 2 commands", 4))
+
+            local d = steps.new_state()
+            assert(steps.ingest_frame(d, "pi", "  │ ● Ran 2 commands", 1))
+            assert(steps.ingest_frame(d, "pi", "  │ ✓ Ran 2 commands\n  │ ● Ran 2 commands", 2))
+            assert(#d.ring == 2 and kinds(d) == "result,step", kinds(d))
+            assert(steps.ingest_frame(d, "pi", "  │ ✓ Ran 2 commands\n  │ ✗ Ran 2 commands", 3))
+            assert(#d.ring == 2 and kinds(d) == "result,error", kinds(d))
+
+            -- 4. Scrolled-off-top tail alignment preserves earlier result and updates the remaining line.
+            local e = steps.new_state()
+            assert(steps.ingest_frame(e, "pi", "  │ ✓ Ran 2 commands\n  │ ● Write file\n  │ ● Ran 2 commands", 1))
+            assert(#e.ring == 3 and kinds(e) == "result,step,step", kinds(e))
+            assert(steps.ingest_frame(e, "pi", "  │ ✓ Write file\n  │ ✗ Ran 2 commands", 2))
+            assert(#e.ring == 3 and kinds(e) == "result,result,error", kinds(e))
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()

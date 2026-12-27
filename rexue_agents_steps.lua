@@ -3,6 +3,7 @@
 local M = {}
 
 M.MAX_STEPS = 8
+M.MAX_SUMMARIES = 2
 M.MAX_EDGE_KEYS = 64
 
 local ESC = string.char(27)
@@ -16,6 +17,7 @@ local SPINNER_PREFIXES = {
 
 local BULLET_PREFIXES = {
   "⏺", "▸", "▾", "→", "┃", "•", "└", "⎿", "│", "·",
+  "✓", "✗", "✕", "●", "✦",
 }
 
 -- Box-drawing / block-art UTF-8 literals (never place multi-byte UTF-8 inside Lua [...]).
@@ -41,6 +43,7 @@ local STEP_VERBS = {
   "^reading ", "^editing ", "^edited ", "^writing ", "^wrote ", "^updated ",
   "^creating ", "^created ", "^running ", "^ran ", "^inspecting ", "^searching ",
   "^bash%(", "^search%(", "^read ", "^edit ", "^grep ", "^bash ", "^%$ ",
+  "^skill ", "^write ", "^find ", "^ls ", "^patch ", "^subagent ",
 }
 
 local function text_width(s)
@@ -167,6 +170,10 @@ local function is_generic_chrome(s)
     or low:find("ask anything", 1, true) then
     return true
   end
+  local banner = strip_utf8_prefixes(s, { "✓", "·", "•" }, true):lower():gsub("%s+$", "")
+  if banner == "new session started" or banner == "new session started." then
+    return true
+  end
   for i = 1, #CHROME_HINTS do
     if low:find(CHROME_HINTS[i], 1, true) then
       if not low:find("allow", 1, true) and not low:find("trust", 1, true) and not low:find("[y/n]", 1, true) then
@@ -243,13 +250,27 @@ end
 
 local function is_prompt_input_echo(s, low)
   local has_prefix = (s:sub(1, 1) == ">" and not s:match("^>[=>]"))
-    or starts_with_any(s, { "❯", "›" })
+    or starts_with_any(s, { "❯", "›", "▎" })
   if not has_prefix then return false end
   return not is_explicit_permission_phrase(low)
 end
 
 local function classify_step(s, agent)
   local low = s:lower()
+  local unboxed = strip_utf8_prefixes(M.strip_spinner_and_timer(s), { "│" }, true)
+  local body = strip_utf8_prefixes(M.strip_spinner_and_timer(s), BULLET_PREFIXES, true)
+  local body_low = body:lower()
+  local matches_verb = false
+  for i = 1, #STEP_VERBS do
+    if body_low:match(STEP_VERBS[i]) then
+      matches_verb = true
+      break
+    end
+  end
+  -- Explicit failure symbols take precedence over generic words like "passed".
+  if (agent == "pi" or matches_verb) and starts_with_any(unboxed, { "✗ ", "✕ " }) then
+    return "error"
+  end
   -- Error / failure signals (exclude zero-failure summaries such as "0 failed").
   local nonzero_failed = low
     :gsub("%f[%d]0%s+failed%f[%W]", "")
@@ -270,13 +291,13 @@ local function classify_step(s, agent)
     or low:match("%d+ more actions") then
     return "result"
   end
-  -- Generic action/tool verbs (after stripping safe UTF-8 bullet prefixes)
-  local body = strip_utf8_prefixes(M.strip_spinner_and_timer(s), BULLET_PREFIXES, true)
-  local body_low = body:lower()
-  for i = 1, #STEP_VERBS do
-    if body_low:match(STEP_VERBS[i]) then
-      return "step"
-    end
+  -- Explicit success / in-progress tool symbols (pi or verb-matched lines)
+  if agent == "pi" or matches_verb then
+    if starts_with_any(unboxed, { "✓ " }) then return "result" end
+    if starts_with_any(unboxed, { "● " }) then return "step" end
+  end
+  if matches_verb then
+    return "step"
   end
   -- Controlled thin per-CLI cues (only run after chrome filtering above)
   if agent == "claude" and starts_with_any(s, { "⏺", "⎿" }) then
@@ -331,7 +352,7 @@ function M.new_state()
     edge_size = 0,
     frame_num = 0,
     last_raw = nil,
-    prev_frame_counts = nil,
+    prev_frame_slots = nil,
     last_l1_sig = nil,
     fp = "",
   }
@@ -341,11 +362,37 @@ function M.fingerprint(st)
   return (st and st.fp) or ""
 end
 
+local function digit_boundary_conflict(shorter, longer)
+  return shorter:match("%d$") ~= nil and longer:sub(#shorter + 1, #shorter + 1):match("%d") ~= nil
+end
+
+local function entry_in_ring(st, target)
+  if not target then return false end
+  for i = 1, #st.ring do
+    if st.ring[i] == target then return true end
+  end
+  return false
+end
+
+local function update_slot_entry(st, entry, text, new_kind, now_sec)
+  if not entry_in_ring(st, entry) then return false, false end
+  if entry.source ~= "text" then return false, true end
+  local clean = M.strip_controls(text)
+  if clean == "" then return false, true end
+  local old_fp = st.fp
+  entry.kind = new_kind
+  entry.text = clean
+  entry.ts = now_sec
+  entry.frame_num = st.frame_num
+  recompute_fp(st)
+  return st.fp ~= old_fp, true
+end
+
 local function push_entry(st, text, kind, source, now_sec, fixed_key)
   local clean = M.strip_controls(text)
-  if clean == "" then return false end
+  if clean == "" then return false, nil end
   local key = fixed_key or step_key(clean)
-  if key == "" then return false end
+  if key == "" then return false, nil end
   local old_fp = st.fp
   local n = #st.ring
   if fixed_key then
@@ -359,41 +406,111 @@ local function push_entry(st, text, kind, source, now_sec, fixed_key)
           cur.source = source
           cur.ts = now_sec
           recompute_fp(st)
-          return st.fp ~= old_fp
+          return st.fp ~= old_fp, cur
         end
-        return false
+        return false, cur
       end
     end
-  elseif n > 0 and st.ring[n].key == key then
-    local cur = st.ring[n]
-    if cur.text ~= clean or cur.kind ~= kind then
-      cur.text = clean
-      cur.kind = kind
-      cur.source = source
-      cur.ts = now_sec
-      recompute_fp(st)
-      return st.fp ~= old_fp
+  elseif source ~= "text" then
+    if n > 0 and st.ring[n].key == key then
+      local cur = st.ring[n]
+      if cur.text ~= clean or cur.kind ~= kind or cur.source ~= source then
+        cur.text = clean
+        cur.kind = kind
+        cur.source = source
+        cur.ts = now_sec
+        cur.frame_num = st.frame_num
+        recompute_fp(st)
+        return st.fp ~= old_fp, cur
+      end
+      return false, cur
     end
-    return false
+  else
+    -- Cross-source exact-key dedup: preserve authoritative L1/anchor records against screen echoes.
+    if n > 0 then
+      for i = n, math.max(1, n - 2), -1 do
+        local cur = st.ring[i]
+        if cur.source ~= "text" and cur.key == key then
+          return false, cur
+        end
+      end
+    end
+    -- Restrict streaming prefix/suffix merges strictly to cross-frame prose summaries so
+    -- distinct tool commands, file paths, and permission prompts are never swallowed.
+    if kind == "summary" and n > 0 then
+      for i = n, math.max(1, n - 1), -1 do
+        local cur = st.ring[i]
+        if cur.source == "text" and cur.kind == "summary" and cur.frame_num ~= st.frame_num then
+          if #cur.key >= 6 and #key > #cur.key and key:sub(1, #cur.key) == cur.key
+            and not digit_boundary_conflict(cur.key, key) then
+            cur.key = key
+            cur.text = clean
+            cur.kind = kind
+            cur.ts = now_sec
+            cur.frame_num = st.frame_num
+            recompute_fp(st)
+            return st.fp ~= old_fp, cur
+          end
+          if #key >= 6 and #cur.key > #key and cur.key:sub(1, #key) == key
+            and not digit_boundary_conflict(key, cur.key) then
+            return false, cur
+          end
+          if #cur.key >= 10 and #key > #cur.key and key:sub(-#cur.key) == cur.key then
+            cur.key = key
+            cur.text = clean
+            cur.kind = kind
+            cur.ts = now_sec
+            cur.frame_num = st.frame_num
+            recompute_fp(st)
+            return st.fp ~= old_fp, cur
+          end
+          if #key >= 10 and #cur.key > #key and cur.key:sub(-#key) == key then
+            return false, cur
+          end
+        end
+      end
+    end
   end
-  st.ring[n + 1] = {
+  -- Cap unstructured prose summaries so chat paragraphs never evict tool steps.
+  if (kind or "step") == "summary" then
+    local count = 0
+    for i = 1, #st.ring do
+      if st.ring[i].kind == "summary" then count = count + 1 end
+    end
+    while count >= M.MAX_SUMMARIES do
+      local removed = false
+      for i = 1, #st.ring do
+        if st.ring[i].kind == "summary" then
+          table.remove(st.ring, i)
+          count = count - 1
+          removed = true
+          break
+        end
+      end
+      if not removed then break end
+    end
+  end
+  local entry = {
     key = key,
     text = clean,
     kind = kind or "step",
     source = source or "text",
     ts = now_sec,
+    frame_num = st.frame_num,
   }
+  st.ring[#st.ring + 1] = entry
   while #st.ring > M.MAX_STEPS do
     table.remove(st.ring, 1)
   end
   recompute_fp(st)
-  return st.fp ~= old_fp
+  return st.fp ~= old_fp, entry
 end
 
 function M.push_anchor(st, text, kind, source, now_sec)
   if not st then return false end
   local fixed_key = (source == "progress") and "__progress__" or nil
-  return push_entry(st, text, kind or "L1", source or "L1", now_sec, fixed_key)
+  local changed = push_entry(st, text, kind or "L1", source or "L1", now_sec, fixed_key)
+  return changed
 end
 
 function M.ingest_frame(st, agent, raw_text, now_sec)
@@ -430,7 +547,7 @@ function M.ingest_frame(st, agent, raw_text, now_sec)
   end
 
   local candidates = {}
-  local cur_counts = {}
+  local cur_totals = {}
   for i = 1, n do
     local s = cleaned[i]
     local low = s:lower()
@@ -446,7 +563,7 @@ function M.ingest_frame(st, agent, raw_text, now_sec)
         local key = step_key(body)
         if body ~= "" and key ~= "" then
           candidates[#candidates + 1] = { key = key, text = body, kind = kind }
-          cur_counts[key] = (cur_counts[key] or 0) + 1
+          cur_totals[key] = (cur_totals[key] or 0) + 1
         end
       end
     end
@@ -459,19 +576,42 @@ function M.ingest_frame(st, agent, raw_text, now_sec)
 
   local changed = false
   local seen_in_frame = {}
-  local prev_counts = st.prev_frame_counts
+  local prev_slots = st.prev_frame_slots
+  local cur_slots = {}
   for i = 1, #candidates do
     local c = candidates[i]
     local idx = (seen_in_frame[c.key] or 0) + 1
     seen_in_frame[c.key] = idx
-    local prev_n = (prev_counts and prev_counts[c.key]) or 0
-    if idx > prev_n then
-      if push_entry(st, c.text, c.kind, "text", now_sec) then
-        changed = true
+    local prev_list = prev_slots and prev_slots[c.key]
+    -- Tail-align when older identical lines scroll off the top of the viewport.
+    local drop = (prev_list and #prev_list > cur_totals[c.key]) and (#prev_list - cur_totals[c.key]) or 0
+    local prev_slot = prev_list and prev_list[idx + drop]
+    local bound_entry
+    if prev_slot == nil then
+      local c_changed, entry = push_entry(st, c.text, c.kind, "text", now_sec)
+      if c_changed then changed = true end
+      bound_entry = entry
+    elseif prev_slot.kind ~= c.kind then
+      local u_changed, found = update_slot_entry(st, prev_slot.entry, c.text, c.kind, now_sec)
+      if found then
+        if u_changed then changed = true end
+        bound_entry = prev_slot.entry
+      else
+        local c_changed, entry = push_entry(st, c.text, c.kind, "text", now_sec)
+        if c_changed then changed = true end
+        bound_entry = entry
       end
+    else
+      bound_entry = prev_slot.entry
     end
+    local slot_list = cur_slots[c.key]
+    if not slot_list then
+      slot_list = {}
+      cur_slots[c.key] = slot_list
+    end
+    slot_list[idx] = { kind = c.kind, entry = bound_entry }
   end
-  st.prev_frame_counts = cur_counts
+  st.prev_frame_slots = cur_slots
   return changed
 end
 

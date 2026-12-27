@@ -2351,6 +2351,72 @@ end
         grok_msg = cap_grok.split("Message", 1)[1]
         self.assertNotIn("Thinking...", grok_msg)
 
+        # pi-subagents generic msg merges with title ("reviewer: Running"),
+        # streaming text merges in place (gated so panel observes short frame first),
+        # ▎ prompt echo is ignored, and │ ● → ✗ / ✓ transitions update rendered Message marks.
+        sub_msg_b64 = base64.b64encode(b"Running").decode()
+        sub_title_b64 = base64.b64encode(b"reviewer").decode()
+        pi_sub_go = self.home / "pi_sub_go"
+        pi_sub_cli = self.make_fake_cli("pi",
+            "import os, sys, time\n"
+            f"go = {str(pi_sub_go)!r}\n"
+            f"sys.stdout.write('\\x1b]7501;state=working:app=pi-subagents:title={sub_title_b64}:msg={sub_msg_b64}\\x1b\\\\')\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('  ▎ 提交改动 7:16 PM\\r\\n')\n"
+            "sys.stdout.write('  │ ● Skill commit\\r\\n')\n"
+            "sys.stdout.write('  │ ● Ran 2 commands\\r\\n')\n"
+            "sys.stdout.write('工作区已干净，本地领先 origin/main 两\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "while not os.path.exists(go): time.sleep(0.02)\n"
+            "sys.stdout.write('\\x1b[H\\x1b[2J')\n"
+            "sys.stdout.write('  ▎ 提交改动 7:16 PM\\r\\n')\n"
+            "sys.stdout.write('  │ ✗ Skill commit\\r\\n')\n"
+            "sys.stdout.write('  │ ✓ Ran 2 commands\\r\\n')\n"
+            "sys.stdout.write('工作区已干净，本地领先 origin/main 两个提交，尚未推送。\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "pi_sub_merge")
+        _, pi_sub_bid = self.open_agent_pane("pi-sub", pi_sub_cli)
+        self.wait_agents(panel, lambda s: any(
+            it["block_id"] == pi_sub_bid and it["msg"] == "reviewer: Running" for it in s["items"]
+        ))
+        self.agent_call(panel, "select", {"block_id": pi_sub_bid})
+        self.wait(lambda: (
+            lambda st: ("Skill commit" in st) and any(x.endswith("origin/main 两") for x in st)
+        )(next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == pi_sub_bid)))
+        pi_sub_go.write_text("go")
+        self.wait(lambda: any("两个提交，尚未推送" in st for st in
+                              next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == pi_sub_bid)))
+        sub_item = next(it for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == pi_sub_bid)
+        self.assertIn("Skill commit", sub_item["steps"])
+        self.assertIn("Ran 2 commands", sub_item["steps"])
+        self.assertFalse(any("提交改动" in st for st in sub_item["steps"]), sub_item["steps"])
+        self.assertEqual(sum(1 for st in sub_item["steps"] if "工作区已干净" in st), 1, sub_item["steps"])
+        self.wait(lambda: (
+            lambda msg: any("✕" in ln and "Skill commit" in ln for ln in msg)
+            and any("✓" in ln and "Ran 2 commands" in ln for ln in msg)
+        )(self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1].splitlines()))
+
+        # Item 5: generic L1 status deduplicates only against an exact full-title match (never substring).
+        l1_cases = (
+            ("error", "AI", "Failed", "AI: Failed", True),
+            ("working", "IT", "Waiting", "IT: Waiting", True),
+            ("working", "Running", "Running", "Running", False),
+            ("working", "AI", "Building auth", "Building auth", False),
+        )
+        for idx, (st_name, title, msg_raw, expected, check_step) in enumerate(l1_cases):
+            tb = base64.b64encode(title.encode()).decode()
+            mb = base64.b64encode(msg_raw.encode()).decode()
+            cli = self.make_fake_cli("pi",
+                "import sys, time\n"
+                f"sys.stdout.write('\\x1b]7501;state={st_name}:app=pi-subagents:title={tb}:msg={mb}\\x1b\\\\')\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(60)\n", f"l1_fmt_{idx}")
+            _, bid = self.open_agent_pane(f"l1-fmt-{idx}", cli)
+            self.wait_agents(panel, lambda s, b=bid, exp=expected, cs=check_step: any(
+                it["block_id"] == b and it["msg"] == exp and (not cs or exp in it["steps"])
+                for it in s["items"]
+            ))
+
         self.rex("block", "close", "-s", self.sid, panel, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 

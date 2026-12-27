@@ -451,6 +451,26 @@ local function identify_agent(proc_info)
   return nil, nil, pids
 end
 
+local GENERIC_L1_MSGS = {
+  running = true,
+  working = true,
+  finished = true,
+  done = true,
+  waiting = true,
+  failed = true,
+}
+
+local function format_l1_message(title, msg)
+  local t = one_line(title)
+  local m = one_line(msg)
+  if m == "" then return t, t ~= "" end
+  local ml = m:lower()
+  if t ~= "" and GENERIC_L1_MSGS[ml] and ml ~= t:lower() then
+    return t .. ": " .. m, false
+  end
+  return m, false
+end
+
 -- L1: OSC 7501 program_status records (only called after process-tree match).
 local function parse_l1_status(sid, bid, tree_pids)
   local res = rex.call("block.method", {
@@ -481,12 +501,12 @@ local function parse_l1_status(sid, bid, tree_pids)
   if not best then return nil end
   local state = VALID_STATES[best.state] and best.state or "idle"
   local kind = (state == "blocked" and VALID_KINDS[best.kind]) and best.kind or nil
-  local msg = one_line(best.msg)
-  if msg == "" then msg = one_line(best.title) end
+  local msg, from_title = format_l1_message(best.title, best.msg)
   return {
     state = state,
     kind = kind,
     msg = msg,
+    from_title = from_title,
     source = "L1",
     updated_at = best.updated_at,
     updated_at_sec = best_ts > 0 and best_ts or nil,
@@ -582,7 +602,10 @@ local function read_active_viewport_tail(sid, bid)
   return out
 end
 
-local function l1_signature(state, updated_at, msg)
+local function l1_signature(state, updated_at, msg, from_title)
+  if from_title then
+    return tostring(state or "") .. "\31title\31" .. tostring(msg or "")
+  end
   return tostring(state or "") .. "\31" .. tostring(updated_at or "") .. "\31" .. tostring(msg or "")
 end
 
@@ -1105,6 +1128,7 @@ local function scan_window(inst, target_sid, session_label, w, now_sec, live_ite
           state = sig.state,
           kind = sig.kind,
           msg = sig.msg or "",
+          msg_from_title = sig.from_title == true,
           source = sig.source,
           cwd = cwd,
           cwd_base = basename(cwd),
@@ -1117,7 +1141,7 @@ local function scan_window(inst, target_sid, session_label, w, now_sec, live_ite
         }
         if sig.source == "L1" and item.msg ~= "" then
           local st = get_live_state(inst, bid, true)
-          local sig_key = l1_signature(sig.state, sig.updated_at, item.msg)
+          local sig_key = l1_signature(sig.state, sig.updated_at, item.msg, item.msg_from_title)
           if st.last_l1_sig ~= sig_key then
             local anchor_kind = sig.state == "error" and "error"
               or (sig.state == "blocked" and "prompt"
@@ -2145,7 +2169,7 @@ local function render_message(inst, ui, y, index)
         end
       end
       local already_ingested_l1 = (it.source == "L1" and st ~= nil
-        and st.last_l1_sig == l1_signature(it.state, it.updated_at, it.msg))
+        and st.last_l1_sig == l1_signature(it.state, it.updated_at, it.msg, it.msg_from_title))
       if not already and (#entries == 0 or not already_ingested_l1) then
         entries[#entries + 1] = { text = clean_msg, kind = msg_kind, ts = it.updated_at_sec }
       end
@@ -2335,13 +2359,15 @@ local function capture_push_anchor(inst, ev_name, ev_bid, payload)
   if ev_name == "terminal.program_status_changed" then
     local rec = payload.record or payload
     if type(rec) ~= "table" then return end
-    local text = steps_mod.strip_controls(rec.msg or "")
-    if text == "" and rec.progress ~= nil then
-      text = steps_mod.strip_controls(rec.title or "")
+    local text, from_title = format_l1_message(rec.title, rec.msg)
+    if from_title and rec.progress == nil then
+      text = ""
+    else
+      text = steps_mod.strip_controls(text)
     end
     if text ~= "" then
       local st = get_live_state(inst, ev_bid, true)
-      local sig_key = l1_signature(rec.state, rec.updated_at, text)
+      local sig_key = l1_signature(rec.state, rec.updated_at, text, from_title)
       if st.last_l1_sig ~= sig_key then
         local kind = rec.state == "error" and "error"
           or (rec.state == "blocked" and "prompt"
