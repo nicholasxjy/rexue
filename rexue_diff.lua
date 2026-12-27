@@ -16,8 +16,9 @@ git_mod.configure{
   end,
 }
 
-local AUTO_SBS_MIN_RIGHT_W = 100
+local AUTO_SBS_MIN_RIGHT_W = 106
 local STACK_BELOW_W = 80
+local SPLIT_SIDEBAR_MIN_W = 104
 local MIN_MINIMAP_RIGHT_W = 60
 local HSCROLL_STEP = 4
 local HSCROLL_FAST = 16
@@ -36,28 +37,30 @@ end
 local TOKENS = {
   dark = {
     syntax = {
-      plain = "#e6edf5", keyword = "#ffafa8", constant = "#86dcf9", type = "#f2ca7e",
-      func = "#9dc4ff", number = "#dcbcff", string = "#ade5a4", comment = "#b5c2d1",
+      plain = "#e6edf5", keyword = "#ffbcb5", constant = "#86dcf9", type = "#f2ca7e",
+      func = "#a8ceff", number = "#e2c8ff", string = "#b4eba9", comment = "#c2cedc",
     },
     surfaces = {
       ctx = "#141920", change = "#1d314a", add = "#14352b", del = "#3f2127",
       change_word = "#2d4c73", add_word = "#1f5241", del_word = "#622f38",
     },
-    edge = { change = "#79adff", add = "#5cd0a5", del = "#ff8581" },
-    gutter = { ctx = "#8d9db1", change = "#9bb3ce", add = "#85bfa8", del = "#d9989e" },
-    cursor = { ctx = "#82baff", change = "#82baff", add = "#85e0be", del = "#ffa09b" },
+    edge = { change = "#8ec0ff", add = "#6adca9", del = "#ff9d99" },
+    gutter = { ctx = "#a2b4c8", change = "#aec5df", add = "#9ad2ba", del = "#e9adb2" },
+    cursor = { ctx = "#92c5ff", change = "#92c5ff", add = "#8ae8c4", del = "#ffaea9" },
     cursor_bg = { ctx = "#1a2433", change = "#243c5c", add = "#184134", del = "#4e282f" },
-    chrome_bg = "#19202a", chrome_fg = "#e6edf5", chrome_dim = "#98a7ba", chrome_accent = "#82baff",
+    chrome_bg = "#19202a", chrome_fg = "#e6edf5", chrome_dim = "#aebdcf", chrome_accent = "#82baff",
     chip_fg = "#d9c2ff", chip_bg = "#252f3d",
-    sub_bg = "#171d26", sub_fg = "#c8d3e0", sub_dim = "#96a6b8",
+    sub_bg = "#171d26", sub_fg = "#d0dae6", sub_dim = "#acbace",
     foot_key_fg = "#e6edf5", foot_key_bg = "#242e3b",
-    side_bg = "#12171d", side_file = "#dce4ee", side_dir = "#8ab8ff", side_sec = "#b8c6d8", side_dim = "#8f9fb2",
+    side_bg = "#12171d", side_file = "#dce4ee", side_dir = "#8ab8ff", side_sec = "#b8c6d8", side_dim = "#a8b8cb",
     side_sel_active = "#23354c", side_sel_passive = "#1c2430",
     side_sel_active_fg = "#e6edf5", side_sel_passive_fg = "#cfd9e6",
     filter_bg = "#19222e", filter_fg = "#e6edf5", filter_dim = "#8f9fb2", filter_prompt = "#82baff",
     border = "#343f4f", border_active = "#6daeff",
     fold_fg = "#9db0c5", fold_bg = "#19212c", fold_rule = "#2c3849",
     fold_focus_fg = "#e6edf5", fold_focus_bg = "#24354a",
+    spacer_fg = "#3a4658", spacer_bg = "#11151b",
+    overflow_fg = "#f5cf6e", overflow_bg = "#222d3d",
     notice_fg = "#f0c45e", notice_bg = "#2b2312",
     err_fg = "#ff9c96", err_bg = "#31181c",
     msg_fg = "#8cc2ff",
@@ -70,28 +73,30 @@ local TOKENS = {
   },
   light = {
     syntax = {
-      plain = "#1c222b", keyword = "#a8221e", constant = "#035b7d", type = "#7f4c00",
-      func = "#0d47ab", number = "#552899", string = "#165e20", comment = "#475162",
+      plain = "#1c222b", keyword = "#971b18", constant = "#025270", type = "#6e4000",
+      func = "#0d47ab", number = "#552899", string = "#12541b", comment = "#404a5a",
     },
     surfaces = {
-      ctx = "#fafbfe", change = "#e0eafb", add = "#dcf0e8", del = "#fce4e4",
-      change_word = "#c2d5f5", add_word = "#b4dfcc", del_word = "#f6c2c2",
+      ctx = "#fafbfe", change = "#d8e6fc", add = "#dcf2e6", del = "#fde3e3",
+      change_word = "#c4d8f7", add_word = "#b7e2ce", del_word = "#f9caca",
     },
-    edge = { change = "#356ac7", add = "#1a7a5c", del = "#c03630" },
-    gutter = { ctx = "#5c6678", change = "#43536b", add = "#315c4a", del = "#7d3838" },
-    cursor = { ctx = "#0d4db8", change = "#0d4db8", add = "#0f6348", del = "#a6221e" },
+    edge = { change = "#2454ad", add = "#0f6348", del = "#a82420" },
+    gutter = { ctx = "#545e70", change = "#3b4b63", add = "#265341", del = "#753131" },
+    cursor = { ctx = "#0d4db8", change = "#0d4db8", add = "#0b5a40", del = "#9c1e1a" },
     cursor_bg = { ctx = "#edf3fc", change = "#d2e1f9", add = "#cce8dc", del = "#f8d4d4" },
-    chrome_bg = "#edf1f7", chrome_fg = "#1c222b", chrome_dim = "#4c5666", chrome_accent = "#0d4db8",
+    chrome_bg = "#edf1f7", chrome_fg = "#1c222b", chrome_dim = "#475161", chrome_accent = "#0d4db8",
     chip_fg = "#5d32a8", chip_bg = "#e1e7f0",
-    sub_bg = "#f3f6fa", sub_fg = "#222936", sub_dim = "#4f5968",
+    sub_bg = "#f3f6fa", sub_fg = "#222936", sub_dim = "#495363",
     foot_key_fg = "#1c222b", foot_key_bg = "#e1e7f0",
-    side_bg = "#f5f7fa", side_file = "#1e2530", side_dir = "#0d4db8", side_sec = "#343e4d", side_dim = "#525d6e",
+    side_bg = "#f5f7fa", side_file = "#1e2530", side_dir = "#0d4db8", side_sec = "#343e4d", side_dim = "#4d5768",
     side_sel_active = "#d6e4f9", side_sel_passive = "#e6ecf4",
     side_sel_active_fg = "#141a24", side_sel_passive_fg = "#242c38",
     filter_bg = "#eaeff7", filter_fg = "#1c222b", filter_dim = "#525d6e", filter_prompt = "#0d4db8",
     border = "#c8d1de", border_active = "#1d5fd1",
     fold_fg = "#4b5566", fold_bg = "#edf1f6", fold_rule = "#d2d9e4",
     fold_focus_fg = "#141a24", fold_focus_bg = "#d6e4f9",
+    spacer_fg = "#b8c3d4", spacer_bg = "#f0f3f7",
+    overflow_fg = "#7a4200", overflow_bg = "#e4ebf5",
     notice_fg = "#704b00", notice_bg = "#fff4c9",
     err_fg = "#a81f24", err_bg = "#fdeaea",
     msg_fg = "#0d4db8",
@@ -111,18 +116,6 @@ local function pick(mode, dark_val, light_val)
   if mode == "dark" then return dark_val end
   if mode == "light" then return light_val end
   return { light = light_val, dark = dark_val }
-end
-
-local function blend_hex(ctx_hex, bg_hex, edge_hex, i)
-  local rgb = "#"
-  for j = 2, 6, 2 do
-    local a = tonumber(ctx_hex:sub(j, j + 1), 16)
-    local b = tonumber(bg_hex:sub(j, j + 1), 16)
-    local c = tonumber(edge_hex:sub(j, j + 1), 16)
-    local tint = b + (c - b) * 0.18
-    rgb = rgb .. string.format("%02x", math.floor(a + (tint - a) * i / 8 + 0.5))
-  end
-  return rgb
 end
 
 local function build_code_palette(mode)
@@ -151,7 +144,7 @@ local function build_code_palette(mode)
     local base = tokens_for(kind)
     local wbase = word_tokens[kind]
     local d_edge, l_edge = d.edge[kind], l.edge[kind]
-    local line = {
+    p[kind] = {
       text = base.plain,
       style = function(role, hl) return hl and wbase[role] or base[role] end,
       number = S{ fg = pick(mode, d.gutter[kind], l.gutter[kind]), bg = pick(mode, d.surfaces[kind], l.surfaces[kind]) },
@@ -161,16 +154,6 @@ local function build_code_palette(mode)
       edge = S{ fg = pick(mode, d_edge or d.border, l_edge or l.border), bg = pick(mode, d.surfaces[kind], l.surfaces[kind]) },
       sign = S{ fg = pick(mode, d_edge or d.gutter.ctx, l_edge or l.gutter.ctx), bg = pick(mode, d.surfaces[kind], l.surfaces[kind]), bold = (kind ~= "ctx") },
     }
-    if d_edge then
-      line.shades, line.cells = {}, {}
-      for i = 0, 8 do
-        local dh = blend_hex(d.surfaces.ctx, d.surfaces[kind], d_edge, i)
-        local lh = blend_hex(l.surfaces.ctx, l.surfaces[kind], l_edge, i)
-        line.shades[i] = pick(mode, dh, lh)
-      end
-      line.symbol = S{ fg = pick(mode, d_edge, l_edge), bg = line.shades[8], bold = true }
-    end
-    p[kind] = line
   end
   return p
 end
@@ -246,6 +229,8 @@ local function build_palette(mode)
     fold_rule = S{ fg = C(d.fold_rule, l.fold_rule), bg = C(d.fold_bg, l.fold_bg) },
     fold_focus = S{ fg = C(d.fold_focus_fg, l.fold_focus_fg), bg = C(d.fold_focus_bg, l.fold_focus_bg), bold = true },
     fold_focus_rule = S{ fg = C(d.border_active, l.border_active), bg = C(d.fold_focus_bg, l.fold_focus_bg) },
+    spacer = S{ fg = C(d.spacer_fg, l.spacer_fg), bg = C(d.spacer_bg, l.spacer_bg) },
+    overflow = S{ fg = C(d.overflow_fg, l.overflow_fg), bg = C(d.overflow_bg, l.overflow_bg), bold = true },
     notice = S{ fg = C(d.notice_fg, l.notice_fg), bg = C(d.notice_bg, l.notice_bg) },
     conflict = S{ fg = C(d.conflict_fg, l.conflict_fg), bg = C(d.conflict_bg, l.conflict_bg) },
     conflict_sign = S{ fg = C(d.conflict_sign, l.conflict_sign), bg = C(d.conflict_bg, l.conflict_bg), bold = true },
@@ -313,6 +298,43 @@ local function drop_last_utf8(s)
   return s:sub(1, i - 1)
 end
 
+local function repeat_spacer(w)
+  if not w or w <= 0 then return "" end
+  local pairs = math.floor(w / 2)
+  return string.rep("· ", pairs) .. ((w % 2 == 1) and "·" or "")
+end
+
+-- Early-exit display-width check: O(limit) even on pathological multi-KB lines.
+local function exceeds_cols(text, limit)
+  if not text or text == "" or limit < 0 then return false end
+  local tabstop = (git_mod.constants and git_mod.constants.TABSTOP) or 4
+  local col = 0
+  local i = 1
+  local len = #text
+  while i <= len do
+    local b = text:byte(i)
+    local w
+    if b == 9 then
+      w = tabstop - (col % tabstop)
+      i = i + 1
+    elseif b < 0x80 then
+      w = (b < 0x20 or b == 0x7F) and 0 or 1
+      i = i + 1
+    else
+      local ni
+      if b >= 0xC2 and b <= 0xDF and i + 1 <= len then ni = i + 2
+      elseif b >= 0xE0 and b <= 0xEF and i + 2 <= len then ni = i + 3
+      elseif b >= 0xF0 and b <= 0xF4 and i + 3 <= len then ni = i + 4
+      else ni = i + 1 end
+      w = rex.text.width(text:sub(i, ni - 1))
+      i = ni
+    end
+    col = col + w
+    if col > limit then return true end
+  end
+  return false
+end
+
 local function format_sidebar_label(r)
   if r.entry and r.entry.orig_path then
     return "→ " .. basename(r.entry.path)
@@ -330,14 +352,19 @@ local function effective_layout(self, right_w)
 end
 
 local function sidebar_width(frame_w)
-  if frame_w >= 160 then return 34 end
-  if frame_w >= 120 then return 30 end
-  if frame_w >= 80 then return math.min(30, math.max(24, math.floor(frame_w * 0.28))) end
-  return math.max(18, math.floor(frame_w * 0.30))
+  if frame_w >= SPLIT_SIDEBAR_MIN_W then
+    return math.min(30, math.max(22, math.floor(frame_w * 0.24)))
+  end
+  return math.min(26, math.max(20, math.floor(frame_w * 0.25)))
 end
 
 local function narrow_frame(self)
   return (self.cache.last_width or 0) < STACK_BELOW_W
+end
+
+local function auto_collapsed_band(self)
+  local fw = self.cache.last_width or 0
+  return fw >= STACK_BELOW_W and fw < SPLIT_SIDEBAR_MIN_W
 end
 
 local function file_list_fits(self)
@@ -345,22 +372,29 @@ local function file_list_fits(self)
   return not narrow_frame(self) or (self.cache.last_height or 6) >= 6
 end
 
-local function sidebar_visible(self)
-  return self.state.show_sidebar ~= false and file_list_fits(self)
-end
-
 local function filter_visible(self)
   return self.cache.filter_mode or (self.cache.filter_query or "") ~= ""
 end
 
+local function sidebar_visible(self)
+  if self.state.show_sidebar == false or not file_list_fits(self) then return false end
+  if auto_collapsed_band(self) and not self.cache.sidebar_forced and not filter_visible(self) then
+    return false
+  end
+  return true
+end
+
 local function stacked_list_height(self, body_h)
   local rows = math.max(1, #self.cache.tree_rows) + (filter_visible(self) and 1 or 0)
+  if not filter_visible(self) and body_h <= 10 then
+    return math.min(rows, 1, body_h - 2)
+  end
   -- Let short lists give space back to the preview. Reserve its title and at least one code row.
   return math.min(rows, math.max(2, math.floor((body_h - 1) / 3)), body_h - 2)
 end
 
 local function split_widths(w)
-  local gap = math.min(w, w >= 120 and 8 or w >= 90 and 6 or w >= 40 and 4 or 1)
+  local gap = w >= 3 and 1 or 0
   local left = math.floor((w - gap) / 2)
   return left, gap, w - left - gap
 end
@@ -506,7 +540,60 @@ local function clear_paint_cache(self)
   self.cache.paint_cache_count = 0
 end
 
+local function row_anchor(rows, idx)
+  local r = rows and rows[idx]
+  if not r then return nil end
+  return { kind = r.kind, old_ln = r.old_ln, new_ln = r.new_ln, fold_id = r.fold_id }
+end
+
+local function find_anchor(rows, a)
+  if not a or not rows or #rows == 0 then return nil end
+  local best, best_score = nil, -1
+  for i, r in ipairs(rows) do
+    local score = -1
+    if a.fold_id and r.fold_id == a.fold_id and r.kind == "fold" then
+      score = 100
+    elseif a.old_ln and a.new_ln and r.old_ln == a.old_ln and r.new_ln == a.new_ln then
+      score = 100
+    elseif a.new_ln and r.new_ln == a.new_ln and (r.kind == a.kind or a.kind == "change" or r.kind == "change") then
+      score = 80
+    elseif a.old_ln and r.old_ln == a.old_ln and (r.kind == a.kind or a.kind == "change" or r.kind == "change") then
+      score = 75
+    elseif a.new_ln and r.new_ln == a.new_ln then
+      score = 60
+    elseif a.old_ln and r.old_ln == a.old_ln then
+      score = 55
+    end
+    if score > best_score then
+      best_score = score
+      best = i
+      if score == 100 then return best end
+    end
+  end
+  if best then return best end
+  local target_ln = a.new_ln or a.old_ln
+  if target_ln then
+    local best_dist = math.huge
+    for i, r in ipairs(rows) do
+      local ln = r.new_ln or r.old_ln
+      if ln then
+        local dist = math.abs(ln - target_ln)
+        if dist < best_dist then
+          best_dist = dist
+          best = i
+        end
+      end
+    end
+  end
+  return best
+end
+
 local function rebuild_view(self, layout, preserve_scroll)
+  local prev_rows = self.cache.view_rows or {}
+  local prev_cur = self.cache.diff_cursor or 1
+  local prev_scr = self.cache.diff_scroll or 1
+  local rel_y = prev_cur - prev_scr
+  local cur_anchor = preserve_scroll and row_anchor(prev_rows, prev_cur) or nil
   self.cache.sbs = nil
   clear_paint_cache(self)
   self.cache.minimap_bins = nil
@@ -537,8 +624,12 @@ local function rebuild_view(self, layout, preserve_scroll)
     self.cache.diff_cursor = 1
     self.cache.diff_scroll = 1
   elseif preserve_scroll then
-    self.cache.diff_cursor = math.max(1, math.min(self.cache.diff_cursor or 1, total))
-    self.cache.diff_scroll = math.max(1, math.min(self.cache.diff_scroll or 1, total))
+    local mapped = find_anchor(self.cache.view_rows, cur_anchor) or math.max(1, math.min(prev_cur, total))
+    self.cache.diff_cursor = mapped
+    local vh = math.max(1, self.cache.last_diff_h or 10)
+    local clamped_rel = math.max(0, math.min(rel_y, vh - 1))
+    local max_scr = math.max(1, total - vh + 1)
+    self.cache.diff_scroll = math.max(1, math.min(max_scr, mapped - clamped_rel))
   else
     self.cache.diff_cursor = 1
     self.cache.diff_scroll = 1
@@ -870,17 +961,17 @@ end
 --------------------------------------------------------------------------------
 -- Bounded Shared Syntax Paint Cache (sbs + unified)
 --------------------------------------------------------------------------------
-local function cached_paint(self, cache_key, path, text, spans, hscroll, code_w, style_fn)
-  local sig = (self.cache.scheme or "auto") .. ":" .. tostring(hscroll)
+local function cached_paint(self, cache_key, path, text, spans, start_col, code_w, style_fn)
+  local sig = (self.cache.scheme or "auto") .. ":" .. tostring(self.cache.hscroll or 0)
   if self.cache.paint_sig ~= sig then
     self.cache.paint_sig = sig
     clear_paint_cache(self)
   end
-  local full_key = tostring(code_w) .. ":" .. tostring(cache_key)
+  local full_key = tostring(start_col) .. ":" .. tostring(code_w) .. ":" .. tostring(cache_key)
   local cache = self.cache.paint_cache
   local hit = cache and cache[full_key]
   if hit then return hit end
-  local parts = syntax.paint(path, text, spans, hscroll, code_w, git_mod, style_fn)
+  local parts = syntax.paint(path, text, spans, start_col, code_w, git_mod, style_fn)
   if cache then
     if (self.cache.paint_cache_count or 0) >= PAINT_CACHE_MAX then
       clear_paint_cache(self)
@@ -1006,22 +1097,40 @@ local function draw_diff_subheader(self, sub, p, layout, rail_w)
   local ll = (diff_data and diff_data.left_label) or entry.left_label or "Old"
   local rl = (diff_data and diff_data.right_label) or entry.right_label or "New"
   local hash = (ll == "HEAD" and data and data.head) and (" · " .. data.head:sub(1, 7)) or ""
+  local hs = (self.cache.hscroll or 0) > 0 and (" col+" .. tostring(self.cache.hscroll)) or ""
   if layout == "sbs" then
     local lw, gw, rw = split_widths(inner_w)
     local left_lbl = ll .. hash
     if text_width(left_lbl) + 2 > lw then left_lbl = ll end
     sub:print(1, 1, p.sub_hi(rex.text.truncate(" " .. left_lbl, math.max(1, lw))))
-    local mid_x = lw + math.floor(gw / 2) + 1
-    if mid_x >= 1 and mid_x <= inner_w then sub:print(mid_x, 1, p.border_sub("│")) end
+    if gw > 0 then
+      local mid_x = lw + 1
+      if mid_x >= 1 and mid_x <= inner_w then sub:print(mid_x, 1, p.border_sub("│")) end
+    end
     if rw > 0 then
-      sub:print(lw + gw + 1, 1, p.sub_hi(rex.text.truncate(" " .. rl, math.max(1, rw))))
+      local rx = lw + gw + 1
+      sub:print(rx, 1, p.sub_hi(rex.text.truncate(" " .. rl, math.max(1, rw))))
+      if hs ~= "" and text_width(rl) + 3 + text_width(hs) <= rw then
+        sub:print(rx + rw - text_width(hs) - 1, 1, p.overflow(hs))
+      end
     end
   else
     local path = entry.orig_path and (entry.orig_path .. " → " .. entry.path) or entry.path
-    local tag = "[" .. ll .. hash .. " → " .. rl .. "]"
+    local hint = ""
+    if auto_collapsed_band(self) and not sidebar_visible(self) and data then
+      local count = #(data.entries or {})
+      hint = " [b " .. count .. (count == 1 and " file]" or " files]")
+    end
+    local tag = "[" .. ll .. hash .. " → " .. rl .. "]" .. hs .. hint
     local tag_w = text_width(tag)
     if narrow_frame(self) and inner_w < tag_w + text_width(path) + 3 then
-      sub:print(1, 1, p.sub_hi(" " .. smart_truncate_path(path, inner_w - 1)))
+      local short_suffix = hs
+      if short_suffix ~= "" and inner_w >= text_width(short_suffix) + 8 then
+        sub:print(1, 1, p.sub_hi(" " .. smart_truncate_path(path, inner_w - text_width(short_suffix) - 2)))
+        sub:print(inner_w - text_width(short_suffix) + 1, 1, p.overflow(short_suffix))
+      else
+        sub:print(1, 1, p.sub_hi(" " .. smart_truncate_path(path, inner_w - 1)))
+      end
     elseif inner_w >= tag_w + 14 then
       sub:print(1, 1, p.sub_hi(" " .. smart_truncate_path(path, inner_w - tag_w - 3)))
       sub:print(inner_w - tag_w, 1, p.sub(tag .. " "))
@@ -1341,17 +1450,25 @@ local function draw_unified_row(self, line_frame, p, r, idx, gw, is_cur, hscroll
   local prefix_w = compact and (gw + 4) or (2 * gw + 5)
   local code_w = math.max(0, w - prefix_w)
 
-  local parts
+  local raw_txt = r.text or ""
+  local clip_l = hscroll > 0 and code_w >= 4
+  local clip_r = code_w >= 4 and exceeds_cols(raw_txt, hscroll + code_w)
+  local inner_w = code_w - (clip_l and 1 or 0) - (clip_r and 1 or 0)
+  local start_col = hscroll + (clip_l and 1 or 0)
+  local parts = {}
+  if clip_l then parts[#parts + 1] = p.overflow("◂") end
   if is_conflict then
-    local txt = git_mod.slice_cols(r.text or "", hscroll, code_w, rex.text.width, rex.text.truncate)
-    parts = { (is_cur and p.conflict_cur or p.conflict)(txt) }
+    local txt = git_mod.slice_cols(raw_txt, start_col, inner_w, rex.text.width, rex.text.truncate)
+    parts[#parts + 1] = (is_cur and p.conflict_cur or p.conflict)(txt)
   else
-    parts = cached_paint(self, idx, path, r.text or "", r.spans, hscroll, code_w, code_st.style)
+    local painted = cached_paint(self, idx, path, raw_txt, r.spans, start_col, inner_w, code_st.style)
+    for i = 1, #painted do parts[#parts + 1] = painted[i] end
   end
   if compact then
     -- Show the new line number for context and additions, the original for deletions.
     line_frame:print(1, 1, mark, num_st(pad_num(r.new_ln or r.old_ln, gw)),
       row_bg_st(" "), sign_st(sign_ch .. " "), unpack(parts))
+    if clip_r then line_frame:print(w, 1, p.overflow("▸")) end
     return
   end
   line_frame:print(1, 1,
@@ -1363,138 +1480,98 @@ local function draw_unified_row(self, line_frame, p, r, idx, gw, is_cur, hscroll
     sign_st(sign_ch .. " "),
     unpack(parts)
   )
+  if clip_r then line_frame:print(w, 1, p.overflow("▸")) end
 end
 
-local fractions = { "▁", "▂", "▃", "▄", "▅", "▆", "▇" }
-
-local function ribbon_cell(style, top, bottom, y)
-  local edge = (top[2] + top[3]) / 2 - y
-  if edge <= 0 then edge = (bottom[2] + bottom[3]) / 2 - y end
-  local split = math.max(1, math.min(7, math.floor(edge * 8 + 0.5)))
-  local mid = split / 8
-  local upper, lower = 0, 0
-  for k = 1, 4 do
-    local a, b = top[k] - y, bottom[k] - y
-    upper = upper + math.max(0, math.min(mid, b) - math.max(0, a))
-    lower = lower + math.max(0, math.min(1, b) - math.max(mid, a))
+local function draw_sbs_aligned_row(self, line_frame, p, r, idx, gw, is_cur, hscroll, path, left_w, gap_w, right_w)
+  local kind = r.kind
+  if kind == "fold" then
+    draw_fold_row(line_frame, p, r.text or r.label or ("⋯ " .. tostring(r.count or 0) .. " unchanged lines ⋯"), is_cur)
+    return
   end
-  local hi = math.floor(upper * 2 / mid + 0.5)
-  local lo = math.floor(lower * 2 / (1 - mid) + 0.5)
-  if hi == 0 and lo == 0 then return nil end
-  local key = hi * 9 + lo
-  if not style.cells[key] then
-    style.cells[key] = rex.tui.style{ fg = style.shades[lo], bg = style.shades[hi] }
+  if kind == "notice" or kind == "header" then
+    local st = kind == "notice" and p.notice or p.sub
+    line_frame:fill(st)
+    line_frame:print(1, 1, st(rex.text.truncate(" " .. (r.text or ""), line_frame.width)))
+    return
   end
-  return style.cells[key](hi == lo and " " or fractions[8 - split])
-end
+  local left_f, rest = line_frame:cut_left(left_w)
+  local right_f = rest
+  if gap_w > 0 then
+    local div_f
+    div_f, right_f = rest:cut_left(gap_w)
+    local div_st = is_cur and p.border_active or p.border
+    div_f:fill(div_st)
+    div_f:print(1, 1, div_st("│"))
+  end
 
--- Binary-search first visible ribbon block -> O(log N + visible) instead of O(N).
-local function draw_ribbons(gap, code, blocks, old_skip, new_skip)
-  local w, h = gap.width, gap.height
-  local n = #blocks
-  if n == 0 or w <= 0 or h <= 0 then return end
-  local lo, hi, start_idx = 1, n, n + 1
-  while lo <= hi do
-    local mid = math.floor((lo + hi) / 2)
-    local blk = blocks[mid]
-    if blk.c > old_skip or blk.d > new_skip then
-      start_idx = mid
-      hi = mid - 1
+  local function draw_side(pane, is_old)
+    local w = pane.width
+    if w <= 0 then return end
+    local has_side = true
+    if kind == "add" and is_old then has_side = false end
+    if kind == "del" and not is_old then has_side = false end
+    if kind == "meta" then
+      local mtxt = is_old and r.old_text or r.new_text
+      if not mtxt then has_side = false end
+    end
+    if not has_side then
+      pane:fill(p.spacer)
+      pane:print(1, 1, p.spacer(repeat_spacer(w)))
+      return
+    end
+    -- Unified red/green semantics across both layouts: old=del (-), new=add (+).
+    local skind = kind
+    if kind == "change" or kind == "meta" then
+      skind = is_old and "del" or "add"
+    end
+    local st = p.code[skind] or p.code.ctx
+    local text = is_old and r.old_text or r.new_text
+    local num = is_old and r.old_ln or r.new_ln
+    local spans = is_old and r.old_spans or r.new_spans
+    local is_conflict = (kind == "add" or kind == "del") and is_conflict_marker(text)
+    local bg_st = is_conflict and (is_cur and p.conflict_cur or p.conflict) or (is_cur and st.cursor_bg or st.text)
+    pane:fill(bg_st)
+    local mark
+    if is_cur then
+      mark = st.cursor("▎")
+    elseif skind ~= "ctx" then
+      mark = (is_conflict and p.conflict_sign or st.edge)("▎")
     else
-      lo = mid + 1
+      mark = st.number(" ")
     end
-  end
-  local top, bottom = {}, {}
-  for bi = start_idx, n do
-    local block = blocks[bi]
-    local a, b = block.a - old_skip, block.b - new_skip
-    local c, d = block.c - old_skip, block.d - new_skip
-    if a >= h and b >= h then break end
-    if c > 0 or d > 0 then
-      local style = code[block.kind]
-      for x = 1, w do
-        for k = 1, 4 do
-          local t = (x - 1 + (k - 0.5) / 4) / w
-          t = t * t * (3 - 2 * t)
-          top[k], bottom[k] = a + (b - a) * t, c + (d - c) * t
-        end
-        local first = math.max(0, math.floor(math.min(top[1], top[4])))
-        local last = math.min(h, math.ceil(math.max(bottom[1], bottom[4])))
-        for y = first, last - 1 do
-          local cell = ribbon_cell(style, top, bottom, y)
-          if cell then gap:print(x, y + 1, cell) end
-        end
-      end
-      local added = block.kind == "add"
-      local y = added and b or a
-      if y >= 0 and y < h then
-        local mark = added and "+" or block.kind == "del" and "−" or "»"
-        gap:print(added and w or 1, y + 1, style.symbol(mark))
+    local num_st = is_cur and st.cursor or st.number
+    if kind == "meta" then
+      pane:print(1, 1, mark, num_st(string.rep(" ", gw)), bg_st(" "), p.fold(rex.text.truncate(text or "", math.max(0, w - gw - 2))))
+      return
+    end
+    local sign_ch = skind == "add" and "+" or skind == "del" and "-" or " "
+    local sign_st = is_conflict and p.conflict_sign or st.sign
+    local prefix_w = gw + 4
+    local code_w = math.max(0, w - prefix_w)
+    local raw_txt = text or ""
+    local clip_l = hscroll > 0 and code_w >= 4
+    local clip_r = code_w >= 4 and exceeds_cols(raw_txt, hscroll + code_w)
+    local inner_w = code_w - (clip_l and 1 or 0) - (clip_r and 1 or 0)
+    local start_col = hscroll + (clip_l and 1 or 0)
+    local parts = {}
+    if clip_l then parts[#parts + 1] = p.overflow("◂") end
+    if code_w > 0 and raw_txt ~= "" then
+      if is_conflict then
+        local txt = git_mod.slice_cols(raw_txt, start_col, inner_w, rex.text.width, rex.text.truncate)
+        parts[#parts + 1] = (is_cur and p.conflict_cur or p.conflict)(txt)
+      else
+        local side_path = is_old and (current_entry(self).orig_path or path) or path
+        local painted = cached_paint(self, is_old and -idx or idx, side_path, raw_txt, spans, start_col, inner_w, st.style)
+        for i = 1, #painted do parts[#parts + 1] = painted[i] end
       end
     end
+    pane:print(1, 1, mark, num_st(pad_num(num, gw)), bg_st(" "), sign_st(sign_ch .. " "), unpack(parts))
+    if clip_r then pane:print(w, 1, p.overflow("▸")) end
   end
-end
 
-local function draw_column(self, body, p, indices, skip, old, gw)
-  local w = body.width
-  if w == 0 then return end
-  local diff = self.cache
-  local entry = current_entry(self)
-  local path = old and (entry.orig_path or entry.path) or entry.path
-  local code = p.code
-  local cursor = self.state.focus == "diff" and diff.diff_cursor
-  local gutter_w = math.min(gw + 3, math.max(0, w - 2))
-  local code_w = math.max(0, w - gutter_w - 2)
-  local hscroll = diff.hscroll or 0
-  for y = 1, math.min(body.height, #indices - skip) do
-    local idx = indices[skip + y]
-    local row = diff.view_rows[idx]
-    local selected = idx == cursor
-    local line
-    line, body = body:cut_top(1)
-    local kind = row.kind
-    if kind == "fold" then
-      draw_fold_row(line, p, row.text, selected)
-    elseif kind == "header" or kind == "notice" then
-      local st = kind == "notice" and p.notice or p.sub
-      line:fill(st)
-      line:print(1, 1, st(rex.text.truncate(" " .. row.text, w)))
-    else
-      local st = code[kind] or code.ctx
-      local text = old and row.old_text or row.new_text
-      local num = old and row.old_ln or row.new_ln
-      local spans = old and row.old_spans or row.new_spans
-      local is_conflict = (kind == "add" or kind == "del") and is_conflict_marker(text)
-      line:fill(is_conflict and (selected and p.conflict_cur or p.conflict) or st.text)
-      if gutter_w >= 4 then
-        local number = selected and st.cursor or st.number
-        local rule = selected and st.cursor("▎") or st.rule("│")
-        local label = number(" " .. pad_num(num, gutter_w - 3) .. " ")
-        if old then
-          line:print(w - gutter_w + 1, 1, rule, label)
-        else
-          line:print(1, 1, label, rule)
-        end
-      end
-      local x = old and 2 or gutter_w + 2
-      if kind == "meta" and code_w > 0 then
-        line:print(x, 1, p.fold(rex.text.truncate(text or "", code_w)))
-      elseif code_w > 0 and text and text ~= "" then
-        if is_conflict then
-          local txt = git_mod.slice_cols(text, hscroll, code_w, rex.text.width, rex.text.truncate)
-          line:print(x, 1, (selected and p.conflict_cur or p.conflict)(txt))
-        else
-          local parts = cached_paint(self, old and -idx or idx, path, text, spans, hscroll, code_w, st.style)
-          if #parts > 0 then line:print(x, 1, unpack(parts)) end
-        end
-      end
-      if kind == "add" or kind == "del" or kind == "change" then
-        if not old or kind == "del" then
-          line:print(old and 1 or w, 1, (is_conflict and p.conflict_sign or st.edge)("▎"))
-        end
-      end
-    end
-  end
+  draw_side(left_f, true)
+  draw_side(right_f, false)
 end
 
 local function draw_diff_body(self, body, p, layout, hit, show_rail)
@@ -1529,29 +1606,28 @@ local function draw_diff_body(self, body, p, layout, hit, show_rail)
     return
   end
   local gw = self.cache.gutter_width
+  local scr = math.max(1, self.cache.diff_scroll or 1)
+  local cur = self.cache.diff_cursor or 1
+  local is_diff_focus = self.state.focus == "diff"
+  local hscroll = self.cache.hscroll or 0
+  local path = current_entry(self) and current_entry(self).path
+  local rest = body
   if layout == "sbs" then
-    local model = self.cache.sbs
-    local old_skip, new_skip = sbs.offsets(model, self.cache.diff_scroll, self.cache.diff_cursor, body.height)
-    local left_w, gap_w = split_widths(body.width)
+    local left_w, gap_w, right_w = split_widths(body.width)
     hit.sbs = true
     hit.sbs_left_w = left_w
     hit.sbs_gap_w = gap_w
-    hit.old_skip = old_skip
-    hit.new_skip = new_skip
-    body:fill(p.code.ctx.text)
-    local left, rest = body:cut_left(left_w)
-    local gap, right = rest:cut_left(gap_w)
-    draw_column(self, left, p, model.left, old_skip, true, gw)
-    draw_column(self, right, p, model.right, new_skip, false, gw)
-    draw_ribbons(gap, p.code, model.blocks, old_skip, new_skip)
+    for i = 1, body.height do
+      local ln
+      ln, rest = rest:cut_top(1)
+      local idx = scr + i - 1
+      local r = rows[idx]
+      if r then
+        draw_sbs_aligned_row(self, ln, p, r, idx, gw, is_diff_focus and (idx == cur), hscroll, path, left_w, gap_w, right_w)
+      end
+    end
   else
     hit.sbs = false
-    local scr = math.max(1, self.cache.diff_scroll or 1)
-    local cur = self.cache.diff_cursor or 1
-    local is_diff_focus = self.state.focus == "diff"
-    local hscroll = self.cache.hscroll or 0
-    local path = current_entry(self) and current_entry(self).path
-    local rest = body
     for i = 1, body.height do
       local ln
       ln, rest = rest:cut_top(1)
@@ -1818,6 +1894,7 @@ local function handle_key(self, ev)
   if ch == "/" then
     if not file_list_fits(self) then return false end
     self.state.show_sidebar = true
+    if auto_collapsed_band(self) then self.cache.sidebar_forced = true end
     self.state.focus = "files"
     self.cache.filter_mode = true
     return true
@@ -1861,10 +1938,15 @@ local function handle_key(self, ev)
     return true
   end
   if ch == "b" then
-    self.state.show_sidebar = not self.state.show_sidebar
-    if not self.state.show_sidebar then
-      self.state.focus = "diff"
-      self.cache.filter_mode = false
+    if auto_collapsed_band(self) and self.state.show_sidebar ~= false and not self.cache.sidebar_forced then
+      self.cache.sidebar_forced = true
+    else
+      self.state.show_sidebar = not self.state.show_sidebar
+      self.cache.sidebar_forced = false
+      if not self.state.show_sidebar then
+        self.state.focus = "diff"
+        self.cache.filter_mode = false
+      end
     end
     return true
   end
@@ -2106,18 +2188,7 @@ local function handle_mouse(self, ev)
     elseif in_diff then
       local rows = self.cache.view_rows or {}
       local ry = y - (hit.diff_row0 or 3) + 1
-      local target = nil
-      if hit.sbs and self.cache.sbs then
-        local model = self.cache.sbs
-        local rx = x - (hit.diff_x_base or 0)
-        if rx <= (hit.sbs_left_w or 0) then
-          target = model.left[(hit.old_skip or 0) + ry]
-        elseif rx > (hit.sbs_left_w or 0) + (hit.sbs_gap_w or 0) then
-          target = model.right[(hit.new_skip or 0) + ry]
-        end
-      else
-        target = (self.cache.diff_scroll or 1) + ry - 1
-      end
+      local target = (self.cache.diff_scroll or 1) + ry - 1
       if target and rows[target] then
         self.cache.diff_cursor = target
         self.state.focus = "diff"
@@ -2265,6 +2336,9 @@ rex.block_type{
     local fw, fh = frame.width, frame.height
     self.cache.last_width = fw
     self.cache.last_height = fh
+    if not auto_collapsed_band(self) then
+      self.cache.sidebar_forced = false
+    end
     local show_side = sidebar_visible(self)
     local stacked = show_side and narrow_frame(self)
     if not show_side and self.state.focus == "files" then

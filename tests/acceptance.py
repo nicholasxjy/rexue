@@ -2916,15 +2916,25 @@ class RexueDiff(RexueBase):
                 self.assertRegex(lines[1], rf"HEAD · {head}.*Working Tree")
                 self.assertNotIn("···", screen)
 
-                # Both panes start together and flow continuously past the two extra lines.
+                # Both panes keep standard left-aligned gutters and stay horizontally aligned with dot-hatch spacers.
                 rows = lines
                 start = next(i for i, row in enumerate(rows) if short[0] in row)
-                for i, code in enumerate(old, 1):
-                    self.assertRegex(rows[start + i - 1][:width // 2], rf"{re.escape(code)}\s*[│▎]\s*{i}\b")
-                for i, code in enumerate(new, 1):
-                    self.assertRegex(rows[start + i - 1][width // 2:], rf"\b{i}\s*[│▎]\s*{re.escape(code)}")
+                left_half_0 = rows[start][:width // 2]
+                right_half_0 = rows[start][width // 2:]
+                self.assertRegex(left_half_0, rf"\b1\s+{re.escape(short[0])}")
+                self.assertRegex(right_half_0, rf"\b1\s+{re.escape(short[0])}")
+                # Verify aligned spacer rows appear opposite the two extra lines.
+                if path == "insert.rs":
+                    self.assertIn("·", rows[start + 1][:width // 2])
+                    self.assertIn(long[1], rows[start + 1][width // 2:])
+                else:
+                    self.assertIn(long[1], rows[start + 1][:width // 2])
+                    self.assertIn("·", rows[start + 1][width // 2:])
+                last_row_idx = start + len(long) - 1
+                self.assertRegex(rows[last_row_idx][:width // 2], rf"\b{len(old)}\s+{re.escape(old[-1])}")
+                self.assertRegex(rows[last_row_idx][width // 2:], rf"\b{len(new)}\s+{re.escape(new[-1])}")
 
-                # Rex resets the VT style between runs. Check the colors on the code itself.
+                # Rex resets the VT style between runs. Verify unified red/green word-diff colors and syntax contrast.
                 runs = self.capture(diff_bid, fmt="vt").split("\x1b[0m")
 
                 def colors(token, channel=48):
@@ -2932,9 +2942,13 @@ class RexueDiff(RexueBase):
                             for rgb in re.findall(rf"\x1b\[{channel};2;(\d+;\d+;\d+)m", run)]
 
                 self.assertEqual(colors("//"), [comment_bg] * 2)
-                self.assertEqual(colors("const"), ["29;49;74"] * 2)
-                self.assertEqual(colors("1200"), ["45;76;115"])
-                self.assertEqual(colors("2400"), ["45;76;115"])
+                self.assertEqual(colors("const"), ["63;33;39", "20;53;43"])
+                if path == "insert.rs":
+                    self.assertEqual(colors("1200"), ["98;47;56"])
+                    self.assertEqual(colors("2400"), ["31;82;65"])
+                else:
+                    self.assertEqual(colors("2400"), ["98;47;56"])
+                    self.assertEqual(colors("1200"), ["31;82;65"])
                 keywords, functions = colors("fn", 38), colors("dispatch", 38)
                 self.assertEqual((len(keywords), len(functions)), (2, 2))
                 self.assertNotEqual(keywords, functions)
@@ -2950,7 +2964,7 @@ class RexueDiff(RexueBase):
         self.send_keys(bid, "b")
         initial = self.wait_capture(bid, lambda s: "1 / 2" in s)
         self.assertEqual(initial.count("-- 设置"), 2)
-        self.assertIn("»", initial)
+        self.assertNotIn("»", initial)
         self.assertEqual(self.diff_info(bid)["hunk_count"], 1)
         self.send_keys(bid, "]")
         self.wait_capture(bid, lambda s: "2 / 2" in s)
@@ -2958,11 +2972,13 @@ class RexueDiff(RexueBase):
         self.send_keys(bid, "c", "[")
         self.wait_capture(bid, lambda s: "1 / 2" in s)
         light = self.capture(bid, fmt="vt")
-        self.assertIn("48;2;224;234;251", light)
-        self.assertIn("48;2;220;240;232", light)
+        self.assertIn("48;2;253;227;227", light)
+        self.assertIn("48;2;220;242;230", light)
         self.send_keys(bid, "c", "[")
         self.wait_capture(bid, lambda s: "2 / 2" in s)
-        self.assertIn("48;2;29;49;74", self.capture(bid, fmt="vt"))
+        dark = self.capture(bid, fmt="vt")
+        self.assertIn("48;2;63;33;39", dark)
+        self.assertIn("48;2;20;53;43", dark)
         self.send_keys(bid, "v", "v")
         self.wait_info(bid, lambda d: d["effective_layout"] == "unified", render=False)
         unified = self.capture(bid)
@@ -2984,7 +3000,7 @@ class RexueDiff(RexueBase):
         self.send_keys(bid, "b", "z", "shift+g")
         screen = self.wait_capture(bid, lambda s: "-- row 1003" in s)
         last = next(row for row in screen.splitlines() if "-- row 1003" in row)
-        self.assertRegex(last, r"-- row 1003\s+▎\s+1003\s+1003\s+▎\s+-- row 1003")
+        self.assertRegex(last, r"1003\s+-- row 1003.*│.*1003\s+-- row 1003")
         self.send_keys(bid, "n")
         binary = self.wait_capture(bid, lambda s: "binary file" in s)
         self.assertEqual(binary.count("binary file"), 1)
@@ -3003,8 +3019,8 @@ class RexueDiff(RexueBase):
         self.send_keys(diff_bid, "b", "shift+g")
         self.wait_info(diff_bid, lambda d: d["diff_cursor"] == d["view_row_count"], render=False)
         screen = self.wait_capture(diff_bid, lambda s: "inserted 48" in s and "unchanged lines" in s)
-        # The short pane stays visible when the other pane scrolls to the trailing fold.
-        self.assertEqual(screen.count("item_1 = 1"), 1)
+        # Aligned SBS shows spacer dots opposite the insertion and keeps the trailing fold aligned.
+        self.assertIn("·", screen)
         self.assertEqual(screen.count("item_2 = 2"), 2)
         self.send_keys(diff_bid, "enter", "shift+g")
         self.wait_info(diff_bid, lambda d: d["expanded_fold_count"] == 1, render=False)
@@ -3016,21 +3032,22 @@ class RexueDiff(RexueBase):
     def test_layout_toggle_and_auto_fallback(self):
         (self.main / "tracked").write_text("fixture\nnew line here\n")
         diff_bid = self.open_diff()["block_ids"][0]
-        # Narrow pane (80 cols) -> right_w < 100 -> auto falls back to unified.
+        # 80 cols -> auto-collapsed sidebar, full-width unified (< 106 diff cols).
         narrow = self.wait_info(diff_bid, lambda d: d.get("last_width") == 80, size=(80, 24))
         self.assertEqual(narrow["layout_pref"], "auto")
-        self.assertLess(narrow["last_right_w"], 100)
+        self.assertEqual(narrow["last_right_w"], 80)
+        self.assertLess(narrow["last_right_w"], 106)
         self.assertEqual(narrow["effective_layout"], "unified")
 
-        # Wide pane (164 cols) -> right_w >= 100 -> auto switches to side-by-side.
+        # Wide pane (164 cols) -> right_w >= 106 -> auto switches to side-by-side.
         self.diff_resize(diff_bid, 164, 32)
         wide = self.wait_info(diff_bid, lambda d: d.get("last_width") == 164, render=False)
-        self.assertGreaterEqual(wide["last_right_w"], 100)
+        self.assertGreaterEqual(wide["last_right_w"], 106)
         self.assertEqual(wide["effective_layout"], "sbs")
         wide_screen = self.wait_capture(diff_bid, lambda s: "auto·sbs" in s)
         self.assertIn("│", wide_screen)
 
-        # Back to narrow pane -> auto falls back to unified again.
+        # Back to 80 cols -> auto falls back to unified again.
         self.diff_resize(diff_bid, 80, 24)
         narrow2 = self.wait_info(diff_bid, lambda d: d.get("last_width") == 80 and d.get("effective_layout") == "unified", render=False)
         self.assertEqual(narrow2["effective_layout"], "unified")
@@ -3562,10 +3579,75 @@ class RexueDiff(RexueBase):
                 self.assertEqual(narrow["last_right_w"], width)
                 stacked("a", "b")
 
-        split = self.wait_info(bid, lambda d: d["last_width"] == 80, size=(80, 24))
-        self.assertLess(split["last_right_w"], 80)
+        # 80..103 auto-collapses the sidebar to full-width unified diff; `b` opens it on demand.
+        for width in (80, 103):
+            with self.subTest(width=width):
+                mid = self.wait_info(bid, lambda d: d["last_width"] == width, size=(width, 24))
+                self.assertEqual(mid["last_right_w"], width)
+                self.wait_capture(bid, lambda s: "[b 2 files]" in s and "+ new a" in s)
+
+        self.send_keys(bid, "b")
+        forced = self.wait_info(bid, lambda d: d["last_right_w"] < 103, render=False)
+        self.assertLess(forced["last_right_w"], 103)
+        self.wait_capture(bid, lambda s: "b.txt" in s and "+ new a" in s)
+
+        split = self.wait_info(bid, lambda d: d["last_width"] == 104, size=(104, 24))
+        self.assertLess(split["last_right_w"], 104)
         screen = self.wait_capture(bid, lambda s: "b.txt" in s and "+ new a" in s)
-        self.assertGreaterEqual(cell(screen, "+ new a")[1], 80 - split["last_right_w"])
+        self.assertGreaterEqual(cell(screen, "+ new a")[1], 104 - split["last_right_w"])
+
+    def test_cross_mode_anchor_continuity_overflow_and_short_viewport(self):
+        base_lines = [f"-- filler line {i:04d}: local slot = {i}" for i in range(1, 80)]
+        base_lines[9] = 'local msg = "old very long payload line for horizontal overflow marker verification across narrow and wide panes"'
+        base_lines[59] = "local anchor_old = 1"
+        (self.main / "anchor.lua").write_text("\n".join(base_lines) + "\n")
+        self.git("add", "anchor.lua", cwd=self.main)
+        self.commit(self.main, "anchor seed")
+
+        new_lines = list(base_lines)
+        new_lines[9] = 'local msg = "new very long payload line for horizontal overflow marker verification across narrow and wide panes!"'
+        new_lines[59] = "local anchor_new = 2"
+        (self.main / "anchor.lua").write_text("\n".join(new_lines) + "\n")
+
+        bid = self.open_diff()["block_ids"][0]
+        self.wait_info(bid, lambda d: d["selected_path"] == "anchor.lua" and d["last_width"] == 180, size=(180, 45))
+        self.send_keys(bid, "tab")
+        self.wait_info(bid, lambda d: d["focus"] == "diff", render=False)
+        # Jump to hunk 2 (around line 60) in SBS.
+        self.send_keys(bid, "]", "]")
+        h2_sbs = self.wait_info(bid, lambda d: d["effective_layout"] == "sbs" and d["current_hunk"] == 2, render=False)
+        start_cursor = h2_sbs["diff_cursor"]
+        self.wait_capture(bid, lambda s: "anchor_new" in s)
+
+        # Sweep across breakpoints and verify the active logical line stays visible with zero drift on return.
+        for w, h, expected_layout in ((120, 30, "unified"), (90, 24, "unified"), (79, 24, "unified"), (44, 24, "unified"), (180, 45, "sbs")):
+            di = self.wait_info(bid, lambda d: d["last_width"] == w and d["last_height"] == h, size=(w, h))
+            self.assertEqual(di["effective_layout"], expected_layout)
+            screen = self.capture(bid)
+            self.assertTrue("anchor_new" in screen or "anchor_old" in screen, f"Anchor lost at {w}x{h}:\n{screen}")
+        end_info = self.diff_info(bid)
+        self.assertEqual(end_info["diff_cursor"], start_cursor)
+
+        # Overflow indicators: jump to top long line at 44x24, verify ▸, pan right -> ◂ + col+4, reset -> no ◂.
+        self.diff_resize(bid, 44, 24)
+        self.wait_info(bid, lambda d: d["last_width"] == 44, render=False)
+        self.send_keys(bid, "g")
+        clipped = self.wait_capture(bid, lambda s: "▸" in s)
+        self.assertNotIn("◂", clipped)
+        self.send_keys(bid, "l")
+        panned = self.wait_capture(bid, lambda s: "◂" in s and "col+4" in s)
+        self.assertIn("◂", panned)
+        self.send_keys(bid, "0")
+        reset = self.wait_capture(bid, lambda s: "◂" not in s and "col+4" not in s)
+        self.assertIn("▸", reset)
+
+        # Short viewport (60x12): stacked file list compresses to 1 row so at least 6 diff rows fit.
+        self.diff_resize(bid, 60, 12)
+        self.wait_info(bid, lambda d: d["last_width"] == 60 and d["last_height"] == 12, render=False)
+        short = self.capture(bid).splitlines()
+        self.assertEqual(len(short), 12)
+        self.assertIn("anchor.lua", short[1])
+        self.assertIn("anchor.lua", short[2])  # subheader immediately follows 1-row stacked file list
 
     def test_narrow_diff_scroll_regions(self):
         for i in range(10):
