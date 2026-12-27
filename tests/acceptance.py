@@ -3414,6 +3414,27 @@ class RexueDiff(RexueBase):
         payload = json.dumps({"columns": columns, "rows": rows})
         self.rex("block", "call", "-s", self.sid, "-b", diff_bid, "resize", payload, raw=True)
 
+    def set_diff_theme(self, diff_bid, **theme):
+        self.rex("block", "call", "-s", self.sid, "-b", diff_bid, "set_theme", json.dumps(theme), raw=True)
+
+    def auto_vt(self, diff_bid):
+        vt = self.capture(diff_bid, fmt="vt")
+        self.assertNotIn("\x1b[38;2;", vt)
+        self.assertNotIn("\x1b[48;", vt.splitlines()[0])
+        return vt
+
+    def vt_styles(self, vt, token):
+        # Rex separates styled runs with an SGR reset.
+        prefix = re.compile(r"(?:\x1b\[[\d;]+m)*" + re.escape(token))
+        styles = [set(re.findall(r"\x1b\[([\d;]+)m", run))
+                  for run in vt.split("\x1b[0m") if prefix.match(run)]
+        self.assertTrue(styles, f"Missing VT token {token!r}")
+        return styles
+
+    def assert_ansi_fg(self, vt, token, index):
+        for style in self.vt_styles(vt, token):
+            self.assertIn(f"38;5;{index}", style, token)
+
     def send_keys(self, diff_bid, *keys):
         self.rex("block", "send-key", "-s", self.sid, "-b", diff_bid, *keys, raw=True)
 
@@ -3722,11 +3743,14 @@ class RexueDiff(RexueBase):
         self.assertIn("hello world", screen)
         self.assertIn("hello rexue", screen)
 
-        # Verify VT capture contains ANSI styling (row tint + word-level highlight).
-        vt = self.capture(diff_bid, fmt="vt")
-        self.assertIn("\x1b[", vt)
-        # Distinct truecolor bg codes for base del/add and highlighted spans.
-        self.assertIn("48;2;", vt)
+        # Both the unified gutters and the file statistics use terminal red and green.
+        vt = self.auto_vt(diff_bid)
+        self.assertEqual(self.vt_styles(vt, "- "), [{"1", "38;5;9", "48;2;63;33;39"}] * 2)
+        self.assertEqual(self.vt_styles(vt, "+ "), [{"1", "38;5;10", "48;2;20;53;43"}] * 2)
+        self.assertEqual(self.vt_styles(vt, " line_1 = "), [set()])
+        header = vt.splitlines()[0]
+        self.assert_ansi_fg(header, "-2", 9)
+        self.assert_ansi_fg(header, "+2", 10)
 
         # Collapse and re-expand the group header in the file list via Enter.
         self.send_keys(diff_bid, "g")
@@ -3807,8 +3831,8 @@ class RexueDiff(RexueBase):
     def test_sbs_independent_gutters_and_offset_word_edits(self):
         short = ["use std::fmt;", "const TIMEOUT: u64 = 1200;", "fn dispatch() {}"]
         long = [short[0], "// Request timeout", "// In milliseconds", "const TIMEOUT: u64 = 2400;", short[-1]]
-        cases = [("insert.rs", short, long, "+3 -1", "20;53;43"),
-                 ("remove.rs", long, short, "+1 -3", "63;33;39")]
+        cases = [("insert.rs", short, long, "+3 -1"),
+                 ("remove.rs", long, short, "+1 -3")]
         for path, old, *_ in cases:
             (self.main / path).write_text("\n".join(old) + "\n")
         self.git("add", "insert.rs", "remove.rs")
@@ -3822,7 +3846,7 @@ class RexueDiff(RexueBase):
         self.wait_info(diff_bid, lambda d: d.get("effective_layout") == "sbs", size=(width, 32))
         self.send_keys(diff_bid, "m", "b")
         self.wait_info(diff_bid, lambda d: d["scope"] == "combined" and not d["show_sidebar"], render=False)
-        for path, old, new, stats, comment_bg in cases:
+        for path, old, new, stats in cases:
             with self.subTest(path=path):
                 self.select_file(diff_bid, path)
                 screen = self.wait_capture(diff_bid, lambda s: path in s and short[0] in s)
@@ -3849,31 +3873,26 @@ class RexueDiff(RexueBase):
                 self.assertRegex(rows[last_row_idx][:width // 2], rf"\b{len(old)}\s+{re.escape(old[-1])}")
                 self.assertRegex(rows[last_row_idx][width // 2:], rf"\b{len(new)}\s+{re.escape(new[-1])}")
 
-                # Rex resets the VT style between runs. Verify unified red/green word-diff colors and syntax contrast.
-                runs = self.capture(diff_bid, fmt="vt").split("\x1b[0m")
-
-                def colors(token, channel=48):
-                    return [rgb for run in runs if token in run
-                            for rgb in re.findall(rf"\x1b\[{channel};2;(\d+;\d+;\d+)m", run)]
-
-                self.assertEqual(colors("//"), [comment_bg] * 2)
-                self.assertEqual(colors("const"), ["63;33;39", "20;53;43"])
-                if path == "insert.rs":
-                    self.assertEqual(colors("1200"), ["98;47;56"])
-                    self.assertEqual(colors("2400"), ["31;82;65"])
-                else:
-                    self.assertEqual(colors("2400"), ["98;47;56"])
-                    self.assertEqual(colors("1200"), ["31;82;65"])
-                keywords, functions = colors("fn", 38), colors("dispatch", 38)
-                self.assertEqual((len(keywords), len(functions)), (2, 2))
-                self.assertNotEqual(keywords, functions)
+                # The old and new sides keep their own row and word tints after alignment.
+                vt = self.auto_vt(diff_bid)
+                deleted, added = "48;2;63;33;39", "48;2;20;53;43"
+                self.assertEqual(self.vt_styles(vt, "- "), [{"1", "38;5;9", deleted}] * (len(old) - 2))
+                self.assertEqual(self.vt_styles(vt, "+ "), [{"1", "38;5;10", added}] * (len(new) - 2))
+                comment_bg = added if path == "insert.rs" else deleted
+                self.assertEqual(self.vt_styles(vt, "//"), [{"3", comment_bg}] * 2)
+                self.assertEqual(self.vt_styles(vt, "const"), [{"38;5;9", deleted}, {"38;5;9", added}])
+                before, after = ("1200", "2400") if path == "insert.rs" else ("2400", "1200")
+                self.assertEqual(self.vt_styles(vt, before), [{"38;5;13", "48;2;98;47;56"}])
+                self.assertEqual(self.vt_styles(vt, after), [{"38;5;13", "48;2;31;82;65"}])
+                self.assertEqual(self.vt_styles(vt, "fn"), [{"38;5;9"}] * 2)
+                self.assertEqual(self.vt_styles(vt, "dispatch"), [{"38;5;12"}] * 2)
 
     def test_sbs_change_navigation_and_palette(self):
         path = self.main / "settings.lua"
-        path.write_text('local n = 1\n\t-- 设置\nreturn n\n')
+        path.write_text('local n = 1200\n\t-- 设置\nreturn n\n')
         self.git("add", path)
         self.commit(self.main, "settings")
-        path.write_text('local n = 2\n\t-- 设置\nprint(n)\nreturn n\n')
+        path.write_text('local n = 2400\n\t-- 设置\nprint(n)\nreturn n\n')
         bid = self.open_diff()["block_ids"][0]
         self.wait_info(bid, lambda d: d["effective_layout"] == "sbs", size=(153, 24))
         self.send_keys(bid, "b")
@@ -3884,26 +3903,91 @@ class RexueDiff(RexueBase):
         self.send_keys(bid, "]")
         self.wait_capture(bid, lambda s: "2 / 2" in s)
         self.assertEqual(self.diff_info(bid)["diff_cursor"], 3)
-        # c cycles auto -> dark -> light -> auto.
-        self.send_keys(bid, "c", "c")
-        self.wait_capture(bid, lambda s: "Theme: light" in s)
-        light = self.capture(bid, fmt="vt")
-        self.assertIn("48;2;253;227;227", light)
-        self.assertIn("48;2;220;242;230", light)
-        self.send_keys(bid, "c", "[")
-        self.wait_capture(bid, lambda s: "1 / 2" in s)
-        self.send_keys(bid, "c", "]")
-        self.wait_capture(bid, lambda s: "2 / 2" in s)
+        # Terminal changes recolor the open block without a resize or refresh.
+        self.set_diff_theme(bid, scheme="light", foreground="#110011", background="#ffff00",
+                            palette=["1=#792133", "2=#111222"])
+        auto = self.auto_vt(bid)
+        self.assertEqual(self.vt_styles(auto, " n = "), [{"48;2;253;227;227"}, {"48;2;220;242;230"}])
+        self.assertEqual(self.vt_styles(auto, "1200"), [{"38;5;5", "48;2;249;202;202"}])
+        self.assertEqual(self.vt_styles(auto, "2400"), [{"38;5;5", "48;2;183;226;206"}])
+        self.assertEqual(self.vt_styles(auto, "print"), [{"38;5;4", "48;2;204;232;220"}])
+        self.assertEqual(self.vt_styles(auto, "return"), [{"38;5;1"}] * 2)
+        self.assertEqual(self.vt_styles(auto, "-- 设置"), [{"3"}] * 2)
+        for token, index in (("- ", 1), ("+ ", 2), ("-1", 1), ("+2", 2)):
+            self.assert_ansi_fg(auto, token, index)
+
+        # Same scheme, different palette. The live screen must still reference
+        # the two slots whose RGB values Rex changed, even on cached rows.
+        self.set_diff_theme(bid, scheme="light", foreground="#110011", background="#ffff00",
+                            palette=["1=#a12435", "2=#075431"])
+        opts = json.dumps({"format": "vt", "extra_palette": True, "trim": True})
+        screen = json.loads(self.rex("block", "call", "-s", self.sid, "-b", bid,
+                                     "format", opts, raw=True))["content"]
+        for sign, index, rgb in (("- ", 1, "a1/24/35"), ("+ ", 2, "07/54/31")):
+            self.assertIn(f"\x1b]4;{index};rgb:{rgb}", screen)
+            self.assert_ansi_fg(screen, sign, index)
+
+        # c cycles auto -> dark -> light -> auto without moving the change cursor.
+        self.send_keys(bid, "c")
+        self.wait_capture(bid, lambda s: "Theme: dark" in s)
         dark = self.capture(bid, fmt="vt")
         self.assertIn("48;2;63;33;39", dark)
         self.assertIn("48;2;20;53;43", dark)
+        self.send_keys(bid, "c")
+        self.wait_capture(bid, lambda s: "Theme: light" in s)
+        self.set_diff_theme(bid, scheme="dark")
+        light = self.capture(bid, fmt="vt")
+        self.assertIn("48;2;253;227;227", light)
+        self.assertIn("48;2;220;242;230", light)
+        self.send_keys(bid, "c")
+        self.wait_capture(bid, lambda s: "Theme: auto" in s)
+        restored = self.auto_vt(bid)
+        self.assertEqual(self.vt_styles(restored, " n = "), [{"48;2;63;33;39"}, {"48;2;20;53;43"}])
+        self.assert_ansi_fg(restored, "- ", 9)
+        self.assert_ansi_fg(restored, "+ ", 10)
+        self.assertEqual(self.diff_info(bid)["diff_cursor"], 3)
+        self.send_keys(bid, "[")
+        self.wait_capture(bid, lambda s: "1 / 2" in s)
+        # Cursor tints apply to both sides except the edited words.
+        cursor = self.auto_vt(bid)
+        self.assertEqual(self.vt_styles(cursor, " n = "), [{"48;2;78;40;47"}, {"48;2;24;65;52"}])
+        self.assertEqual(self.vt_styles(cursor, "- "), [{"1", "38;5;9", "48;2;78;40;47"}])
+        self.assertEqual(self.vt_styles(cursor, "+ "), [{"1", "38;5;10", "48;2;24;65;52"},
+                                                   {"1", "38;5;10", "48;2;20;53;43"}])
+        # Both active markers must stand out from the next green edge.
+        self.assertEqual(["7" in style for style in self.vt_styles(cursor, "▎")], [True, True, False])
+        self.assertEqual(self.vt_styles(cursor, "1200"), [{"38;5;13", "48;2;98;47;56"}])
+        self.assertEqual(self.vt_styles(cursor, "2400"), [{"38;5;13", "48;2;31;82;65"}])
+        self.send_keys(bid, "]")
+        self.wait_capture(bid, lambda s: "2 / 2" in s)
         self.send_keys(bid, "v", "v")
         self.wait_info(bid, lambda d: d["effective_layout"] == "unified", render=False)
         unified = self.capture(bid)
-        self.assertIn("local n = 1", unified)
-        self.assertIn("local n = 2", unified)
+        self.assertIn("local n = 1200", unified)
+        self.assertIn("local n = 2400", unified)
         self.assertIn("print(n)", unified)
         self.assertNotIn("»", unified)
+
+    def test_sbs_paired_conflict_markers_and_rail(self):
+        path = self.main / "markers.txt"
+        path.write_text("before\nplain old line\nmore old text\n>>>>>>> old\n")
+        self.git("add", path)
+        self.commit(self.main, "before")
+        path.write_text("<<<<<<< HEAD\nplain new line\nmore new text\nafter\n")
+        bid = self.open_diff()["block_ids"][0]
+        self.wait_info(bid, lambda d: d["effective_layout"] == "sbs", size=(162, 20))
+        self.wait_capture(bid, lambda screen: "HEAD" in screen)
+        vt = self.auto_vt(bid)
+        for marker in ("<<<<<<< HEAD", ">>>>>>> old"):
+            self.assertEqual(self.vt_styles(vt, marker), [{"38;5;11", "48;2;53;38;22"}])
+        # Only the marker side gets amber. The opposite side remains a normal edit.
+        self.assertEqual(self.vt_styles(vt, "before"), [{"48;2;98;47;56"}])
+        self.assertEqual(self.vt_styles(vt, "after"), [{"48;2;31;82;65"}])
+        amber, blue = {"38;5;11"}, {"38;5;12"}
+        self.assertEqual(self.vt_styles(vt, "█"), [amber, blue, blue, amber])
+        # The last rail cell now contains an ordinary change and a marker.
+        self.diff_resize(bid, 162, 6)
+        self.assertEqual(self.vt_styles(self.auto_vt(bid), "█"), [amber, blue, amber])
 
     def test_sbs_expanded_gutter_width_and_binary_notice(self):
         path = self.main / "lines.lua"
@@ -4404,14 +4488,29 @@ class RexueDiff(RexueBase):
         self.assertIn("6 unchanged lines", screen)
         self.assertIn("10 unchanged lines", screen)
 
-        # Verify intra-line word-diff highlight spans actually rendered (semantic tokens: add_word=#1f5241, del_word=#622f38).
-        vt = self.capture(diff_bid, fmt="vt")
-        self.assertIn("48;2;31;82;65", vt, f"Missing add_word word-diff bg in VT capture")
-        self.assertIn("48;2;98;47;56", vt, f"Missing del_word word-diff bg in VT capture")
+        # Word tints override the row background without changing string syntax.
+        vt = self.auto_vt(diff_bid)
+        self.assertEqual(self.vt_styles(vt, '"hello '),
+                         [{"38;5;10", "48;2;63;33;39"}, {"38;5;10", "48;2;20;53;43"}])
+        self.assertEqual(self.vt_styles(vt, "world"), [{"38;5;10", "48;2;98;47;56"}])
+        self.assertEqual(self.vt_styles(vt, "rexue"), [{"38;5;10", "48;2;31;82;65"}])
+
+        # Move past the leading fold and two context rows to the deletion, then the addition.
+        self.send_keys(diff_bid, "tab", "j", "j", "j")
+        self.wait_info(diff_bid, lambda d: d.get("focus") == "diff" and d["diff_cursor"] == 4, render=False)
+        cursor = self.auto_vt(diff_bid)
+        self.assertEqual(self.vt_styles(cursor, '"hello ')[0], {"38;5;10", "48;2;78;40;47"})
+        self.assertEqual(self.vt_styles(cursor, "- "), [{"1", "38;5;9", "48;2;78;40;47"}])
+        self.assertIn({"2", "48;2;78;40;47"}, self.vt_styles(cursor, "│"))
+        self.assertEqual(self.vt_styles(cursor, "world"), [{"38;5;10", "48;2;98;47;56"}])
+        self.send_keys(diff_bid, "j")
+        self.wait_info(diff_bid, lambda d: d["diff_cursor"] == 5, render=False)
+        self.set_diff_theme(diff_bid, scheme="light")
+        cursor = self.auto_vt(diff_bid)
+        self.assertEqual(self.vt_styles(cursor, '"hello ')[1], {"38;5;2", "48;2;204;232;220"})
+        self.assertEqual(self.vt_styles(cursor, "rexue"), [{"38;5;2", "48;2;183;226;206"}])
 
         # Expand all folds -> both leading and trailing folds expand (22 rows in unified, 21 in SBS).
-        self.send_keys(diff_bid, "tab")
-        self.wait_info(diff_bid, lambda d: d.get("focus") == "diff", render=False)
         self.send_keys(diff_bid, "z")
         expanded = self.wait_info(diff_bid, lambda d: d.get("expanded_fold_count") == 2, render=False)
         self.assertEqual(expanded["view_row_count"], 22)
@@ -4706,18 +4805,29 @@ class RexueDiff(RexueBase):
         bid = self.open_diff()["block_ids"][0]
         self.wait_info(bid, lambda d: d.get("file_count") == 3 and d.get("last_width", 0) > 0, size=(120, 28))
 
-        # Conflict marker amber tint (conflict_bg=#352616 -> 53;38;22).
+        # Conflict markers use terminal yellow in both schemes.
         self.select_file(bid, "merge.txt")
         self.wait_capture(bid, lambda s: "<<<<<<<" in s)
-        conflict_vt = self.capture(bid, fmt="vt")
-        self.assertIn("48;2;53;38;22", conflict_vt, "Missing amber conflict marker tint")
+        conflict_vt = self.auto_vt(bid)
+        self.assertEqual(self.vt_styles(conflict_vt, "<<<<<<<"), [{"38;5;11", "48;2;53;38;22"}])
+        self.assertIn({"1", "38;5;11", "48;2;53;38;22"}, self.vt_styles(conflict_vt, "+ "))
+        self.set_diff_theme(bid, scheme="light")
+        conflict_vt = self.auto_vt(bid)
+        self.assertEqual(self.vt_styles(conflict_vt, "<<<<<<<"), [{"38;5;3", "48;2;255;240;214"}])
+        self.assertIn({"1", "38;5;3", "48;2;255;240;214"}, self.vt_styles(conflict_vt, "+ "))
 
-        # Unified syntax highlighting + distinct type (#f2ca7e) vs constant (#86dcf9).
+        # Unified syntax keeps types and constants distinct across live theme changes.
         self.select_file(bid, "src/alpha.rs")
         self.wait_capture(bid, lambda s: "Config" in s and "LIMIT" in s)
-        uni_vt = self.capture(bid, fmt="vt")
-        self.assertIn("38;2;242;202;126", uni_vt, "Missing distinct type fg in unified mode")
-        self.assertIn("38;2;134;220;249", uni_vt, "Missing constant fg in unified mode")
+        uni_vt = self.auto_vt(bid)
+        self.assertEqual(self.vt_styles(uni_vt, "Config"), [{"38;5;3"}])
+        self.assertEqual(self.vt_styles(uni_vt, "LIMIT"),
+                         [{"38;5;6", "48;2;253;227;227"}, {"38;5;6", "48;2;220;242;230"}])
+        self.set_diff_theme(bid, scheme="dark")
+        uni_vt = self.auto_vt(bid)
+        self.assertEqual(self.vt_styles(uni_vt, "Config"), [{"38;5;11"}])
+        self.assertEqual(self.vt_styles(uni_vt, "LIMIT"),
+                         [{"38;5;14", "48;2;63;33;39"}, {"38;5;14", "48;2;20;53;43"}])
 
         # Steady 3-row chrome across sbs <-> unified and sidebar toggle (first code row index stays identical).
         def first_code_row(text):

@@ -35,7 +35,7 @@ local function basename(path)
 end
 
 --------------------------------------------------------------------------------
--- Unified Modern Design Tokens (verified 0/202 WCAG 2.1 + APCA-W3 failures)
+-- The manual themes supply all colors. Auto reuses their diff backgrounds.
 --------------------------------------------------------------------------------
 local TOKENS = {
   dark = {
@@ -112,25 +112,15 @@ local TOKENS = {
   },
 }
 
--- Resolve a color token for mode ("auto" | "dark" | "light").
--- In "auto" mode, emit { light = ..., dark = ... } adaptive tables supported by Rex 1.1.0-preview.4
--- (defaults to dark RGB on headless VT captures and auto-switches on native clients).
-local function pick(mode, dark_val, light_val)
-  if mode == "dark" then return dark_val end
-  if mode == "light" then return light_val end
-  return { light = light_val, dark = dark_val }
-end
-
-local function build_code_palette(mode)
+local function build_code_palette(t, terminal)
   local S = rex.tui.style
-  local d, l = TOKENS.dark, TOKENS.light
   local roles = { "plain", "keyword", "constant", "type", "func", "number", "string", "comment" }
   local function tokens_for(tbl, surf_key)
     local out = {}
     for _, role in ipairs(roles) do
       out[role] = S{
-        fg = pick(mode, d.syntax[role], l.syntax[role]),
-        bg = pick(mode, d[tbl][surf_key], l[tbl][surf_key]),
+        fg = t.syntax[role],
+        bg = t[tbl][surf_key],
         italic = (role == "comment"),
       }
     end
@@ -147,114 +137,179 @@ local function build_code_palette(mode)
     local base = tokens_for("surfaces", kind)
     local wbase = word_tokens[kind]
     local cbase = tokens_for("cursor_bg", kind)
-    local d_edge, l_edge = d.edge[kind], l.edge[kind]
+    local edge = t.edge[kind]
+    local function rule(bg)
+      return S{ fg = (terminal or kind == "ctx") and t.border or bg, bg = bg, dim = terminal }
+    end
     p[kind] = {
       text = base.plain,
       style = function(role, hl) return hl and wbase[role] or base[role] end,
-      -- Uniform cursor_bg across the active cursor row while preserving syntax fg colors.
+      -- Word highlights take precedence over the cursor row tint.
       cursor_style = function(role, hl) return hl and wbase[role] or cbase[role] end,
-      number = S{ fg = pick(mode, d.gutter[kind], l.gutter[kind]), bg = pick(mode, d.surfaces[kind], l.surfaces[kind]) },
-      cursor = S{ fg = pick(mode, d.cursor[kind], l.cursor[kind]), bg = pick(mode, d.cursor_bg[kind], l.cursor_bg[kind]), bold = true },
-      cursor_bg = S{ fg = pick(mode, d.syntax.plain, l.syntax.plain), bg = pick(mode, d.cursor_bg[kind], l.cursor_bg[kind]) },
-      rule = S{ fg = pick(mode, kind == "ctx" and d.border or d.surfaces[kind], kind == "ctx" and l.border or l.surfaces[kind]), bg = pick(mode, d.surfaces[kind], l.surfaces[kind]) },
-      edge = S{ fg = pick(mode, d_edge or d.border, l_edge or l.border), bg = pick(mode, d.surfaces[kind], l.surfaces[kind]) },
-      sign = S{ fg = pick(mode, d_edge or d.gutter.ctx, l_edge or l.gutter.ctx), bg = pick(mode, d.surfaces[kind], l.surfaces[kind]), bold = (kind ~= "ctx") },
+      number = S{ fg = t.gutter[kind], bg = t.surfaces[kind], dim = terminal and kind == "ctx" },
+      cursor = S{ fg = t.cursor[kind], bg = t.cursor_bg[kind], bold = true },
+      cursor_bg = S{ fg = t.syntax.plain, bg = t.cursor_bg[kind] },
+      rule = rule(t.surfaces[kind]),
+      cursor_rule = rule(t.cursor_bg[kind]),
+      edge = S{ fg = edge or t.border, bg = t.surfaces[kind] },
+      sign = S{ fg = edge or t.gutter.ctx, bg = t.surfaces[kind], bold = (kind ~= "ctx") },
     }
   end
   return p
 end
 
-local function build_palette(mode)
+local function build_manual_palette(t)
   local S = rex.tui.style
-  local d, l = TOKENS.dark, TOKENS.light
-  local function C(dk, lk) return pick(mode, dk, lk) end
   local badges_norm, badges_act, badges_pas = {}, {}, {}
-  for k, dfg in pairs(d.badges) do
-    local lfg = l.badges[k]
-    badges_norm[k] = S{ fg = C(dfg, lfg), bg = C(d.side_bg, l.side_bg), bold = true }
-    badges_act[k] = S{ fg = C(dfg, lfg), bg = C(d.side_sel_active, l.side_sel_active), bold = true }
-    badges_pas[k] = S{ fg = C(dfg, lfg), bg = C(d.side_sel_passive, l.side_sel_passive), bold = true }
+  for k, fg in pairs(t.badges) do
+    badges_norm[k] = S{ fg = fg, bg = t.side_bg, bold = true }
+    badges_act[k] = S{ fg = fg, bg = t.side_sel_active, bold = true }
+    badges_pas[k] = S{ fg = fg, bg = t.side_sel_passive, bold = true }
   end
   local rail_styles = {}
   for _, thumb in ipairs({ false, true }) do
-    local dbg = thumb and d.rail_thumb or d.rail_bg
-    local lbg = thumb and l.rail_thumb or l.rail_bg
+    local bg = thumb and t.rail_thumb or t.rail_bg
     rail_styles[thumb] = {
-      empty = S{ fg = C(d.rail_dot, l.rail_dot), bg = C(dbg, lbg) },
-      change = S{ fg = C(d.rail_change, l.rail_change), bg = C(dbg, lbg), bold = thumb },
-      add = S{ fg = C(d.rail_add, l.rail_add), bg = C(dbg, lbg), bold = thumb },
-      del = S{ fg = C(d.rail_del, l.rail_del), bg = C(dbg, lbg), bold = thumb },
-      conflict = S{ fg = C(d.rail_conflict, l.rail_conflict), bg = C(dbg, lbg), bold = true },
+      empty = S{ fg = t.rail_dot, bg = bg },
+      change = S{ fg = t.rail_change, bg = bg, bold = thumb },
+      add = S{ fg = t.rail_add, bg = bg, bold = thumb },
+      del = S{ fg = t.rail_del, bg = bg, bold = thumb },
+      conflict = S{ fg = t.rail_conflict, bg = bg, bold = true },
     }
   end
   return {
-    hdr = S{ fg = C(d.chrome_fg, l.chrome_fg), bg = C(d.chrome_bg, l.chrome_bg), bold = true },
-    hdr_dim = S{ fg = C(d.chrome_dim, l.chrome_dim), bg = C(d.chrome_bg, l.chrome_bg) },
-    hdr_accent = S{ fg = C(d.chrome_accent, l.chrome_accent), bg = C(d.chrome_bg, l.chrome_bg), bold = true },
-    hdr_chip = S{ fg = C(d.chip_fg, l.chip_fg), bg = C(d.chip_bg, l.chip_bg), bold = true },
-    hdr_warn = S{ fg = C(d.notice_fg, l.notice_fg), bg = C(d.notice_bg, l.notice_bg), bold = true },
-    hdr_stat_add = S{ fg = C(d.stat_add, l.stat_add), bg = C(d.chrome_bg, l.chrome_bg), bold = true },
-    hdr_stat_del = S{ fg = C(d.stat_del, l.stat_del), bg = C(d.chrome_bg, l.chrome_bg), bold = true },
-    sub = S{ fg = C(d.sub_dim, l.sub_dim), bg = C(d.sub_bg, l.sub_bg) },
-    sub_hi = S{ fg = C(d.sub_fg, l.sub_fg), bg = C(d.sub_bg, l.sub_bg), bold = true },
-    border_sub = S{ fg = C(d.border, l.border), bg = C(d.sub_bg, l.sub_bg) },
-    foot = S{ fg = C(d.sub_dim, l.sub_dim), bg = C(d.sub_bg, l.sub_bg) },
-    foot_key = S{ fg = C(d.foot_key_fg, l.foot_key_fg), bg = C(d.foot_key_bg, l.foot_key_bg), bold = true },
-    foot_err = S{ fg = C(d.err_fg, l.err_fg), bg = C(d.err_bg, l.err_bg), bold = true },
-    foot_msg = S{ fg = C(d.msg_fg, l.msg_fg), bg = C(d.sub_bg, l.sub_bg) },
-    side_bg = S{ fg = C(d.side_file, l.side_file), bg = C(d.side_bg, l.side_bg) },
-    side_sel_active = S{ fg = C(d.side_sel_active_fg, l.side_sel_active_fg), bg = C(d.side_sel_active, l.side_sel_active), bold = true },
-    side_sel_passive = S{ fg = C(d.side_sel_passive_fg, l.side_sel_passive_fg), bg = C(d.side_sel_passive, l.side_sel_passive) },
-    sec_hdr = S{ fg = C(d.side_sec, l.side_sec), bg = C(d.side_bg, l.side_bg), bold = true },
-    sec_hdr_act = S{ fg = C(d.side_sel_active_fg, l.side_sel_active_fg), bg = C(d.side_sel_active, l.side_sel_active), bold = true },
-    sec_hdr_pas = S{ fg = C(d.side_sel_passive_fg, l.side_sel_passive_fg), bg = C(d.side_sel_passive, l.side_sel_passive), bold = true },
-    dir = S{ fg = C(d.side_dir, l.side_dir), bg = C(d.side_bg, l.side_bg) },
-    dir_act = S{ fg = C(d.side_dir, l.side_dir), bg = C(d.side_sel_active, l.side_sel_active), bold = true },
-    dir_pas = S{ fg = C(d.side_dir, l.side_dir), bg = C(d.side_sel_passive, l.side_sel_passive) },
-    file = S{ fg = C(d.side_file, l.side_file), bg = C(d.side_bg, l.side_bg) },
-    stat_add = S{ fg = C(d.stat_add, l.stat_add), bg = C(d.side_bg, l.side_bg) },
-    stat_add_act = S{ fg = C(d.stat_add, l.stat_add), bg = C(d.side_sel_active, l.side_sel_active), bold = true },
-    stat_add_pas = S{ fg = C(d.stat_add, l.stat_add), bg = C(d.side_sel_passive, l.side_sel_passive) },
-    stat_del = S{ fg = C(d.stat_del, l.stat_del), bg = C(d.side_bg, l.side_bg) },
-    stat_del_act = S{ fg = C(d.stat_del, l.stat_del), bg = C(d.side_sel_active, l.side_sel_active), bold = true },
-    stat_del_pas = S{ fg = C(d.stat_del, l.stat_del), bg = C(d.side_sel_passive, l.side_sel_passive) },
-    stat_dim = S{ fg = C(d.side_dim, l.side_dim), bg = C(d.side_bg, l.side_bg) },
-    stat_dim_act = S{ fg = C(d.side_dim, l.side_dim), bg = C(d.side_sel_active, l.side_sel_active) },
-    stat_dim_pas = S{ fg = C(d.side_dim, l.side_dim), bg = C(d.side_sel_passive, l.side_sel_passive) },
+    hdr = S{ fg = t.chrome_fg, bg = t.chrome_bg, bold = true },
+    hdr_dim = S{ fg = t.chrome_dim, bg = t.chrome_bg },
+    hdr_accent = S{ fg = t.chrome_accent, bg = t.chrome_bg, bold = true },
+    hdr_chip = S{ fg = t.chip_fg, bg = t.chip_bg, bold = true },
+    hdr_warn = S{ fg = t.notice_fg, bg = t.notice_bg, bold = true },
+    hdr_stat_add = S{ fg = t.stat_add, bg = t.chrome_bg, bold = true },
+    hdr_stat_del = S{ fg = t.stat_del, bg = t.chrome_bg, bold = true },
+    sub = S{ fg = t.sub_dim, bg = t.sub_bg },
+    sub_hi = S{ fg = t.sub_fg, bg = t.sub_bg, bold = true },
+    border_sub = S{ fg = t.border, bg = t.sub_bg },
+    foot = S{ fg = t.sub_dim, bg = t.sub_bg },
+    foot_key = S{ fg = t.foot_key_fg, bg = t.foot_key_bg, bold = true },
+    foot_err = S{ fg = t.err_fg, bg = t.err_bg, bold = true },
+    foot_msg = S{ fg = t.msg_fg, bg = t.sub_bg },
+    side_bg = S{ fg = t.side_file, bg = t.side_bg },
+    side_sel_active = S{ fg = t.side_sel_active_fg, bg = t.side_sel_active, bold = true },
+    side_sel_passive = S{ fg = t.side_sel_passive_fg, bg = t.side_sel_passive },
+    sec_hdr = S{ fg = t.side_sec, bg = t.side_bg, bold = true },
+    sec_hdr_act = S{ fg = t.side_sel_active_fg, bg = t.side_sel_active, bold = true },
+    sec_hdr_pas = S{ fg = t.side_sel_passive_fg, bg = t.side_sel_passive, bold = true },
+    dir = S{ fg = t.side_dir, bg = t.side_bg },
+    dir_act = S{ fg = t.side_dir, bg = t.side_sel_active, bold = true },
+    dir_pas = S{ fg = t.side_dir, bg = t.side_sel_passive },
+    file = S{ fg = t.side_file, bg = t.side_bg },
+    stat_add = S{ fg = t.stat_add, bg = t.side_bg },
+    stat_add_act = S{ fg = t.stat_add, bg = t.side_sel_active, bold = true },
+    stat_add_pas = S{ fg = t.stat_add, bg = t.side_sel_passive },
+    stat_del = S{ fg = t.stat_del, bg = t.side_bg },
+    stat_del_act = S{ fg = t.stat_del, bg = t.side_sel_active, bold = true },
+    stat_del_pas = S{ fg = t.stat_del, bg = t.side_sel_passive },
+    stat_dim = S{ fg = t.side_dim, bg = t.side_bg },
+    stat_dim_act = S{ fg = t.side_dim, bg = t.side_sel_active },
+    stat_dim_pas = S{ fg = t.side_dim, bg = t.side_sel_passive },
     badge = badges_norm,
     badge_act = badges_act,
     badge_pas = badges_pas,
-    filter_bg = S{ fg = C(d.filter_fg, l.filter_fg), bg = C(d.filter_bg, l.filter_bg) },
-    filter_dim = S{ fg = C(d.filter_dim, l.filter_dim), bg = C(d.filter_bg, l.filter_bg) },
-    filter_prompt = S{ fg = C(d.filter_prompt, l.filter_prompt), bg = C(d.filter_bg, l.filter_bg), bold = true },
-    border = S{ fg = C(d.border, l.border), bg = C(d.surfaces.ctx, l.surfaces.ctx) },
-    border_active = S{ fg = C(d.border_active, l.border_active), bg = C(d.surfaces.ctx, l.surfaces.ctx), bold = true },
-    ctx = S{ fg = C(d.syntax.plain, l.syntax.plain), bg = C(d.surfaces.ctx, l.surfaces.ctx) },
-    code = build_code_palette(mode),
-    fold = S{ fg = C(d.fold_fg, l.fold_fg), bg = C(d.fold_bg, l.fold_bg) },
-    fold_rule = S{ fg = C(d.fold_rule, l.fold_rule), bg = C(d.fold_bg, l.fold_bg) },
-    fold_focus = S{ fg = C(d.fold_focus_fg, l.fold_focus_fg), bg = C(d.fold_focus_bg, l.fold_focus_bg), bold = true },
-    fold_focus_rule = S{ fg = C(d.border_active, l.border_active), bg = C(d.fold_focus_bg, l.fold_focus_bg) },
-    spacer = S{ fg = C(d.spacer_fg, l.spacer_fg), bg = C(d.spacer_bg, l.spacer_bg) },
-    overflow = S{ fg = C(d.overflow_fg, l.overflow_fg), bg = C(d.overflow_bg, l.overflow_bg), bold = true },
-    notice = S{ fg = C(d.notice_fg, l.notice_fg), bg = C(d.notice_bg, l.notice_bg) },
-    conflict = S{ fg = C(d.conflict_fg, l.conflict_fg), bg = C(d.conflict_bg, l.conflict_bg) },
-    conflict_sign = S{ fg = C(d.conflict_sign, l.conflict_sign), bg = C(d.conflict_bg, l.conflict_bg), bold = true },
-    conflict_cur = S{ fg = C(d.conflict_fg, l.conflict_fg), bg = C(d.conflict_bg, l.conflict_bg), bold = true },
+    filter_bg = S{ fg = t.filter_fg, bg = t.filter_bg },
+    filter_dim = S{ fg = t.filter_dim, bg = t.filter_bg },
+    filter_prompt = S{ fg = t.filter_prompt, bg = t.filter_bg, bold = true },
+    border = S{ fg = t.border, bg = t.surfaces.ctx },
+    border_active = S{ fg = t.border_active, bg = t.surfaces.ctx, bold = true },
+    ctx = S{ fg = t.syntax.plain, bg = t.surfaces.ctx },
+    code = build_code_palette(t),
+    fold = S{ fg = t.fold_fg, bg = t.fold_bg },
+    fold_rule = S{ fg = t.fold_rule, bg = t.fold_bg },
+    fold_focus = S{ fg = t.fold_focus_fg, bg = t.fold_focus_bg, bold = true },
+    fold_focus_rule = S{ fg = t.border_active, bg = t.fold_focus_bg },
+    spacer = S{ fg = t.spacer_fg, bg = t.spacer_bg },
+    overflow = S{ fg = t.overflow_fg, bg = t.overflow_bg, bold = true },
+    notice = S{ fg = t.notice_fg, bg = t.notice_bg },
+    conflict = S{ fg = t.conflict_fg, bg = t.conflict_bg },
+    conflict_sign = S{ fg = t.conflict_sign, bg = t.conflict_bg, bold = true },
+    conflict_cur = S{ fg = t.conflict_fg, bg = t.conflict_bg, bold = true },
     rail = rail_styles,
-    help_bg = S{ fg = C(d.help_fg, l.help_fg), bg = C(d.help_bg, l.help_bg) },
-    help_key = S{ fg = C(d.help_key, l.help_key), bg = C(d.help_bg, l.help_bg), bold = true },
-    help_title = S{ fg = C(d.help_title_fg, l.help_title_fg), bg = C(d.help_title_bg, l.help_title_bg), bold = true },
+    help_bg = S{ fg = t.help_fg, bg = t.help_bg },
+    help_key = S{ fg = t.help_key, bg = t.help_bg, bold = true },
+    help_title = S{ fg = t.help_title_fg, bg = t.help_title_bg, bold = true },
+  }
+end
+
+-- Keep colors symbolic. Rex resolves these pairs and the terminal's default
+-- foreground/background on theme changes, including spans already in the cache.
+local function build_terminal_palette()
+  local S = rex.tui.style
+  local function ansi(index)
+    return { light = index, dark = index + 8 }
+  end
+  local red, green, yellow = ansi(1), ansi(2), ansi(3)
+  local blue, purple, cyan = ansi(4), ansi(5), ansi(6)
+  local plain, dim, strong = S{}, S{ dim = true }, S{ bold = true }
+  local selected = S{ reverse = true, bold = true }
+  local passive = S{ underline = true }
+  local accent, chip = S{ fg = blue }, S{ fg = purple }
+  local add, del, warn = S{ fg = green }, S{ fg = red }, S{ fg = yellow }
+
+  -- Rex supports adaptive colors but cannot blend an ANSI color with the
+  -- current background. Use the original tints only where a row needs one.
+  local function backgrounds(group)
+    local out = {}
+    for key, dark in pairs(TOKENS.dark[group]) do
+      out[key] = { dark = dark, light = TOKENS.light[group][key] }
+    end
+    return out
+  end
+  local surfaces = backgrounds("surfaces")
+  surfaces.ctx = "default"
+  local code = build_code_palette({
+    syntax = {
+      plain = "default", keyword = red, constant = cyan, type = yellow,
+      func = blue, number = purple, string = green, comment = "default",
+    },
+    surfaces = surfaces, cursor_bg = backgrounds("cursor_bg"), border = "default",
+    edge = { change = blue, add = green, del = red },
+    gutter = { ctx = "default", change = blue, add = green, del = red },
+    cursor = { ctx = blue, change = blue, add = green, del = red },
+  }, true)
+  local conflict_bg = { dark = TOKENS.dark.conflict_bg, light = TOKENS.light.conflict_bg }
+  local conflict_mark = S{ fg = yellow, bg = conflict_bg, bold = true }
+
+  local badges = { M = warn, A = add, D = del, R = chip, C = chip, U = warn, ["??"] = accent }
+  local selected_badges = {}
+  for k in pairs(badges) do selected_badges[k] = selected end
+  local rail = { empty = dim, change = accent, add = add, del = del, conflict = warn }
+  return {
+    hdr = strong, hdr_dim = plain, hdr_accent = accent, hdr_chip = chip, hdr_warn = warn,
+    hdr_stat_add = add, hdr_stat_del = del, sub = plain, sub_hi = strong, border_sub = dim,
+    foot = plain, foot_key = strong, foot_err = del, foot_msg = accent,
+    side_bg = plain, side_sel_active = selected, side_sel_passive = passive,
+    sec_hdr = strong, sec_hdr_act = selected, sec_hdr_pas = passive,
+    dir = accent, dir_act = selected, dir_pas = passive, file = plain,
+    stat_add = add, stat_add_act = selected, stat_add_pas = add,
+    stat_del = del, stat_del_act = selected, stat_del_pas = del,
+    stat_dim = dim, stat_dim_act = selected, stat_dim_pas = dim,
+    badge = badges, badge_act = selected_badges, badge_pas = badges,
+    filter_bg = plain, filter_dim = dim, filter_prompt = accent,
+    border = dim, border_active = accent, ctx = plain, code = code, cursor_mark = selected,
+    fold = plain, fold_rule = dim, fold_focus = selected, fold_focus_rule = accent,
+    spacer = dim, overflow = warn, notice = warn,
+    conflict = S{ fg = yellow, bg = conflict_bg }, conflict_sign = conflict_mark,
+    conflict_cur = conflict_mark,
+    rail = { [false] = rail, [true] = rail },
+    help_bg = plain, help_key = accent, help_title = selected,
   }
 end
 
 local palettes = {
-  auto = build_palette("auto"),
-  dark = build_palette("dark"),
-  light = build_palette("light"),
+  auto = build_terminal_palette(),
+  dark = build_manual_palette(TOKENS.dark),
+  light = build_manual_palette(TOKENS.light),
 }
 
-local function get_palette(self, frame)
+local function get_palette(self)
   local mode = self.state.scheme
   if mode ~= "dark" and mode ~= "light" then mode = "auto" end
   if mode ~= self.cache.scheme then
@@ -263,7 +318,6 @@ local function get_palette(self, frame)
     self.cache.paint_cache = {}
     self.cache.paint_cache_count = 0
   end
-  self.cache.last_frame_dark = frame and frame.dark
   return palettes[mode]
 end
 
@@ -1437,6 +1491,19 @@ local function draw_binary_card(body, p, msg)
   end
 end
 
+-- A paired change may contain a conflict marker on just one side.
+local function rail_kind(r)
+  local k = r.kind
+  if k == "change" then
+    if is_conflict_marker(r.old_text) or is_conflict_marker(r.new_text) then return "conflict" end
+  elseif k == "add" or k == "del" then
+    if is_conflict_marker(r.text or r.new_text or r.old_text) then return "conflict" end
+  else
+    return "empty"
+  end
+  return k
+end
+
 -- Build binned minimap densities once per (view_ver, rail_h) -> O(height) draw!
 local function get_minimap_bins(self, rail_h)
   local key = (self.cache.view_ver or 0) .. ":" .. tostring(rail_h)
@@ -1454,12 +1521,7 @@ local function get_minimap_bins(self, rail_h)
   -- Priority: conflict > change > both(add+del) > add > del > empty
   if total <= rail_h then
     for y = 1, total do
-      local r = rows[y]
-      local k = r and r.kind
-      if k == "change" then bins[y] = "change"
-      elseif k == "add" then bins[y] = is_conflict_marker(r.new_text or r.text) and "conflict" or "add"
-      elseif k == "del" then bins[y] = is_conflict_marker(r.old_text or r.text) and "conflict" or "del"
-      else bins[y] = "empty" end
+      bins[y] = rail_kind(rows[y])
     end
     for y = total + 1, rail_h do bins[y] = "none" end
   else
@@ -1468,17 +1530,13 @@ local function get_minimap_bins(self, rail_h)
       local last = math.max(first, math.min(total, math.floor(y * total / rail_h)))
       local has_add, has_del, has_chg, has_conf = false, false, false, false
       for i = first, last do
-        local r = rows[i]
-        local k = r and r.kind
-        if k == "change" then
-          has_chg = true
-        elseif k == "add" then
-          has_add = true
-          if is_conflict_marker(r.new_text or r.text) then has_conf = true end
-        elseif k == "del" then
-          has_del = true
-          if is_conflict_marker(r.old_text or r.text) then has_conf = true end
-        end
+        local k = rail_kind(rows[i])
+        if k == "conflict" then
+          has_conf = true
+          break
+        elseif k == "change" then has_chg = true
+        elseif k == "add" then has_add = true
+        elseif k == "del" then has_del = true end
       end
       if has_conf then bins[y] = "conflict"
       elseif has_chg or (has_add and has_del) then bins[y] = "change"
@@ -1521,6 +1579,16 @@ local function draw_minimap(self, rail, p)
   end
 end
 
+-- Resolve the row and gutter together so the sign and rule don't cut holes in the tint.
+local function row_styles(p, st, is_cur, is_conflict)
+  if is_conflict then
+    local text = is_cur and p.conflict_cur or p.conflict
+    return text, text, p.conflict_sign, p.conflict
+  end
+  if is_cur then return st.cursor_bg, st.cursor, st.cursor, st.cursor_rule end
+  return st.text, st.number, st.sign, st.rule
+end
+
 local function draw_unified_row(self, line_frame, p, r, idx, gw, is_cur, hscroll, path)
   local w = line_frame.width
   local kind = r.kind
@@ -1553,12 +1621,10 @@ local function draw_unified_row(self, line_frame, p, r, idx, gw, is_cur, hscroll
 
   local code_st = p.code[kind] or p.code.ctx
   local is_conflict = (kind == "add" or kind == "del") and is_conflict_marker(r.text)
-  local row_bg_st = is_conflict and (is_cur and p.conflict_cur or p.conflict) or (is_cur and code_st.cursor_bg or code_st.text)
+  local row_bg_st, num_st, sign_st, rule_st = row_styles(p, code_st, is_cur, is_conflict)
   line_frame:fill(row_bg_st)
-  local mark = is_cur and code_st.cursor("▎") or code_st.number(" ")
-  local num_st = is_cur and code_st.cursor or code_st.number
+  local mark = num_st(is_cur and "▎" or " ")
   local sign_ch = kind == "add" and "+" or kind == "del" and "-" or " "
-  local sign_st = is_conflict and p.conflict_sign or code_st.sign
   -- Exact column accounting: mark(1) + old(gw) + │(1) + new(gw) + " "(1) + sign(2) = 2*gw + 5.
   local prefix_w = compact and (gw + 4) or (2 * gw + 5)
   local code_w = math.max(0, w - prefix_w)
@@ -1572,7 +1638,7 @@ local function draw_unified_row(self, line_frame, p, r, idx, gw, is_cur, hscroll
   if clip_l then parts[#parts + 1] = p.overflow("◂") end
   if is_conflict then
     local txt = git_mod.slice_cols(raw_txt, start_col, inner_w, rex.text.width, rex.text.truncate)
-    parts[#parts + 1] = (is_cur and p.conflict_cur or p.conflict)(txt)
+    parts[#parts + 1] = row_bg_st(txt)
   else
     local style_fn = is_cur and code_st.cursor_style or code_st.style
     local painted = cached_paint(self, idx, path, raw_txt, r.spans, start_col, inner_w, style_fn, is_cur)
@@ -1588,7 +1654,7 @@ local function draw_unified_row(self, line_frame, p, r, idx, gw, is_cur, hscroll
   line_frame:print(1, 1,
     mark,
     num_st(pad_num(r.old_ln, gw)),
-    code_st.rule("│"),
+    rule_st("│"),
     num_st(pad_num(r.new_ln, gw)),
     row_bg_st(" "),
     sign_st(sign_ch .. " "),
@@ -1643,24 +1709,23 @@ local function draw_sbs_aligned_row(self, line_frame, p, r, idx, gw, is_cur, hsc
     local text = is_old and r.old_text or r.new_text
     local num = is_old and r.old_ln or r.new_ln
     local spans = is_old and r.old_spans or r.new_spans
-    local is_conflict = (kind == "add" or kind == "del") and is_conflict_marker(text)
-    local bg_st = is_conflict and (is_cur and p.conflict_cur or p.conflict) or (is_cur and st.cursor_bg or st.text)
+    local is_conflict = (kind == "add" or kind == "del" or kind == "change") and is_conflict_marker(text)
+    local bg_st, num_st, sign_st = row_styles(p, st, is_cur, is_conflict)
     pane:fill(bg_st)
     local mark
     if is_cur then
-      mark = st.cursor("▎")
+      -- In auto the red/green edge and cursor share an ANSI slot.
+      mark = (p.cursor_mark or num_st)("▎")
     elseif skind ~= "ctx" then
       mark = (is_conflict and p.conflict_sign or st.edge)("▎")
     else
       mark = st.number(" ")
     end
-    local num_st = is_cur and st.cursor or st.number
     if kind == "meta" then
       pane:print(1, 1, mark, num_st(string.rep(" ", gw)), bg_st(" "), p.fold(rex.text.truncate(text or "", math.max(0, w - gw - 2))))
       return
     end
     local sign_ch = skind == "add" and "+" or skind == "del" and "-" or " "
-    local sign_st = is_conflict and p.conflict_sign or st.sign
     local prefix_w = gw + 4
     local code_w = math.max(0, w - prefix_w)
     local raw_txt = text or ""
@@ -1673,7 +1738,7 @@ local function draw_sbs_aligned_row(self, line_frame, p, r, idx, gw, is_cur, hsc
     if code_w > 0 and raw_txt ~= "" then
       if is_conflict then
         local txt = git_mod.slice_cols(raw_txt, start_col, inner_w, rex.text.width, rex.text.truncate)
-        parts[#parts + 1] = (is_cur and p.conflict_cur or p.conflict)(txt)
+        parts[#parts + 1] = bg_st(txt)
       else
         local side_path = is_old and (current_entry(self).orig_path or path) or path
         local style_fn = is_cur and st.cursor_style or st.style
@@ -2505,7 +2570,7 @@ rex.block_type{
     mouse = handle_mouse,
   },
   draw = function(self, frame)
-    local p = get_palette(self, frame)
+    local p = get_palette(self)
     frame:fill(p.ctx)
     local fw, fh = frame.width, frame.height
     self.cache.last_width = fw
