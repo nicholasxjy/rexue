@@ -1,6 +1,6 @@
 # Rexue
 
-A Rex Lua extension for opening Git projects, managing worktrees in tabs, inspecting read-only diffs, and monitoring AI coding agents. All actions live in the **Rexue** category of the Command Palette.
+A Rex Lua extension for opening Git projects, managing worktrees in tabs, inspecting read-only diffs, monitoring AI coding agents, and writing Markdown notes. All actions live in the **Rexue** category of the Command Palette.
 
 | Command | Action ID | Description |
 | --- | --- | --- |
@@ -10,8 +10,9 @@ A Rex Lua extension for opening Git projects, managing worktrees in tabs, inspec
 | **Agents** | `rexue_agents` | Monitor AI coding agents in the current tab |
 | **Agents (Session)** | `rexue_agents_session` | Monitor AI coding agents across the current session |
 | **Agents (All)** | `rexue_agents_all` | Monitor AI coding agents across all sessions |
+| **Notes** | `rexue_notes` | Capture, edit, and preview Markdown notes in a split pane |
 
-**Requirements:** Git on the local Rex server's `PATH` and a Rex client with [Custom UI](https://www.superlogical.com/rex/docs/customize/custom-ui) (tested on macOS with Rex Server `1.1.0-preview.2+`, Rex for Mac `1.0.2-snapshot.2516`, and Git `2.98.0`). **Diff** and **Agents** use Rex's experimental Lua block plugin API (`rex.plugin` / `rex.block_type` / `rex.tui`; tested on Rex Server `1.1.0-preview.4`, API revision 69).
+**Requirements:** Git on the local Rex server's `PATH` and a Rex client with [Custom UI](https://www.superlogical.com/rex/docs/customize/custom-ui) (tested on macOS with Rex Server `1.1.0-preview.2+`, Rex for Mac `1.0.2-snapshot.2516`, and Git `2.98.0`). **Diff**, **Agents**, and **Notes** use Rex's experimental Lua block plugin API (`rex.plugin` / `rex.block_type` / `rex.tui`; tested on Rex Server `1.1.0-preview.4`, API revision 69).
 
 ## Install
 
@@ -20,7 +21,7 @@ Copy the modules and initial settings beside Rex's `init.lua` (or the parent dir
 ```sh
 dir="${XDG_CONFIG_HOME:-$HOME/.config}/rex"
 mkdir -p "$dir"
-cp rexue.lua rexue_diff.lua rexue_diff_git.lua rexue_diff_sbs.lua rexue_diff_syntax.lua rexue_agents.lua rexue_agents_kitty.lua "$dir/"
+cp rexue.lua rexue_diff*.lua rexue_agents*.lua rexue_notes*.lua "$dir/"
 cp -n examples/rexue.toml "$dir/"
 ```
 
@@ -29,13 +30,15 @@ Add the registration block to `init.lua` once (or copy [examples/init.lua](examp
 ```lua
 do
   local dir = rex.fs.script_dir()
-  dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml", { diff = true, agents = true })
+  dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml", { diff = true, agents = true, notes = true })
 end
 ```
 
 Run `rex config check && rex config reload`, then open the Command Palette (check `client.palette.toggle` in `rex keymap`).
 
-`diff = true` and `agents = true` are optional and independent—copy only `rexue_diff*.lua` or `rexue_agents*.lua` as needed, or omit the options table for **Projects** and **Worktrees** only. To uninstall, remove the block from `init.lua` and reload; existing checkouts and branches stay intact.
+Enable `diff = true`, `agents = true`, and `notes = true` independently and copy the matching `rexue_diff*.lua`, `rexue_agents*.lua`, or `rexue_notes*.lua` files. Omit the options table for **Projects** and **Worktrees** only. See [Notes](#notes) for the optional `rex notes` shell shortcut.
+
+To uninstall, remove the registration block from `init.lua` and reload. Existing checkouts, branches, and notes stay intact.
 
 ## Projects
 
@@ -63,6 +66,53 @@ Run **Worktrees** from a local terminal inside a repository, linked worktree, or
 - Managed checkouts live under `~/.rex/worktrees/<project_name>/<worktree_name>`. If two configured roots contain the same project name, their folder names are prefixed with their parent directory (e.g., `projects-app`); ambiguous parent names block creation. Changing roots never moves existing checkouts.
 - Deletion excludes the main checkout, external paths, and locked or missing entries. It is also blocked if multiple tabs use the checkout, the tab is in another session, split, the last tab in its session, or not running a recognized shell. Git protects modified and untracked files; back up ignored files you need.
 - If a Git hook, tab creation, `session.select`, or tab close fails or times out, inspect `git worktree list`, the reported tab, and the client's Remote Control setting before retrying.
+
+## Notes
+
+Open **Rexue → Notes** from the Command Palette or run `rex do rexue_notes` in a Rex terminal. A right split opens ready for typing. No title or Git checkout is required. Invoking Notes again in that tab focuses the existing pane and refreshes its list. Each tab can have its own pane. All projects and sessions under the same server account share the same notes.
+
+![Rexue Notes, showing the note list and a Markdown preview](docs/notes-preview.png)
+
+See the [editor](docs/notes-edit.png), [narrow preview](docs/notes-narrow.png), and [light theme](docs/notes-light.png). These images render the styled terminal cells exported by `rex capture --format=html`. The light frame uses the Mac client's 104 × 50 pane. The other frames use an isolated server.
+
+### The `rex notes` shortcut
+
+Rex `1.1.0-preview.4` exposes Lua actions through `rex do`. To type `rex notes` directly, load the matching shell integration from this checkout. Both routes invoke `rexue_notes`.
+
+- **Nushell** — `source examples/rex-notes.nu`. For new shells, copy the file to a directory in `$nu.user-autoload-dirs`.
+- **Bash or Zsh** — `source examples/rex-notes.sh`. For new shells, source the script by absolute path in `~/.bashrc` or `~/.zshrc`. It leaves any existing `rex` alias or function in place. Use `command rex` to bypass the function.
+
+### Capture and review
+
+Type a thought and press `Esc` to read the rendered Markdown. Press `Enter` to return to its source or `q` to close from the preview. The first nonempty line identifies the note in the list, paired with its last-updated relative time. The list moves out of the way on narrow panes and can be toggled on wide panes with `b` / `Ctrl+B`.
+
+| Action | Keys |
+| --- | --- |
+| Start a fresh note | `Ctrl+N`, or `n` while browsing |
+| Search notes live | `/` while browsing (`Esc` clears, `↵` opens) |
+| Toggle sidebar (focus mode) | `b` while browsing, or `Ctrl+B` anywhere |
+| Browse notes | `Tab` from prose/preview, or `h` / `l` / `←` / `→` |
+| Read or edit the selected note | `Enter` to preview, `e` to edit (or double-click preview) |
+| Toggle task checkbox | `x` in preview, or click `☐` / `☑` |
+| Delete / undo recent delete | `d`, then `y` to confirm (`Esc` cancels), `u` to restore |
+| Undo / redo edits | `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) |
+| Word / line editing | `Alt+←` / `Alt+→`, `Ctrl+W` / `Alt+BS`, `Ctrl+U`, `Ctrl+K` |
+| Indent / outdent in list or code | `Tab` / `Shift+Tab` |
+| Cycle theme (`auto` / `dark` / `light`) | `c` while browsing |
+| Refresh the collection | `r` while browsing |
+| Save now or retry after a failure | `Ctrl+S` |
+| Keep a conflicting edit as a separate note | `Ctrl+G` after a failed update |
+| Keyboard shortcuts overlay | `?` while browsing |
+
+The preview renders headings (with a subtle rule under H1), horizontal rules, bullet/ordered lists with hanging indents, interactive task lists (`☐`/`☑`), quotes with continuous borders, emphasis, strikethrough, links, padded inline code, and syntax-highlighted fenced code cards. The editor applies lightweight Markdown highlighting and subtle active-line shading while preserving exact raw Markdown source and byte offsets. The two-column layout switches to one column below 68 cells, limits reading/editing line measure for comfort, and adds scrollbar rails when content overflows. The header shows active/passive focus, save state, and a clickable mode chip; the footer shows keycaps, word count, and scroll progress.
+
+### Saving and recovery
+
+Notes batches edits for 350 ms and flushes on leaving the editor or closing the pane. Each note is a private UTF-8 Markdown file in `~/.rex/notes/` on the server. The filename is independent of the title. Writes use `/usr/bin/mktemp` and a same-directory rename. Removing the shell integration or disabling the plugin leaves the files in place.
+
+- If another pane changed a note, press `Ctrl+G` to keep your version as a separate note. Closing the pane externally during a conflict also attempts to save a copy. If the disk cannot be written, keep the pane open, fix the error, and retry with `Ctrl+S`.
+- A server crash can lose changes since the last save. If it interrupts a write, the previously saved file remains intact. Check for a hidden draft in the notes directory. A leftover `.<note-id>.lock` directory will block further updates to that note. Confirm no writer is active before removing that empty directory.
+- For scripted multiline input, `rex send --submit` delivers a paste followed by Enter. On Rex `1.1.0-preview.4`, a long burst of simulated keys from plain `rex send` can overflow the plugin's input queue.
 
 ## Diff
 
@@ -112,8 +162,10 @@ On macOS or Linux with a local Unix socket, place `rexue_agents_kitty.lua` and a
 
 ## Verification
 
-- **Automated suite:** Run `python3 tests/acceptance.py` on macOS with Rex, Git, and Python 3.10+. It launches an isolated private Rex server exercising real Git repositories, sessions, tabs, splits, **Diff**, **Agents** (all six CLIs, child subprocesses, spoofed OSC 7501 rejection, sorting, lifecycle, layouts, and teardown).
+- **Automated suite:** Run `python3 tests/acceptance.py` on macOS with Rex, Git, and Python 3.10+. It launches an isolated private Rex server exercising real Git repositories, sessions, tabs, splits, **Notes**, **Diff**, and **Agents** (all six CLIs, child subprocesses, spoofed OSC 7501 rejection, sorting, lifecycle, layouts, and teardown).
+- Run `python3 tests/notes_store.py` for storage and failure recovery, `python3 tests/notes_cli.py` for shell dispatch, and `python3 tests/notes_markdown.py` for Markdown rendering and source offsets. The Notes integration tests use `examples/init.lua` directly and exercise the action with CLI and palette origins.
 - **Native client checklist:** Use a disposable repository containing staged, modified, deleted, renamed, untracked, binary, CJK-named, and multi-hunk files:
   1. **Projects & Worktrees:** Open a project, run **Worktrees → New Worktree**, verify **← Back** creates nothing, then create a checkout and confirm the tab's cwd and `git worktree list --porcelain`. Reopen it to verify tab reuse. Delete it and verify the original tab and branch remain.
   2. **Diff:** Open the right split and verify grouped sections, `→ new_name` renames, steady layout across `m`, `t`, `/`, `b`, `v`, and `z`, auto-unified (`< 100` diff cols), sidebar auto-hide (`< 56` cols), mouse scroll/clicks, and reuse+refresh on re-invocation. In wide side-by-side mode, check sloped bands, word highlights, amber conflict markers, overview rail, `[`/`]`, `c` light/dark toggle, and CJK/tab alignment.
   3. **Agents:** Open **Agents** (confirm tab scoping and that repeated opens create new panes), **Agents (Session)** (tab labels), and **Agents (All)** (session labels and cross-session `Enter` jump). Test responsive columns across widths (e.g., 55, 56, 84, and 112 cols), light/dark themes, row/item navigation, `d` details, jumping after renaming a target tab, `x` dismiss, and `q` close.
+  4. Open **Notes** from the palette and enter a short note with mixed Chinese and English, a list, and a fenced code block. Check the preview, return to the source, and verify the cursor position. Narrow the pane and check wrapping. Run `rex notes` from the original terminal to confirm reuse. Close, reopen in another session, edit the note, cancel deletion, then delete the test note and verify the original terminal regains focus on close.
