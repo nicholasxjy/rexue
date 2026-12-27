@@ -123,24 +123,25 @@ Notes batches edits for 350 ms and flushes on leaving the editor or closing the 
 Run **Diff** from a local terminal in a Git repository, worktree, or subdirectory. Opens a strictly read-only right split (`com.rexue.diff.view`). Re-invoking for the same checkout in the same session focuses and refreshes the existing pane.
 
 - **Modes**: **Grouped** (`Conflicts`, `Staged Changes`, `Changes`, `Untracked Files`) or **Combined** (`HEAD` vs working tree, including untracked files).
-- **Sidebar**: Shows status badges (`M`, `A`, `D`, `R`, `C`, `U`, `??`), `+N`/`-M` or `bin`, renames as `→ new_name`, collapsible tree/flat views, and live `/` filtering; auto-hides below 56 columns.
+- **File list** shows status badges (`M`, `A`, `D`, `R`, `C`, `U`, `??`), `+N`/`-M` or `bin`, and renames as `→ new_name`. Switch between tree and flat views or use `/` to filter.
+- **Narrow panes** below 56 columns show the file list above a full-width preview. The list uses about a third of the available rows and shrinks for short lists. Move the highlight with `↑` / `↓` or drag across file rows to preview changes. The wheel scrolls the region under the pointer. Unified view shows one line number per row, using the original number for deletions. Below six rows, only the preview fits.
 - **Views and aids**: Cycles `auto` → `sbs` (side-by-side, used in `auto` at `≥ 100` diff columns) → `unified`. Side-by-side joins replacements, additions, and deletions with colored bands; both layouts include word-level highlights, collapsible unchanged-line folds, and an overview rail (`≥ 60` diff columns).
 - **Colors and syntax**: Adapts to Rex's light/dark theme automatically (`c` toggles per pane), with line-based syntax highlighting for Rust, Lua, Python, JS/TS, Go, C-family, and JSON, plus amber conflict markers.
 - **Limits**: Caps at 2,000 files (with a truncation notice) and 10,000 lines per file; very long lines skip word-diff/syntax; tabs expand to 4-column stops with CJK width handling.
 
 | Key | Action |
 | --- | --- |
-| `Tab` | Switch focus between sidebar and diff |
+| `Tab` | Switch focus between file list and diff |
 | `j` / `k`, `↑` / `↓` | Move selection or scroll diff |
 | `]` / `[` | Next / previous change (or hunk in unified) |
 | `n` / `p` (`}` / `{`) | Next / previous file |
 | `Enter` / `Space` | Open file or toggle group / directory / fold |
-| `/` | Live-filter sidebar (`Enter` opens, `Esc` clears) |
+| `/` | Live-filter the file list (`Enter` opens, `Esc` clears) |
 | `z` / `f` | Expand / collapse all unchanged folds |
-| `m` / `t` / `b` | Toggle scope / tree vs flat / sidebar |
+| `m` / `t` / `b` | Toggle scope / tree vs flat / file list |
 | `v` / `c` | Cycle layout (`auto`/`sbs`/`unified`) / switch dark & light colors |
 | `h` / `l` (`H` / `L`), `0` | Horizontal scroll 4 (16) columns; reset scroll |
-| `Mouse` | Wheel scroll; click file, line, fold, or overview rail |
+| `Mouse` | Scroll with the wheel or click a file, line, fold, or overview rail. In narrow panes, hold the left button and move across files to preview them. Rex API 69 only sends pointer motion while a button is down. |
 | `r` / `?` / `q` | Refresh / toggle help / close pane |
 
 ## Agents
@@ -170,6 +171,6 @@ On macOS or Linux with a local Unix socket, place `rexue_agents_kitty.lua` and a
 - Run `python3 tests/notes_store.py` for storage and failure recovery, `python3 tests/notes_cli.py` for shell dispatch, and `python3 tests/notes_markdown.py` for Markdown rendering and source offsets. The Notes integration tests use `examples/init.lua` directly and exercise the action with CLI and palette origins.
 - **Native client checklist:** Use a disposable repository containing staged, modified, deleted, renamed, untracked, binary, CJK-named, and multi-hunk files:
   1. **Projects & Worktrees:** Open a project, run **Worktrees → New Worktree**, verify **← Back** creates nothing, then create a checkout and confirm the tab's cwd and `git worktree list --porcelain`. Reopen it to verify tab reuse. Delete it and verify the original tab and branch remain.
-  2. **Diff:** Open the right split and verify grouped sections, `→ new_name` renames, steady layout across `m`, `t`, `/`, `b`, `v`, and `z`, auto-unified (`< 100` diff cols), sidebar auto-hide (`< 56` cols), mouse scroll/clicks, and reuse+refresh on re-invocation. In wide side-by-side mode, check sloped bands, word highlights, amber conflict markers, overview rail, `[`/`]`, `c` light/dark toggle, and CJK/tab alignment.
+  2. **Diff:** Open the right split and verify grouped sections, `→ new_name` renames, layout across `m`, `t`, `/`, `b`, `v`, and `z`, auto-unified (`< 100` diff cols), and reuse and refresh on re-invocation. Resize from 56 to 55 columns and check that the list moves above the preview. Drag across file rows, scroll each region, click a changed line, and widen the pane again to verify the selection stays put. In wide side-by-side mode, check sloped bands, word highlights, amber conflict markers, overview rail, `[`/`]`, `c` light/dark toggle, and CJK/tab alignment.
   3. **Agents:** Open **Agents** (confirm tab scoping and that repeated opens create new panes), **Agents (Session)** (tab labels), and **Agents (All)** (session labels and cross-session `Enter` jump). Test responsive columns across widths (e.g., 55, 56, 84, and 112 cols), light/dark themes, row/item navigation, `d` details, jumping after renaming a target tab, `x` dismiss, and `q` close.
   4. Open **Notes** from the palette and confirm it opens on the **Notes list** (Page 1). Create a short note with mixed Chinese and English, a list, and a fenced code block, then press `Esc` to verify it lands on the **Preview** (Page 2). Test **← Back / Notes**, **Edit**, and **Del** (plus clickable **y Delete** / **Esc Cancel** and `u` undo) on both Page 1 and Page 2 across normal and narrow panes (e.g., 24, 32, and 40 columns), checking wrapping and CJK alignment. Run `rex notes` from the original terminal to confirm reuse, delete the test note, and verify the original terminal regains focus on close.
