@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RexueBase(unittest.TestCase):
+    config = "driver.lua"
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(tmp.cleanup)
@@ -26,6 +28,8 @@ class RexueBase(unittest.TestCase):
                   "rexue_diff_syntax.lua", "rexue_diff_sbs.lua", "rexue_agents.lua",
                   "examples/init.lua", "examples/rexue.toml", "tests/driver.lua"):
             shutil.copy(ROOT / f, home)
+        for module in ROOT.glob("rexue_notes*.lua"):
+            shutil.copy(module, home)
         kitty = ROOT / "rexue_agents_kitty.lua"
         if kitty.is_file():
             shutil.copy(kitty, home)
@@ -34,7 +38,7 @@ class RexueBase(unittest.TestCase):
         self.addCleanup(self.log.close)
         self.server = subprocess.Popen([
             "rex", "server", "run", "--listen", self.endpoint, "--restore=false",
-            "--config", home / "driver.lua", "--state-dir", home / "state",
+            "--config", home / self.config, "--state-dir", home / "state",
         ], env=self.env, stdout=self.log, stderr=self.log)
         self.addCleanup(self.stop)
         self.wait(lambda: (home / "test.sock").exists())
@@ -59,7 +63,7 @@ class RexueBase(unittest.TestCase):
         self.log.seek(0)
         self.fail("Timed out waiting for Rex\n" + self.log.read()[-1200:])
 
-    def wait_for_diff_plugin(self):
+    def wait_for_plugin(self, flavor):
         def registered():
             p = subprocess.run(
                 ["rex", "-S", self.endpoint, "--autostart=false", "block", "types", "--json"],
@@ -69,11 +73,14 @@ class RexueBase(unittest.TestCase):
                 return False
             data = json.loads(p.stdout)
             return any(
-                f.get("flavor") == "com.rexue.diff.view"
+                f.get("flavor") == flavor
                 for c in data.get("creators") or []
                 for f in c.get("flavors") or []
             )
         self.wait(registered, timeout=10)
+
+    def wait_for_diff_plugin(self):
+        self.wait_for_plugin("com.rexue.diff.view")
 
     def rex(self, *args, failure=None, raw=False):
         cmd = ["rex", "-S", self.endpoint, "--autostart=false", *args]
@@ -170,9 +177,11 @@ class Rexue(RexueBase):
         self.assertFalse(report.get("diagnostics"))
         self.assertEqual({a["name"] for a in report["actions"]},
                          {"rexue_projects", "rexue_worktrees", "rexue_diff",
-                          "rexue_agents", "rexue_agents_session", "rexue_agents_all"})
+                          "rexue_agents", "rexue_agents_session", "rexue_agents_all", "rexue_notes"})
+        notes = next(a for a in report["actions"] if a["name"] == "rexue_notes")
+        self.assertEqual((notes["category"], notes["title"]), ("Rexue", "Notes"))
         plugins = report.get("plugins") or []
-        self.assertEqual({p["name"] for p in plugins}, {"rexue_diff", "rexue_agents"})
+        self.assertEqual({p["name"] for p in plugins}, {"rexue_diff", "rexue_agents", "rexue_notes"})
         self.assertTrue(all(p.get("enabled") for p in plugins))
         self.settings.write_text('projects = []')
         self.invoke(action="projects", failure="No Git projects")
@@ -1480,6 +1489,394 @@ end
         self.rex("send-key", "-b", k_board, "q", raw=True)
         self.wait(lambda: not k_controllers())
         self.assertEqual(self.server_warn_errors(), [])
+
+
+class RexueNotes(RexueBase):
+    # Exercise the installed action itself, with no simulated picker or client.
+    config = "init.lua"
+
+    def setUp(self):
+        super().setUp()
+        self.wait_for_plugin("com.rexue.notes.view")
+        self.notes = self.home / ".rex/notes"
+        self.original = self.focus()
+        self.pane = self.open_notes()["block_ids"][0]
+        self.resize(96)
+
+    def open_notes(self, origin="cli", sid=None, bid=None):
+        return self.rex("do", "rexue_notes", "--origin", origin, "-s", sid or self.sid,
+                        "-b", bid or self.bid)
+
+    def info(self):
+        return json.loads(self.rex("block", "call", "-b", self.pane, "info", raw=True))
+
+    def resize(self, cols, rows=24):
+        self.rex("block", "call", "-b", self.pane, "resize",
+                 json.dumps({"columns": cols, "rows": rows}), raw=True)
+
+    def screen(self):
+        return self.rex("capture", "-b", self.pane, "--trim", raw=True)
+
+    def keys(self, *args):
+        self.rex("send-key", "-b", self.pane, *args, raw=True)
+
+    def enter_text(self, text):
+        self.rex("send", "-b", self.pane, "--", text, raw=True)
+
+    def click_header(self, label):
+        # block.event uses zero-based cells. Header controls precede any CJK title.
+        x = self.screen().splitlines()[0].index(label)
+        event = {"type": "mouse", "payload": {"button": "left", "kind": "press", "x": x, "y": 0}}
+        self.rex("api", "call", "-s", self.sid, "block.event",
+                 json.dumps({"block_id": self.pane, "event": event}), raw=True)
+
+    def saved(self, text):
+        def match():
+            return next((p for p in self.notes.glob("*.md") if p.read_text() == text), None)
+        self.wait(match)
+        return match()
+
+    def test_entry_focus_and_reuse(self):
+        self.assertEqual(self.focus(), (self.original[0], self.pane))
+        self.assertEqual(self.info()["mode"], "edit")
+        self.assertFalse(list(self.notes.glob("*.md")))
+        self.keys("a", "b", "left")
+        self.rex("focus", self.bid, raw=True)
+        again = self.open_notes("palette")
+        self.assertTrue(again["reused"])
+        self.assertEqual(again["block_ids"], [self.pane])
+        self.assertEqual(self.focus(), (self.original[0], self.pane))
+        self.keys("x", "escape", "q")
+        self.wait(lambda: self.focus() == self.original)
+        self.saved("axb")
+        self.assertEqual(len(self.snapshot()["windows"]), 1)
+
+    def test_markdown_round_trip_and_resize(self):
+        text = ("# 灵感 Ideas\n\n- **One** and *two*\n- `token`\n> 引用\n"
+                "[Guide](https://example.org)\n```lua\nprint('中文')\n```\n")
+        # --submit delivers one paste plus Enter. `send` alone floods Rex's key queue.
+        self.rex("send", "-b", self.pane, "--submit", text[:-1], raw=True)
+        self.keys("escape")
+        original = self.saved(text)
+        self.assertEqual(self.info()["mode"], "preview")
+        self.wait(lambda: "print('中文')" in self.screen())
+        preview = self.screen()
+        for visible in ("灵感 Ideas", "One", "two", "token", "引用", "Guide"):
+            self.assertIn(visible, preview)
+        for marker in ("**One**", "`token`", "```lua", "[Guide]("):
+            self.assertNotIn(marker, preview)
+        self.assertTrue(self.info()["wide"])
+        self.resize(36)
+        self.wait(lambda: not self.info()["wide"])
+        self.assertIn("灵感", self.screen())
+        self.keys("enter")
+        self.assertIn("**One**", self.screen())
+        self.keys("x", "escape")
+        self.wait(lambda: original.read_text() == text + "x")
+        self.assertEqual(list(self.notes.glob("*.md")), [original])
+
+    def test_autosave_close_and_shared_collection(self):
+        self.enter_text("Same title\n第一条")
+        first = self.saved("Same title\n第一条")
+        # Close from outside the editor, exercising the last unsaved keystroke.
+        self.keys("x")
+        self.rex("block", "close", self.pane, raw=True)
+        self.wait(lambda: first.read_text() == "Same title\n第一条x")
+        other = self.rex("new", "unrelated", "-c", self.home)
+        sid = other["session_id"]
+        self.pane = self.open_notes("palette", sid, self.focus(sid)[1])["block_ids"][0]
+        self.resize(96)
+        self.assertEqual(self.info()["count"], 1)
+        self.enter_text("Same title\n第二条")
+        self.keys("escape")
+        second = self.saved("Same title\n第二条")
+        self.assertNotEqual(first, second)
+        self.keys("d")
+        self.assertTrue(self.info()["confirm_delete"])
+        self.keys("escape")
+        self.assertTrue(second.exists())
+        self.keys("d", "y")
+        self.wait(lambda: not second.exists())
+        self.assertEqual(first.read_text(), "Same title\n第一条x")
+
+    def test_long_paste_and_control_characters(self):
+        text = "# 灵感\n\n" + "中英文混排 · **release** and `code`\n" * 200 + "最后一行"
+        self.rex("send", "-b", self.pane, "--submit", text, raw=True)
+        self.keys("escape")
+        note = self.saved(text + "\n")
+        self.keys("end")
+        self.wait(lambda: "最后一行" in self.screen())
+        self.keys("enter", "left", "left", "backspace", "ctrl+s")
+        edited = text[:-2] + text[-1] + "\n"
+        self.wait(lambda: note.read_text() == edited)
+        self.rex("send", "-b", self.pane, "--submit", "\x1b[31minvisible\x07", raw=True)
+        self.wait(lambda: "control characters" in (self.info().get("notice") or ""))
+        self.keys("escape")
+        self.wait(lambda: not self.info()["dirty"])
+        # Rex sends the final Enter separately from the rejected paste.
+        self.assertEqual(note.read_text(), edited[:-2] + "\n" + edited[-2:])
+
+    def test_deleted_while_editing_keeps_keyboard_in_editor(self):
+        self.enter_text("Keep me")
+        self.keys("ctrl+n")
+        self.enter_text("Remove me")
+        self.keys("ctrl+s")
+        other = self.rex("new", "second", "-c", self.home)
+        sid = other["session_id"]
+        pane = self.open_notes("palette", sid, self.focus(sid)[1])["block_ids"][0]
+        self.rex("send-key", "-s", sid, "-b", pane, "tab", "d", "y", raw=True)
+        self.wait(lambda: len(list(self.notes.glob("*.md"))) == 1)
+        self.open_notes("palette")
+        self.assertEqual(self.info()["mode"], "edit")
+        self.assertIsNone(self.info().get("selected_id"))
+        self.enter_text("dynamic")
+        self.keys("ctrl+s")
+        self.saved("dynamic")
+        self.saved("Keep me")
+
+    def test_forced_close_during_conflict_recovers_copy(self):
+        self.enter_text("Draft")
+        self.keys("ctrl+s")
+        original = self.saved("Draft")
+        original.write_text("Another edit")
+        self.keys("x", "ctrl+s")
+        self.wait(lambda: self.info().get("error"))
+        self.rex("block", "close", self.pane, raw=True)
+        self.saved("Draftx")
+        self.assertEqual(original.read_text(), "Another edit")
+        self.assertEqual(len(list(self.notes.glob("*.md"))), 2)
+
+    def test_save_conflict_preserves_both_versions(self):
+        self.enter_text("Original")
+        self.keys("ctrl+s")
+        original = self.saved("Original")
+        original.write_text("Updated in another pane")
+        self.keys("x", "ctrl+s")
+        self.wait(lambda: self.info().get("error"))
+        self.assertTrue(self.info()["dirty"])
+        self.rex("do", "rexue_notes", "-s", self.sid, "-b", self.bid, failure="Could not refresh Notes")
+        self.assertTrue(self.info()["dirty"])
+        self.assertEqual(original.read_text(), "Updated in another pane")
+        self.keys("ctrl+g")
+        self.saved("Originalx")
+        self.assertFalse(self.info()["dirty"])
+        self.assertEqual(original.read_text(), "Updated in another pane")
+
+    def test_refresh_invalidates_only_obsolete_edit_history(self):
+        self.enter_text("Base")
+        self.keys("enter", "a", "ctrl+s")
+        note = self.saved("Base\na")
+        self.open_notes("palette")
+        self.keys("ctrl+z", "ctrl+s")
+        self.wait(lambda: note.read_text() == "Base\n")
+        # There are now snapshots on both the undo and redo stacks.
+        note.write_text("Saved elsewhere")
+        self.open_notes("palette")
+        for key in ("ctrl+y", "ctrl+z"):
+            self.keys(key, "ctrl+s")
+            self.assertFalse(self.info()["dirty"])
+            self.assertEqual(note.read_text(), "Saved elsewhere")
+
+    def test_mouse_search_and_new_protect_drafts(self):
+        self.enter_text("Existing")
+        self.keys("ctrl+n")
+        self.enter_text("Pending")
+        self.click_header("/")
+        self.assertTrue(self.info()["filter_mode"])
+        self.enter_text("existing")
+        self.click_header("+")
+        state = self.info()
+        self.assertEqual(state["mode"], "edit")
+        self.assertFalse(state["filter_mode"])
+        self.assertEqual(state["filter_query"], "")
+        self.enter_text("Fresh")
+        self.keys("ctrl+s")
+        self.saved("Fresh")
+        self.assertEqual({p.read_text() for p in self.notes.glob("*.md")}, {"Fresh", "Existing", "Pending"})
+
+    def test_search_cannot_replace_a_conflicting_draft(self):
+        self.enter_text("Unrelated")
+        self.keys("ctrl+n")
+        self.enter_text("- [ ] Task")
+        self.keys("escape")
+        note = self.saved("- [ ] Task")
+        note.write_text("Other window")
+        self.keys("x")
+        self.wait(lambda: self.info().get("error"))
+        self.keys("/")
+        self.assertFalse(self.info()["filter_mode"])
+        self.click_header("/")
+        self.assertFalse(self.info()["filter_mode"])
+        self.assertTrue(self.info()["dirty"])
+        self.keys("ctrl+g")
+        self.saved("- [x] Task")
+        self.assertEqual(note.read_text(), "Other window")
+
+    def test_filtered_delete_never_targets_a_hidden_note(self):
+        for title in ("Match old", "Hidden", "Match new"):
+            self.enter_text(title)
+            self.keys("ctrl+n")
+        self.resize(24, 12)
+        self.keys("tab", "/")
+        self.enter_text("match")
+        self.keys("enter", "d", "y")
+        self.assertEqual(self.info()["selected_id"], self.saved("Match old").stem)
+        self.keys("d", "y")
+        self.assertEqual(self.info()["matched_count"], 0)
+        self.assertIsNone(self.info().get("selected_id"))
+        self.keys("d")
+        self.assertFalse(self.info()["confirm_delete"])
+        self.keys("escape", "/")
+        self.enter_text("missing")
+        self.keys("enter")
+        self.assertEqual(self.info()["mode"], "list")
+        self.assertIsNone(self.info().get("selected_id"))
+        self.saved("Hidden")
+
+    def test_failed_delete_recovery_can_be_retried(self):
+        self.enter_text("Recover me")
+        self.keys("escape", "d", "y")
+        self.assertTrue(self.info()["can_undo_delete"])
+        # Block draft creation even when running as root.
+        parked = self.notes.with_name("parked")
+        self.notes.rename(parked)
+        self.notes.touch()
+        self.keys("u")
+        self.assertTrue(self.info().get("error"))
+        self.assertTrue(self.info()["can_undo_delete"])
+        self.notes.unlink()
+        parked.rename(self.notes)
+        self.keys("u")
+        self.saved("Recover me")
+        self.assertFalse(self.info()["can_undo_delete"])
+
+    def test_tasks_do_not_modify_links_or_offscreen_text(self):
+        text = "- [x](https://example.org)\n- [ ] Task\n" + "body\n" * 15
+        self.rex("send", "-b", self.pane, "--submit", "--", text[:-1], raw=True)
+        self.keys("escape")
+        note = self.saved(text)
+        self.resize(40, 9)
+        self.keys("end", "x")
+        self.assertFalse(self.info()["dirty"])
+        self.assertEqual(note.read_text(), text)
+        self.keys("home", "x")
+        self.wait(lambda: note.read_text() == text.replace("[ ] Task", "[x] Task"))
+        self.keys("e", "ctrl+z", "ctrl+s")
+        self.wait(lambda: note.read_text() == text)
+
+    def test_search_filter_sidebar_toggle_theme_and_help(self):
+        self.enter_text("Alpha note\nFirst body")
+        self.keys("ctrl+s", "ctrl+n")
+        self.enter_text("Beta journal\nSecond body")
+        self.keys("escape")
+        self.saved("Beta journal\nSecond body")
+        self.assertEqual(self.info()["count"], 2)
+
+        # Live sidebar filtering with / and clearing with Esc.
+        self.keys("/")
+        self.assertTrue(self.info()["filter_mode"])
+        self.enter_text("alpha")
+        self.wait(lambda: self.info()["matched_count"] == 1)
+        self.keys("enter")
+        self.assertFalse(self.info()["filter_mode"])
+        self.assertEqual(self.info()["mode"], "preview")
+        self.wait(lambda: "Alpha note" in self.screen())
+        self.keys("escape")
+        self.wait(lambda: self.info()["filter_query"] == "")
+        self.assertEqual(self.info()["matched_count"], 2)
+
+        # Sidebar toggle (focus/zen mode) with b and Ctrl+B.
+        self.assertTrue(self.info()["show_sidebar"])
+        self.keys("b")
+        self.assertFalse(self.info()["show_sidebar"])
+        self.keys("ctrl+b")
+        self.assertTrue(self.info()["show_sidebar"])
+
+        # Theme scheme cycle: auto -> dark -> light -> auto.
+        self.assertEqual(self.info()["scheme"], "auto")
+        self.keys("c")
+        self.assertEqual(self.info()["scheme"], "dark")
+        self.keys("c")
+        self.assertEqual(self.info()["scheme"], "light")
+        self.keys("c")
+        self.assertEqual(self.info()["scheme"], "auto")
+
+        # Help overlay toggle with ? and Esc.
+        self.keys("shift+[Slash]")
+        self.assertTrue(self.info()["help"])
+        self.wait(lambda: "Keyboard Shortcuts" in self.screen())
+        self.keys("escape")
+        self.assertFalse(self.info()["help"])
+        self.wait(lambda: "Keyboard Shortcuts" not in self.screen())
+
+    def test_editor_undo_redo_smart_list_and_indent(self):
+        # Empty buffer Tab still switches to notes list.
+        self.assertEqual(self.info()["mode"], "edit")
+        self.keys("tab")
+        self.assertEqual(self.info()["mode"], "list")
+        self.keys("n")
+        self.assertEqual(self.info()["mode"], "edit")
+
+        # Smart list continuation, empty-item exit, and Tab indent inside list.
+        self.enter_text("- first")
+        self.keys("enter")
+        self.enter_text("second")
+        self.keys("tab")
+        self.keys("enter", "enter", "enter")
+        self.enter_text("prose")
+        self.keys("ctrl+s")
+        note = self.saved("- first\n  - second\n\nprose")
+
+        # Word delete (Ctrl+W) + Undo (Ctrl+Z) + Redo (Ctrl+Y).
+        self.keys("ctrl+w")
+        self.keys("ctrl+s")
+        self.wait(lambda: note.read_text() == "- first\n  - second\n\n")
+        self.keys("ctrl+z", "ctrl+s")
+        self.wait(lambda: note.read_text() == "- first\n  - second\n\nprose")
+        self.keys("ctrl+y", "ctrl+s")
+        self.wait(lambda: note.read_text() == "- first\n  - second\n\n")
+
+        # Ctrl+U deletes to start of line.
+        self.enter_text("temp line")
+        self.keys("ctrl+u", "ctrl+s")
+        self.wait(lambda: note.read_text() == "- first\n  - second\n\n")
+
+    def test_markdown_cards_checklist_toggle_and_undo_delete(self):
+        text = ("# Heading\n\n---\n\n- [ ] Ship feature\n- [x] Write spec\n\n"
+                "- Try hanging indent wrapping in a narrow split\n\n"
+                "```lua\nlocal idea = \"Make space for one thought\"\n```\n")
+        self.rex("send", "-b", self.pane, "--submit", text[:-1], raw=True)
+        self.keys("escape")
+        note = self.saved(text)
+        self.assertEqual(self.info()["mode"], "preview")
+        self.wait(lambda: "Ship feature" in self.screen() and "☐" in self.screen())
+        preview = self.screen()
+        self.assertIn("☑", preview)
+        self.assertIn("─" * 10, preview)
+        self.assertIn("╭─ lua", preview)
+        self.assertIn("╰─", preview)
+
+        # Toggle first visible task checkbox with x and verify persistence.
+        self.keys("x")
+        self.wait(lambda: "- [x] Ship feature" in note.read_text())
+        self.keys("x")
+        self.wait(lambda: "- [ ] Ship feature" in note.read_text())
+
+        # Narrow width keeps code-block border rail on wrapped continuation lines.
+        self.resize(30, 24)
+        self.wait(lambda: not self.info()["wide"])
+        narrow = self.screen()
+        code_lines = [line for line in narrow.splitlines() if "thought" in line]
+        self.assertTrue(code_lines and all("│" in line for line in code_lines), narrow)
+
+        # Delete and restore via in-memory undo (u).
+        self.keys("d", "y")
+        self.wait(lambda: not note.exists())
+        self.assertTrue(self.info()["can_undo_delete"])
+        self.keys("u")
+        restored = self.saved(text)
+        self.assertFalse(self.info()["can_undo_delete"])
+        self.assertTrue(restored.exists())
 
 
 class RexueDiff(RexueBase):

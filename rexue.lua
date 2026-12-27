@@ -5,6 +5,7 @@ local store = home .. "/.rex/worktrees"
 local terminal = "com.superlogical.terminal"
 local diff_flavor = "com.rexue.diff.view"
 local agents_flavor = "rexue.agents.view"
+local notes_flavor = "com.rexue.notes.view"
 local script_dir = fs.script_dir()
 
 local function check(value, message)
@@ -482,10 +483,37 @@ local function find_block_window(sid, bid)
   local snapshot = view(sid)
   for _, window in ipairs(snapshot.windows or {}) do
     for _, b in ipairs(blocks(window)) do
-      if b.block_id == bid then return window.window_id end
+      if b.block_id == bid then return window.window_id, window end
     end
   end
   return nil
+end
+
+-- Keep Notes beside the caller. A CLI action has no client to switch tabs for it.
+local function open_notes(ctx)
+  local sid = check(ctx.session_id, "Open Notes in a Rex session")
+  local wid, window = find_block_window(sid, ctx.block_id)
+  check(window, "Open Notes from a pane in this session")
+  local host = check(rex.call("server.status")).host_id
+  for _, b in ipairs(blocks(window)) do
+    if b.flavor == notes_flavor and b.host_id == host then
+      check(rex.session.focus_block{ session_id = sid, block_id = b.block_id })
+      local refreshed, err = rex.call("block.method", {
+        session_id = sid, block_id = b.block_id, method = "refresh",
+      })
+      if not refreshed or refreshed.error then
+        error("Could not refresh Notes. " .. tostring(refreshed and refreshed.error or err), 0)
+      end
+      return { session_id = sid, window_id = wid, block_ids = { b.block_id }, reused = true }
+    end
+  end
+  local split, err = rex.session.new_split{
+    session_id = sid, anchor_id = ctx.block_id,
+    direction = "horizontal", side = "after", ratio = 0.5, focus = true,
+    layout = rex.layout.block{ flavor = notes_flavor, label = "Notes" },
+  }
+  if not split then error("Could not open Notes. " .. tostring(err), 0) end
+  return split
 end
 
 local function agents_label(scope)
@@ -571,6 +599,10 @@ return function(config, opts)
     rex.plugin{ name = "rexue_diff", module = "rexue_diff" }
     rex.action{ name = "rexue_diff", title = "Diff", category = "Rexue",
       run = function(ctx) return open_diff(ctx) end }
+  end
+  if opts and opts.notes == true then
+    rex.plugin{ name = "rexue_notes", module = "rexue_notes" }
+    rex.action{ name = "rexue_notes", title = "Notes", category = "Rexue", run = open_notes }
   end
   if opts and opts.agents == true then
     rex.plugin{ name = "rexue_agents", module = "rexue_agents" }
