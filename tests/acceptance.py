@@ -1967,6 +1967,94 @@ end
         self.wait(lambda: not self.agents_controllers())
         self.assertEqual(self.server_warn_errors(), [])
 
+    def test_agents_kitty_graphics_render_replies_ok(self):
+        self.install_test_bees()
+        replies_file = self.home / "kitty_replies.log"
+        kitty_copy = self.home / "rexue_agents_kitty.lua"
+        src = kitty_copy.read_text()
+        self.assertIn(",q=2", src)
+        drain_target = '''      elseif seq == "_" or seq == "]" or seq == "P" then
+        -- Drain APC/OSC/DCS reply body until BEL or ST (ESC \\) so bytes don't leak as keys.
+        local prev = ""
+        for _ = 1, 256 do
+          local byte = tty:read(1)
+          if not byte or byte == "\\7" or (prev == ESC and byte == "\\\\") then break end
+          prev = byte
+        end
+        key = nil'''
+        drain_replacement = f'''      elseif seq == "_" or seq == "]" or seq == "P" then
+        -- Drain APC/OSC/DCS reply body until BEL or ST (ESC \\) so bytes don't leak as keys.
+        local prev, buf = "", {{}}
+        for _ = 1, 256 do
+          local byte = tty:read(1)
+          if not byte or byte == "\\7" or (prev == ESC and byte == "\\\\") then break end
+          buf[#buf + 1] = byte
+          prev = byte
+        end
+        if seq == "_" then
+          local body = table.concat(buf):gsub("\\27$", "")
+          if body:sub(1, 1) == "G" then
+            local f = io.open({json.dumps(str(replies_file))}, "a")
+            if f then f:write(body .. "\\n") f:close() end
+          end
+        end
+        key = nil'''
+        self.assertIn(drain_target, src)
+        src = src.replace(",q=2", "").replace(drain_target, drain_replacement, 1)
+        kitty_copy.write_text(src)
+
+        def make_pi(state, message, subdir):
+            status = self.osc7501(state, app="pi", msg=message)
+            body = f"import time\nprint('{status}', flush=True)\ntime.sleep(60)\n"
+            return self.make_fake_cli("pi", body, subdir=subdir)
+
+        _, pi1_bid = self.open_agent_pane("pi-tab", make_pi("working", "Working one", "bin1"))
+        pi2_bid = self.rex("split", "-s", self.sid, "-b", pi1_bid, "--shell=none", "--",
+                           str(make_pi("idle", "Idle two", "bin2")))["block_ids"][0]
+        self.assertNotEqual(pi1_bid, pi2_bid)
+
+        panel = self.invoke(action="agents", bid=pi1_bid)["created"]
+        pbid = panel["block_id"]
+        self.wait(lambda: all(
+            msg in self.rex("capture", "-s", self.sid, "-b", pbid, "--trim", raw=True)
+            for msg in ("Working one", "Idle two")
+        ))
+        controller, = self.agents_controllers()
+        initial_poses = {
+            (img["x"], img["y"]): img["pose"]
+            for img in self.agent_call(controller, "image_frame")["images"]
+            if img["agent"] == "pi"
+        }
+        self.assertEqual(len(initial_poses), 2)
+        self.wait(lambda: any(
+            img["agent"] == "pi" and initial_poses.get((img["x"], img["y"])) not in (None, img["pose"])
+            for img in self.agent_call(controller, "image_frame")["images"]
+        ))
+
+        self.rex("api", "call", "block.method", json.dumps({
+            "session_id": self.sid, "block_id": pbid, "method": "resize",
+            "args": {"columns": 90, "rows": 36},
+        }), raw=True)
+        self.wait(lambda: any(
+            img["agent"] == "queen"
+            for img in self.agent_call(controller, "image_frame")["images"]
+        ))
+
+        def read_replies():
+            if not replies_file.exists():
+                return []
+            return [line.strip() for line in replies_file.read_text().splitlines() if line.strip()]
+
+        self.wait(lambda: len(read_replies()) >= 4)
+        replies = read_replies()
+        self.assertGreaterEqual(len(replies), 4, replies)
+        for line in replies:
+            self.assertRegex(line, r"^Gi=\d+;OK$", f"Unexpected Kitty reply: {line!r} in {replies!r}")
+
+        self.rex("send-key", "-s", self.sid, "-b", pbid, "q", raw=True)
+        self.wait(lambda: not self.agents_controllers())
+        self.assertEqual(self.server_warn_errors(), [])
+
 
 class RexueNotes(RexueBase):
     # Exercise the installed action itself, with no simulated picker or client.

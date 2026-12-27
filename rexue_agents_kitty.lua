@@ -304,35 +304,16 @@ local function enter_sequence(seq)
   return (code == "13" or code == "57414") and (mods == "" or mods == ";1" or mods == ";1:1")
 end
 
-local image_ids = nil
-local function upload_images(images)
-  image_ids = {}
-  local id = 1
-  local output = {}
-  for _, name in ipairs({ "queen", "pi", "agy", "codex", "claude", "opencode", "grok" }) do
-    local poses = images[name]
-    image_ids[name] = {}
-    for p = 1, 5 do
-      output[#output + 1] = apc(string.format("a=t,f=100,q=2,i=%d;%s", id, poses[p]))
-      image_ids[name][p] = id
-      id = id + 1
-    end
-  end
-  io.write(table.concat(output))
-  io.flush()
-end
-
 local function render(images, vt, frame, notice, width, height)
   local output = { "\27[?2026h\27[H\27[2J", vt }
-  if images and image_ids then
-    -- Delete only placements (d=p), keeping uploaded PNG images in terminal memory.
-    output[#output + 1] = apc("a=d,d=p,q=2")
-    for _, pos in ipairs(frame.images) do
-      local ids = image_ids[pos.agent]
-      local id = ids and ids[pos.pose]
-      if id then
+  if images then
+    output[#output + 1] = apc("a=d,d=A,q=2")
+    for i, pos in ipairs(frame.images) do
+      local poses = images[pos.agent]
+      local png = poses and poses[pos.pose]
+      if png then
         output[#output + 1] = string.format("\27[%d;%dH", pos.y, pos.x)
-        output[#output + 1] = apc(string.format("a=p,q=2,C=1,i=%d,c=%d,r=%d", id, pos.cols, pos.rows))
+        output[#output + 1] = apc(string.format("a=T,f=100,q=2,C=1,i=%d,c=%d,r=%d;%s", i, pos.cols, pos.rows, png))
       end
     end
   end
@@ -356,7 +337,6 @@ local function run()
   end
   if not reply:find("_Gi=99;OK", 1, true) then images = nil end
   images_enabled = (images ~= nil)
-  if images_enabled then upload_images(images) end
   controller = assert(open_controller(controller_sid, window_id))
   if scope == "all" then
     ensure_attached_all()
