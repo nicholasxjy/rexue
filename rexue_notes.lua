@@ -6,8 +6,7 @@ local store = dofile(dir .. "/rexue_notes_store.lua")
 local markdown = dofile(dir .. "/rexue_notes_markdown.lua")
 local width, truncate = rex.text.width, rex.text.truncate
 
-local MAX_MEASURE = 82
-local MAX_LIST_WIDTH = 84
+local INLINE_LIST_WIDTH = 88
 local UNDO_LIMIT = 100
 local UNDO_COALESCE_SEC = 0.8
 local DELETE_UNDO_SEC = 10.0
@@ -903,18 +902,18 @@ local function mouse(self, ev)
         start_delete(c)
         return true
       end
-      -- List scrollbar click
+      local list_y = body_y - (c.side_filter_h or 0)
       if hit.list_rail_x and x == hit.list_rail_x then
         local vis = visible_notes(c)
-        local list_y = body_y - (c.side_top_pad or 0) - (c.side_filter_h or 0)
         local rail_h = c.page * c.stride
         if list_y >= 1 and list_y <= rail_h and #vis > c.page then
-          local rel = clamp(list_y - 1, 0, rail_h - 1)
-          c.first = clamp(math.floor(rel * (#vis - c.page + 1) / math.max(1, rail_h - 1)) + 1, 1, #vis - c.page + 1)
+          local first = 1 + math.floor((list_y - 1) * (#vis - c.page) / math.max(1, rail_h - 1) + 0.5)
+          -- Keep the selection in the same slot when jumping through the list.
+          if first ~= c.first then browse(c, first - c.first) end
+          c.first = first
           return true
         end
       end
-      local list_y = body_y - (c.side_top_pad or 0) - (c.side_filter_h or 0)
       if list_y >= 1 and x >= (c.list_x0 or 1) and x <= ((c.list_x0 or 1) + (c.list_w or c.last_width or 1) - 1) then
         local position = math.floor((list_y - 1) / c.stride)
         local vis = visible_notes(c)
@@ -934,12 +933,10 @@ local function mouse(self, ev)
       return false
     end
 
-    -- Document scrollbar click
     if hit.doc_rail_x and x == hit.doc_rail_x then
       local lines = rows(c)
-      local doc_y = body_y - (c.top_pad or 0)
-      if doc_y >= 1 and doc_y <= c.height and #lines > c.height then
-        local rel = clamp(doc_y - 1, 0, c.height - 1)
+      if #lines > c.height then
+        local rel = body_y - 1
         local target = math.floor(rel * (#lines - c.height + 1) / math.max(1, c.height - 1)) + 1
         if c.mode == "edit" then
           local idx = clamp(math.floor(rel * #lines / math.max(1, c.height)) + 1, 1, #lines)
@@ -951,17 +948,14 @@ local function mouse(self, ev)
       end
     end
 
-    local doc_y = body_y - (c.top_pad or 0)
     if c.mode == "edit" then
       local lines = rows(c)
-      if doc_y >= 1 then
-        c.column = nil
-        place(c, lines, clamp(c.top + doc_y - 1, 1, #lines), x - c.left)
-      end
+      c.column = nil
+      place(c, lines, clamp(c.top + body_y - 1, 1, #lines), x - c.left)
       return true
     elseif selected(c) then
       c.filter_mode = false
-      local meta = c.preview_row_map and c.preview_row_map[doc_y]
+      local meta = c.preview_row_map and c.preview_row_map[body_y]
       if meta and meta.task_line and meta.task_col then
         local tx = c.left + meta.task_col - 1
         if x >= tx and x <= tx + 2 then
@@ -971,7 +965,7 @@ local function mouse(self, ev)
       end
       local now = now_sec()
       local lc = c.last_click
-      if lc and (now - lc.t) <= DOUBLE_CLICK_SEC and lc.y == doc_y then
+      if lc and (now - lc.t) <= DOUBLE_CLICK_SEC and lc.y == body_y then
         c.last_click = nil
         c.mode = "edit"
         if meta and meta.src_line then
@@ -979,7 +973,7 @@ local function mouse(self, ev)
           c.column = nil
         end
       else
-        c.last_click = { t = now, y = doc_y }
+        c.last_click = { t = now, y = body_y }
         c.mode = "preview"
       end
       return true
@@ -1470,22 +1464,16 @@ local function draw_list(c, frame, p, vis)
     end
   end
 
-  c.side_top_pad = (not show_filter and work.height >= 14) and 1 or 0
-  if c.side_top_pad > 0 then
-    local _
-    _, work = work:cut_top(c.side_top_pad)
-  end
-
-  c.stride = work.height >= 14 and 3 or (work.height >= 6 and 2 or 1)
+  local inline = w >= INLINE_LIST_WIDTH
+  c.stride = (inline or work.height < 6) and 1 or 2
   c.page = math.max(1, math.floor(work.height / c.stride))
 
-  local pad = w >= 68 and 3 or (w >= 44 and 2 or 1)
-  local has_rail = #vis > c.page and work.width >= 12
-  local inner_w = math.min(MAX_LIST_WIDTH, math.max(6, work.width - pad * 2))
-  local x0 = math.floor((work.width - inner_w) / 2) + 1
-  if has_rail and x0 + inner_w - 1 >= work.width then
-    inner_w = math.max(6, work.width - x0)
-  end
+  -- Align with the header and keep the last cell free for the scrollbar.
+  local x0, inner_w = 2, w - 2
+  local text_x, right = x0 + 2, x0 + inner_w
+  local show_detail = inline or c.stride == 2
+  -- Keep short titles near their excerpts even on an ultrawide display.
+  local summary_x = inline and text_x + math.min(42, math.floor(inner_w * 0.4)) or text_x
   c.list_x0, c.list_w = x0, inner_w
 
   if #vis == 0 then
@@ -1500,7 +1488,7 @@ local function draw_list(c, frame, p, vis)
       if by <= work.height then
         local bx = math.max(1, math.floor((work.width - btn_w) / 2) + 1)
         work:print(bx, by, p.empty_btn(btn_lbl))
-        hit.empty_new_btn = { bx, bx + btn_w - 1, y = c.side_filter_h + c.side_top_pad + by }
+        hit.empty_new_btn = { bx, bx + btn_w - 1, y = c.side_filter_h + by }
       end
       local sub_hint = "Press n to write a note"
       if by + 2 <= work.height and work.width >= width(sub_hint) + 4 then
@@ -1517,7 +1505,7 @@ local function draw_list(c, frame, p, vis)
       if by <= work.height then
         local bx = math.max(1, math.floor((work.width - btn_w) / 2) + 1)
         work:print(bx, by, p.empty_btn(btn_lbl))
-        hit.clear_filter_btn = { bx, bx + btn_w - 1, y = c.side_filter_h + c.side_top_pad + by }
+        hit.clear_filter_btn = { bx, bx + btn_w - 1, y = c.side_filter_h + by }
       end
     end
     return
@@ -1548,40 +1536,49 @@ local function draw_list(c, frame, p, vis)
 
     if chosen then
       local blank = string.rep(" ", inner_w)
-      local fill_rows = c.stride >= 2 and 2 or 1
-      for r = 0, fill_rows - 1 do
+      for r = 0, c.stride - 1 do
         work:print(x0, row + r, main(blank))
       end
     end
 
-    local time_w = (inner_w >= 18 and time_s ~= "") and (width(time_s) + 1) or 0
-    local title_w = math.max(1, inner_w - 2 - time_w)
-    work:print(x0, row, bar_st(chosen and "▎ " or "  "), main(fit(title, title_w)))
+    -- Reserve room for dates like "Dec 27" so the actions stay aligned.
+    local time_w = inner_w >= 18 and width(time_s) or 0
+    local title_end = right
     if time_w > 0 then
-      work:print(x0 + inner_w - width(time_s), row, time_st(time_s))
+      work:print(right - time_w, row, time_st(time_s))
+      title_end = right - time_w - 1
     end
-    if c.stride >= 2 then
-      if chosen and inner_w >= 30 then
-        local edit_lbl, del_lbl = " Edit ", " Del "
-        local edit_w, del_w = width(edit_lbl), width(del_lbl)
-        local del_x = x0 + inner_w - del_w
-        local edit_x = del_x - 1 - edit_w
-        local detail_w = math.max(1, edit_x - (x0 + 2) - 2)
-        work:print(x0 + 2, row + 1, secondary(fit(detail, detail_w)))
-        work:print(edit_x, row + 1, p.row_btn_edit(edit_lbl))
-        work:print(del_x, row + 1, p.row_btn_del(del_lbl))
-        local body_row_2 = c.side_filter_h + c.side_top_pad + row + 1
-        hit.row_edit = { edit_x, edit_x + edit_w - 1, y = body_row_2, index = item.index }
-        hit.row_del = { del_x, del_x + del_w - 1, y = body_row_2, index = item.index }
-      else
-        work:print(x0 + 2, row + 1, secondary(fit(detail, math.max(1, inner_w - 2))))
+    local detail_y = row + c.stride - 1
+    local detail_end = inline and right - math.max(6, time_w) - 2 or right
+    if chosen and w >= 30 and show_detail then
+      local edit_lbl, del_lbl = " Edit ", " Del "
+      local del_x = detail_end - width(del_lbl)
+      local edit_x = del_x - 1 - width(edit_lbl)
+      work:print(edit_x, detail_y, p.row_btn_edit(edit_lbl))
+      work:print(del_x, detail_y, p.row_btn_del(del_lbl))
+      local y = c.side_filter_h + detail_y
+      hit.row_edit = { edit_x, del_x - 2, y = y, index = item.index }
+      hit.row_del = { del_x, detail_end - 1, y = y, index = item.index }
+      detail_end = edit_x - 2
+    end
+    if inline then
+      -- A note with just a title can use the summary column too.
+      title_end = detail_end
+      if detail ~= "" then
+        title_end = summary_x - 3
+        work:print(summary_x - 2, row, time_st("│"))
       end
+    end
+    work:print(x0, row, bar_st(chosen and "▎ " or "  "), main(fit(title, title_end - text_x)))
+    if show_detail and detail ~= "" then
+      work:print(summary_x, detail_y, secondary(fit(detail, detail_end - summary_x)))
     end
   end
 
-  if has_rail then
-    hit.list_rail_x = work.width
-    draw_scrollbar(work, work.width, 1, c.page * c.stride, #vis, c.first, p.side_rail_track, p.side_rail_thumb)
+  if #vis > c.page and w >= 12 then
+    hit.list_rail_x = w
+    draw_scrollbar(work, w, 1, c.page * c.stride, #vis * c.stride, (c.first - 1) * c.stride + 1,
+      p.side_rail_track, p.side_rail_thumb)
   end
 end
 
@@ -1645,7 +1642,7 @@ local function draw_document(c, frame, p)
     c.top = clamp(c.top, 1, #lines - c.height + 1)
     local blank = string.rep(" ", math.max(1, c.columns))
     for i = c.top, math.min(#lines, c.top + c.height - 1) do
-      local row, y = lines[i], c.top_pad + (i - c.top + 1)
+      local row, y = lines[i], i - c.top + 1
       local is_cur = i == caret
       if is_cur then
         frame:print(c.left, y, p.cur_line(blank))
@@ -1669,19 +1666,18 @@ local function draw_document(c, frame, p)
       end
     end
     if c.text == "" then
-      frame:print(c.left + 2, c.top_pad + 1, p.doc_cur.dim("Start typing…"))
+      frame:print(c.left + 2, 1, p.doc_cur.dim("Start typing…"))
     end
     if c.doc_rail_x and #lines > c.height then
-      draw_scrollbar(frame, c.doc_rail_x, c.top_pad + 1, c.height, #lines, c.top, p.rail_track, p.rail_thumb)
+      draw_scrollbar(frame, c.doc_rail_x, 1, c.height, #lines, c.top, p.rail_track, p.rail_thumb)
     end
   elseif selected(c) then
     c.scroll = clamp(c.scroll, 1, #lines - c.height + 1)
     local card_blank = string.rep(" ", math.max(1, c.columns))
     for i = c.scroll, math.min(#lines, c.scroll + c.height - 1) do
       local row = lines[i]
-      local doc_y = i - c.scroll + 1
-      local y = c.top_pad + doc_y
-      c.preview_row_map[doc_y] = row
+      local y = i - c.scroll + 1
+      c.preview_row_map[y] = row
       if row.fill == "code_bg" then
         frame:print(c.left, y, p.code_bg(card_blank))
       end
@@ -1693,7 +1689,7 @@ local function draw_document(c, frame, p)
       end
     end
     if c.doc_rail_x and #lines > c.height then
-      draw_scrollbar(frame, c.doc_rail_x, c.top_pad + 1, c.height, #lines, c.scroll, p.rail_track, p.rail_thumb)
+      draw_scrollbar(frame, c.doc_rail_x, 1, c.height, #lines, c.scroll, p.rail_track, p.rail_thumb)
     end
   end
 end
@@ -1715,7 +1711,6 @@ local function draw(self, frame)
   local foot
   body, foot = body:cut_bottom(1)
   header(c, head, p, vis)
-  footer(c, foot, p)
 
   if (c.error or c.notice) and body.height > 1 then
     local bar
@@ -1731,34 +1726,16 @@ local function draw(self, frame)
   c.body_height = body.height
   if c.help then
     draw_help(body, p)
-    return
-  end
-
-  if c.mode == "list" then
+  elseif c.mode == "list" then
     draw_list(c, body, p, vis)
-    return
-  end
-
-  local pad_l, pad_r, rail_w
-  if w >= 68 then
-    pad_l, pad_r, rail_w = 3, 2, 1
-  elseif w >= 36 then
-    pad_l, pad_r, rail_w = 1, 1, 1
   else
-    pad_l, pad_r, rail_w = 1, 0, 1
+    -- Include the scrollbar in the right margin so overflow never changes wrapping.
+    local pad = math.max(c.wide and 2 or 1, math.floor(w / 40))
+    c.left, c.columns, c.height = pad + 1, w - 2 * pad, body.height
+    c.doc_rail_x, c.hit.doc_rail_x = w, w
+    draw_document(c, body, p)
   end
-  local avail = math.max(2, w - pad_l - pad_r - rail_w)
-  local measure = math.min(avail, MAX_MEASURE)
-  local center_pad = math.floor(math.max(0, avail - measure) / 2)
-
-  c.left = 1 + pad_l + center_pad
-  c.columns = measure
-  c.doc_rail_x = w
-  c.hit.doc_rail_x = w
-  c.top_pad = body.height >= 10 and 1 or 0
-  c.height = math.max(1, body.height - c.top_pad)
-
-  draw_document(c, body, p)
+  footer(c, foot, p)
 end
 
 local function info(self)

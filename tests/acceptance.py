@@ -1654,32 +1654,98 @@ class RexueNotes(RexueBase):
     def click_header(self, label):
         return self.click_text(label, row=0)
 
+    def click_list_action(self, label):
+        # The footer repeats both actions as keyboard hints.
+        body = self.screen().splitlines()[1:-1]
+        rows = [y for y, line in enumerate(body, 1) if " Edit " in line and " Del" in line]
+        self.assertEqual(len(rows), 1, body)
+        self.click_text(label, row=rows[0])
+
     def saved(self, text):
         def match():
             return next((p for p in self.notes.glob("*.md") if p.read_text() == text), None)
         self.wait(match)
         return match()
 
+    def assert_notes_float(self, layers, pane):
+        self.assertEqual([layer["kind"] for layer in layers], ["tiled", "floating"])
+        self.assertEqual(layers[1].get("state", "normal"), "normal")
+        self.assertEqual(layers[1]["bounds"], [0.15, 0.15, 0.70, 0.70])
+        self.assertEqual([(b["block_id"], b["flavor"]) for b in layers[1]["blocks"]],
+                         [(pane, "com.rexue.notes.view")])
+
     def test_entry_focus_and_reuse(self):
         self.assertEqual(self.focus(), (self.original[0], self.pane))
+        window, = self.snapshot()["windows"]
+        layers = window["layers"]
+        self.assert_notes_float(layers, self.pane)
+        self.assertEqual(layers[0]["layout"]["block_id"], self.bid)
         self.assertEqual(self.info()["mode"], "list")
         self.assertEqual(self.info()["count"], 0)
         self.assertFalse(list(self.notes.glob("*.md")))
         self.keys("n")
         self.assertEqual(self.info()["mode"], "edit")
         self.keys("a", "b", "left")
-        self.rex("focus", self.bid, raw=True)
+        self.rex("api", "call", "-s", self.sid, "session.set_layer_state",
+                 json.dumps({"layer_id": layers[1]["layer_id"], "state": "minimized"}), raw=True)
+        self.assertEqual(self.focus(), self.original)
+        self.assertEqual(self.snapshot()["windows"][0]["layers"][1]["state"], "minimized")
         again = self.open_notes("palette")
         self.assertTrue(again["reused"])
         self.assertEqual(again["block_ids"], [self.pane])
         self.assertEqual(self.focus(), (self.original[0], self.pane))
+        reused, = self.snapshot()["windows"]
+        self.assert_notes_float(reused["layers"], self.pane)
+        self.assertEqual(reused["layers"][1]["layer_id"], layers[1]["layer_id"])
+        bounds = [0.1, 0.2, 0.8, 0.5]
+        self.rex("api", "call", "-s", self.sid, "session.resize_layer",
+                 json.dumps({"layer_id": layers[1]["layer_id"], "bounds": bounds}), raw=True)
+        self.assertEqual(self.open_notes()["block_ids"], [self.pane])
+        self.assertEqual(self.snapshot()["windows"][0]["layers"][1]["bounds"], bounds)
         self.assertEqual(self.info()["mode"], "edit")
         self.keys("x", "escape")
         self.assertEqual(self.info()["mode"], "preview")
         self.keys("q")
         self.wait(lambda: self.focus() == self.original)
         self.saved("axb")
-        self.assertEqual(len(self.snapshot()["windows"]), 1)
+        restored, = self.snapshot()["windows"]
+        tiled, = restored["layers"]
+        self.assertEqual(tiled["layout"], layers[0]["layout"])
+
+    def test_reuse_floats_existing_tiled_editor(self):
+        self.keys("n", "a", "b", "ctrl+s", "left")
+        note = self.saved("ab")
+        self.rex("move", self.pane, "right", self.bid, "-s", self.sid, raw=True)
+        tiled, = self.snapshot()["windows"][0]["layers"]
+        self.assertEqual({b["block_id"] for b in tiled["blocks"]}, {self.bid, self.pane})
+        self.rex("focus", self.bid, raw=True)
+        again = self.open_notes()
+        self.assertTrue(again["reused"])
+        self.assertEqual(again["block_ids"], [self.pane])
+        self.assertEqual(self.focus(), (self.original[0], self.pane))
+        window, = self.snapshot()["windows"]
+        self.assert_notes_float(window["layers"], self.pane)
+        self.assertEqual(window["layers"][0]["layout"]["block_id"], self.bid)
+        self.assertEqual(self.info()["mode"], "edit")
+        self.keys("x", "escape")
+        self.wait(lambda: note.read_text() == "axb")
+
+    def test_notes_float_targets_invoking_window_and_preserves_splits(self):
+        tab = self.rex("window", "new", "other", "-s", self.sid, "-c", self.main)
+        wid = tab["window_id"]
+        caller = self.rex("split", "-s", self.sid, "-b", tab["block_ids"][0])["block_ids"][0]
+        # Another tab already has Notes open and focused when the caller invokes it.
+        self.rex("focus", self.pane, raw=True)
+        self.assertEqual(self.focus(), (self.original[0], self.pane))
+        before = {w["window_id"]: w["layers"] for w in self.snapshot()["windows"]}
+        pane, = self.open_notes("palette", bid=caller)["block_ids"]
+        self.assertNotEqual(pane, self.pane)
+        self.assertEqual(self.focus(), (wid, pane))
+        after = {w["window_id"]: w["layers"] for w in self.snapshot()["windows"]}
+        self.assertEqual(after.keys(), before.keys())
+        self.assert_notes_float(after[wid], pane)
+        self.assertEqual(after[wid][0]["layout"], before[wid][0]["layout"])
+        self.assertEqual(after[self.original[0]], before[self.original[0]])
 
     def test_markdown_round_trip_and_resize(self):
         text = ("# 灵感 Ideas\n\n- **One** and *two*\n- `token`\n> 引用\n"
@@ -2032,6 +2098,99 @@ class RexueNotes(RexueBase):
         self.assertFalse(self.info()["can_undo_delete"])
         self.assertTrue(restored.exists())
 
+    def test_list_density_and_click_targets_across_resize(self):
+        now = time.time()
+        for i in range(1, 25):
+            note = self.notes / f"note-{i:016d}.md"
+            note.write_text(f"Title {i:02d}\nSummary {i:02d}")
+            updated = now - i * 3600 - 1800
+            os.utime(note, (updated, updated))
+        self.keys("r")
+
+        for cols, stride in [(146, 1), (87, 2), (88, 1)]:
+            self.resize(cols, 24)
+            self.wait(lambda: self.info()["last_width"] == cols)
+            body = self.screen().splitlines()[1:-1]
+            self.assertEqual(len(body), 22)
+            for i in range(1, 22 // stride + 1):
+                title, summary = body[(i - 1) * stride], body[i * stride - 1]
+                self.assertIn(f"Title {i:02d}", title)
+                self.assertEqual(title.rstrip("│┃").split()[-1], f"{i}h")
+                self.assertIn(f"Summary {i:02d}", summary)
+                for label in ("Edit", "Del"):
+                    self.assertEqual(label in summary, i == 1, summary)
+
+            # The scrollbar spans screen rows, even when each note takes two.
+            self.assertTrue(body[-1].endswith(("│", "┃")))
+            self.click_at(cols - 1, 22)
+            self.assertIn("Title 24", self.screen().splitlines()[-1 - stride])
+            self.click_at(cols - 1, 1)
+            self.assertIn("Title 01", self.screen().splitlines()[1])
+
+        self.click_text("Summary 22")
+        self.assertEqual(self.info()["mode"], "preview")
+        self.assertEqual(self.info()["selected_id"], f"note-{22:016d}")
+        self.keys("escape")
+        self.click_list_action("Edit")
+        self.assertEqual(self.info()["mode"], "edit")
+        self.keys("escape", "escape")
+        self.resize(30, 24)
+        self.wait(lambda: self.info()["last_width"] == 30)
+        self.click_list_action("Del")
+        self.assertTrue(self.info()["confirm_delete"])
+        self.assertEqual(self.info()["selected_id"], f"note-{22:016d}")
+
+    def test_wide_list_text_and_action_columns(self):
+        excerpt = "abcdefghij" * 13
+        title = "1234567890" * 13
+        (self.notes / "note-0000000000000001.md").write_text("Short\n" + excerpt)
+        older = self.notes / "note-0000000000000002.md"
+        older.write_text(title)
+        updated = time.mktime((2020, 12, 13, 12, 0, 0, 0, 0, -1))
+        os.utime(older, (updated, updated))
+        self.resize(220)
+        self.wait(lambda: self.info()["last_width"] == 220)
+        self.keys("r")
+
+        first = self.screen().splitlines()[1]
+        self.assertIn("Short", first)
+        self.assertIn(excerpt, first)
+        self.assertTrue(first.endswith("now"), first)
+        self.click_text("Edit", row=1)
+        self.assertEqual(self.info()["mode"], "edit")
+        self.keys("escape", "escape", "down")
+        second = self.screen().splitlines()[2]
+        self.assertIn(title, second)
+        self.assertTrue(second.endswith("Dec 13"), second)
+        for label in ("Edit", "Del"):
+            self.assertEqual(first.index(label), second.index(label))
+        self.click_text("Del", row=2)
+        self.assertTrue(self.info()["confirm_delete"])
+        self.assertEqual(self.info()["selected_id"], older.stem)
+
+    def test_preview_and_editor_use_full_width_and_rewrap(self):
+        text = "abcdefgh" * 17
+        (self.notes / "note-0000000000000001.md").write_text(text + "\nNext line")
+        self.keys("r")
+        for mode in ("preview", "edit"):
+            self.keys("enter")
+            self.assertEqual(self.info()["mode"], mode)
+            self.resize(146, 24)
+            self.wait(lambda: self.info()["last_width"] == 146)
+            wide = self.screen().splitlines()[1:-1]
+            self.assertEqual(wide[0].strip(), text)
+            self.assertLessEqual(wide[0].index(text), 5)
+            self.assertEqual(wide[1].strip(), "Next line")
+            if mode == "edit":
+                self.click_at(wide[0].index(text) + 120, 1)
+                self.assertEqual(self.info()["cursor"], 120)
+
+            self.resize(80, 24)
+            self.wait(lambda: self.info()["last_width"] == 80)
+            narrow = self.screen().splitlines()[1:-1]
+            self.assertEqual(narrow[0].strip() + narrow[1].strip(), text)
+            self.assertEqual(narrow[2].strip(), "Next line")
+
     def test_two_page_list_detail_navigation_and_actions(self):
         # Empty state offers a clickable "+ New note" button.
         self.assertEqual(self.info()["mode"], "list")
@@ -2049,8 +2208,7 @@ class RexueNotes(RexueBase):
         self.assertEqual(self.info()["mode"], "list")
 
         # List selected row has clickable Edit and Del controls.
-        self.wait(lambda: " Edit " in self.screen() and " Del" in self.screen())
-        self.click_text(" Edit ", row=3)
+        self.click_list_action("Edit")
         self.assertEqual(self.info()["mode"], "edit")
         self.enter_text("!")
         self.keys("escape")
@@ -2089,7 +2247,7 @@ class RexueNotes(RexueBase):
         self.assertFalse(self.info()["can_undo_delete"])
 
         # Delete via list inline Del button and restore via clickable footer Undo.
-        self.click_text(" Del", row=3)
+        self.click_list_action("Del")
         self.assertTrue(self.info()["confirm_delete"])
         self.click_text("y Delete", row=len(self.screen().splitlines()) - 1)
         self.wait(lambda: not restored.exists())

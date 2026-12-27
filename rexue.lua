@@ -489,31 +489,46 @@ local function find_block_window(sid, bid)
   return nil
 end
 
--- Keep Notes beside the caller. A CLI action has no client to switch tabs for it.
+local function find_notes_block(window, host)
+  for _, layer in ipairs(window.layers or {}) do
+    for _, b in ipairs(layer.blocks or {}) do
+      if b.flavor == notes_flavor and b.host_id == host then return b.block_id, layer end
+    end
+  end
+end
+
+-- A CLI action has no client to switch tabs, so use the invoking pane's window.
 local function open_notes(ctx)
   local sid = check(ctx.session_id, "Open Notes in a Rex session")
   local wid, window = find_block_window(sid, ctx.block_id)
   check(window, "Open Notes from a pane in this session")
   local host = check(rex.call("server.status")).host_id
-  for _, b in ipairs(blocks(window)) do
-    if b.flavor == notes_flavor and b.host_id == host then
-      check(rex.session.focus_block{ session_id = sid, block_id = b.block_id })
-      local refreshed, err = rex.call("block.method", {
-        session_id = sid, block_id = b.block_id, method = "refresh",
-      })
-      if not refreshed or refreshed.error then
-        error("Could not refresh Notes. " .. tostring(refreshed and refreshed.error or err), 0)
-      end
-      return { session_id = sid, window_id = wid, block_ids = { b.block_id }, reused = true }
+  local bounds = { 0.15, 0.15, 0.7, 0.7 }
+  local bid, layer = find_notes_block(window, host)
+  if bid then
+    if layer.kind == "tiled" then
+      -- Keep the editor and selection from an existing Notes split.
+      layer = check(rex.session.float_block{ session_id = sid, block_id = bid, bounds = bounds })
+    else
+      -- Focusing restores a minimized layer but leaves its stacking order unchanged.
+      check(rex.session.raise_layer{ session_id = sid, layer_id = layer.layer_id })
     end
+    check(rex.session.focus_block{ session_id = sid, block_id = bid })
+    local refreshed, err = rex.call("block.method", {
+      session_id = sid, block_id = bid, method = "refresh",
+    })
+    if not refreshed or refreshed.error then
+      error("Could not refresh Notes. " .. tostring(refreshed and refreshed.error or err), 0)
+    end
+    return { session_id = sid, window_id = wid, layer_id = layer.layer_id, block_ids = { bid }, reused = true }
   end
-  local split, err = rex.session.new_split{
-    session_id = sid, anchor_id = ctx.block_id,
-    direction = "horizontal", side = "after", ratio = 0.5, focus = true,
+  local created, err = rex.session.new_layer{
+    session_id = sid, window_id = wid,
+    bounds = bounds, focus = true,
     layout = rex.layout.block{ flavor = notes_flavor, label = "Notes" },
   }
-  if not split then error("Could not open Notes. " .. tostring(err), 0) end
-  return split
+  if not created then error("Could not open Notes. " .. tostring(err), 0) end
+  return created
 end
 
 local function agents_label(scope)

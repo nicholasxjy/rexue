@@ -10,7 +10,7 @@ A Rex Lua extension for opening Git projects, managing worktrees in tabs, inspec
 | **Agents** | `rexue_agents` | Monitor AI coding agents in the current tab |
 | **Agents (Session)** | `rexue_agents_session` | Monitor AI coding agents across the current session |
 | **Agents (All)** | `rexue_agents_all` | Monitor AI coding agents across all sessions |
-| **Notes** | `rexue_notes` | Capture, edit, and preview Markdown notes in a split pane |
+| **Notes** | `rexue_notes` | Capture, edit, and preview Markdown notes in a floating pane |
 
 **Requirements:** Git on the local Rex server's `PATH` and a Rex client with [Custom UI](https://www.superlogical.com/rex/docs/customize/custom-ui) (tested on macOS with Rex Server `1.1.0-preview.2+`, Rex for Mac `1.0.2-snapshot.2516`, and Git `2.98.0`). **Diff**, **Agents**, and **Notes** use Rex's experimental Lua block plugin API (`rex.plugin` / `rex.block_type` / `rex.tui`; tested on Rex Server `1.1.0-preview.4`, API revision 69).
 
@@ -72,11 +72,11 @@ Run **Worktrees** from a local terminal inside a repository, linked worktree, or
 
 ## Notes
 
-Open **Rexue → Notes** from the Command Palette or run `rex do rexue_notes` in a Rex terminal. A right split opens on the **Notes list** (Page 1) at all widths—no title or Git checkout is required. Press `Enter` (or click a note) to open its full-pane **Markdown preview** (Page 2). When no notes exist yet, the list shows a centered empty state with a clickable **+ New note** button. Invoking Notes again in that tab focuses the existing pane and refreshes its list. Each tab can have its own pane. All projects and sessions under the same server account share the same notes.
+Open **Rexue → Notes** from the Command Palette or run `rex do rexue_notes` in a Rex terminal. The **Notes list** (Page 1) opens in a centered floating pane covering 70% of the tab’s width and height. Opening Notes leaves the layout underneath unchanged. No title or Git checkout is required. Press `Enter` (or click a note) to open its full-pane **Markdown preview** (Page 2). When no notes exist yet, the list shows a centered empty state with a clickable **+ New note** button. Invoking Notes again in that tab brings the existing pane to the front and refreshes its list, keeping any size or position you chose. If Notes is still in a split from an earlier version, the command moves it into a floating pane and keeps any edit in progress. Each tab can have its own pane. All projects and sessions under the same server account share the same notes.
 
 ![Rexue Notes, showing the note list and a Markdown preview](docs/notes-preview.png)
 
-See the [editor](docs/notes-edit.png), [narrow preview](docs/notes-narrow.png), and [light theme](docs/notes-light.png). These frames reflect the earlier split-pane preview; updated two-page captures can be regenerated from `rex capture --format=html`.
+See the [editor](docs/notes-edit.png), [narrow preview](docs/notes-narrow.png), and [light theme](docs/notes-light.png). These frames show an earlier split-pane preview. Updated two-page captures can be regenerated from `rex capture --format=html`.
 
 ### The `rex notes` shortcut
 
@@ -89,7 +89,7 @@ Rex `1.1.0-preview.4` exposes Lua actions through `rex do`. To type `rex notes` 
 
 Notes uses a unified two-page flow at every pane width:
 
-- **Page 1 (List)**: Shows the first nonempty line of each note paired with its last-updated relative time, a header with **/** search and **+** new controls, inline clickable **Edit** and **Del** buttons inside the selected row (when width `>= 30` and row height allows), and a clickable footer bar that keeps **Open**, **Edit**, and **Del** accessible even at 24 columns.
+- **Page 1 (List)** shows the title, an excerpt, and the last update time. At 88 columns or wider, the title and excerpt share one row, with extra width going to the excerpt. A title without an excerpt can use both columns. **Edit** and **Del** stay aligned as you move between notes. Narrower panes stack the excerpt below the title or omit it when the list is under six rows tall. Use **/** to search or **+** to create a note. The selected row includes **Edit** and **Del** buttons at 30 columns or wider when the excerpt row or column is available. The footer keeps **Open**, **Edit**, and **Del** accessible even at 24 columns.
 - **Page 2 (Preview)**: Shows the full-pane rendered Markdown with always-visible header controls (**← Back / Notes**, **Edit**, **Del**), clickable task checkboxes (`☐`/`☑`), and a clickable footer bar with **Back**, **Edit**, and **Del**.
 - **Editor**: Leaving the editor with `Esc` (or clicking **Preview** / **Done** / **←**) saves and enters Page 2 preview of that note; an untouched blank new note returns to Page 1 list without creating a file.
 
@@ -111,7 +111,7 @@ Notes uses a unified two-page flow at every pane width:
 | Keep a conflicting edit as a separate note | `Ctrl+G` after a failed update |
 | Keyboard shortcuts overlay | `?` while browsing |
 
-The preview renders headings (with a subtle rule under H1), horizontal rules, bullet/ordered lists with hanging indents, interactive task lists (`☐`/`☑`), quotes with continuous borders, emphasis, strikethrough, links, padded inline code, and syntax-highlighted fenced code cards. The editor applies lightweight Markdown highlighting and subtle active-line shading while preserving exact raw Markdown source and byte offsets. Both pages adapt margins and header/footer labels smoothly across narrow panes (`24`–`96+` columns), cap reading/editing line measure for comfort, and add scrollbar rails when content overflows. The header shows save status when space allows; the footer shows clickable keycaps, word count, and scroll progress on wider panes.
+The preview renders headings (with a subtle rule under H1), horizontal rules, bullet/ordered lists with hanging indents, interactive task lists (`☐`/`☑`), quotes with continuous borders, emphasis, strikethrough, links, padded inline code, and syntax-highlighted fenced code cards. The editor applies lightweight Markdown highlighting and subtle active-line shading while preserving exact raw Markdown source and byte offsets. Preview and editing use the available pane width with small side margins that grow gradually on wide screens. Scrollbars appear in the right margin without changing how lines wrap. The header shows save status when space allows. The footer shows clickable keycaps, word count, and scroll progress on wider panes.
 
 ### Saving and recovery
 
@@ -178,4 +178,4 @@ On macOS or Linux with a local Unix socket, place `rexue_agents_kitty.lua` and a
   1. **Projects & Worktrees:** Open a project, run **Worktrees → New Worktree**, verify **← Back** creates nothing, then create a checkout and confirm the tab's cwd and `git worktree list --porcelain`. Reopen it to verify tab reuse. Delete it and verify the original tab and branch remain.
   2. **Diff:** Open the right split and verify grouped sections, `→ new_name` renames, layout across `m`, `t`, `/`, `b`, `v`, and `z`, auto-unified (`< 100` diff cols), and reuse and refresh on re-invocation. Resize from 56 to 55 columns and check that the list moves above the preview. Drag across file rows, scroll each region, click a changed line, and widen the pane again to verify the selection stays put. In wide side-by-side mode, check sloped bands, word highlights, amber conflict markers, overview rail, `[`/`]`, `c` light/dark toggle, and CJK/tab alignment.
   3. **Agents:** Open **Agents** (confirm tab scoping and that repeated opens create new panes), **Agents (Session)** (tab labels), and **Agents (All)** (floating pane in the invoking window, session labels, and automatic closure after same-tab and cross-session `Enter` jumps). Test responsive columns across widths (e.g., 55, 56, 84, and 112 cols), light/dark themes, row/item navigation, `d` details, jumping after renaming a target tab, `x` dismiss, and `q` close.
-  4. Open **Notes** from the palette and confirm it opens on the **Notes list** (Page 1). Create a short note with mixed Chinese and English, a list, and a fenced code block, then press `Esc` to verify it lands on the **Preview** (Page 2). Test **← Back / Notes**, **Edit**, and **Del** (plus clickable **y Delete** / **Esc Cancel** and `u` undo) on both Page 1 and Page 2 across normal and narrow panes (e.g., 24, 32, and 40 columns), checking wrapping and CJK alignment. Run `rex notes` from the original terminal to confirm reuse, delete the test note, and verify the original terminal regains focus on close.
+  4. Open **Notes** from the palette and confirm the **Notes list** (Page 1) takes focus in a floating pane without resizing the panes beneath it. Create a short note with mixed Chinese and English, a list, and a fenced code block, then press `Esc` to verify it lands on the **Preview** (Page 2). Test **← Back / Notes**, **Edit**, and **Del** (plus clickable **y Delete** / **Esc Cancel** and `u` undo) on both Page 1 and Page 2 across normal and narrow panes (e.g., 24, 32, and 40 columns), checking wrapping and CJK alignment. Run `rex notes` from the original terminal to confirm reuse, delete the test note, and verify the original terminal regains focus on close.
