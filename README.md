@@ -125,7 +125,8 @@ Read-only split pane (`com.rexue.diff.view`). Re-invoking for the same checkout 
 
 ![Rexue Agents live dashboard](docs/agents-board.png)
 
-- **Detection**: Matches `pi`, `agy` (`antigravity` / `antigravity-cli`), `codex`, `claude` (`claude-code`), `opencode`, and `grok` (`grok-<ver>-*`, `grok-build-cli`) via live process tree, using OSC 7501 (`program_status`) with conservative terminal-text fallback.
+- **Detection**: Matches `pi`, `agy` (`antigravity` / `antigravity-cli`), `codex`, `claude` (`claude-code`), `opencode`, and `grok` (`grok-<ver>-*`, `grok-build-cli`) via live process tree, using OSC 7501 (`program_status`) with conservative active-viewport terminal-text fallback.
+- **Live step summary**: The **Message** section displays a bounded single-line timeline of recent high-signal steps for the selected agent only (`O(1)` active-viewport polling at 0.5 s + push-captured OSC anchors, with control-sequence sanitization, chrome/spinner/diff suppression, smart path shortening, and in-memory history retained until pane close or dismiss). On compact panes such as `Layout (Dev)`, **Activity** yields rows first so **Message** stays readable.
 - **Urgency & lifecycle**: Sorted `blocked > error > working > done > idle > unknown`. Unread `done` and exited `error` rows remain until jumped (`Enter`) or dismissed (`x`); switches to a compact list below 28 columns.
 
 | Key / Input | Action |
@@ -170,6 +171,7 @@ Autosaves after 350 ms and flushes on leaving the editor or closing the pane. If
 
 ```sh
 python3 tests/acceptance.py
+python3 tests/agents_steps.py
 python3 tests/notes_store.py
 python3 tests/notes_cli.py
 python3 tests/notes_markdown.py
@@ -179,6 +181,6 @@ python3 tests/notes_markdown.py
 
 1. **Projects & Worktrees**: Open a project; create, reuse, and delete a worktree (confirm branch preserved and **← Back** creates nothing).
 2. **Diff**: Check grouped/combined scopes, resize across `104 → 103 → 79 → 40 → 180` cols, `b`/`/`/`v`/`c`/`z`, horizontal `◂`/`▸`, drag preview, and overview rail.
-3. **Agents**: Open tab/session/floating all scopes; test `Enter` jump (including renamed tab & cross-session close), mouse click/double-click/wheel, `?`, `Esc`, and optional PNG icons.
+3. **Agents**: Open tab/session/floating all scopes; test live **Message** step timeline (including `Layout (Dev)` 20% narrow sidebar, `d` details, switch retention, and spinner stability), `Enter` jump (including renamed tab & cross-session close), mouse click/double-click/wheel, `?`, `Esc`, and optional PNG icons.
 4. **Notes**: Check floating Page 1 → Page 2 flow, CJK editing/wrapping at narrow widths (`24`, `32`, `40`), delete/undo, `c` light/dark toggle, and `rex notes` reuse.
 5. **Layout (Dev)**: Arrange a split tab while another tab already shows Diff; resize and re-run to verify 20% / 60% / 20% restoration with no duplicates.

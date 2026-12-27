@@ -1,4 +1,5 @@
 -- Rexue Agents block plugin: live view of coding agents across a tab, session, or all Rex sessions.
+local steps_mod = dofile(rex.fs.script_dir() .. "/rexue_agents_steps.lua")
 local TERMINAL = "com.superlogical.terminal"
 local FLAVOR = "rexue.agents.view"
 local MAX_EXITED_ERRORS = 20
@@ -6,13 +7,17 @@ local MAX_CLOSED_STATS = 64
 local MAX_SHARED_VIEW_CACHE = 64
 local MAX_SHARED_PROC_CACHE = 256
 local MAX_L3_CACHE = 256
+local MAX_LIVE_STEP_PANES = 64
 local DEBOUNCE_SEC = 0.1
 local FALLBACK_SEC = 2.0
+local LIVE_SAMPLE_SEC = 0.5
 local L3_COOLDOWN_SEC = 1.5
 local PROBE_CACHE_SEC = 0.15
 local ANIM_SEC = 0.5
 local DOUBLE_CLICK_SEC = 0.45
 local FORMAT_MAX_BYTES = 4096
+local LIVE_FORMAT_MAX_BYTES = 8192
+local LIVE_BLOB_MAX_PAGES = 4
 
 local RANK = {
   blocked = 1,
@@ -488,57 +493,146 @@ local function parse_l1_status(sid, bid, tree_pids)
   }
 end
 
--- L3: conservative screen-tail fallback ONLY when L1 records are empty.
-local function parse_l3_fallback(sid, bid)
+local function strip_leading_utf8_cont(s)
+  local i = 1
+  local len = #s
+  while i <= len do
+    local b = s:byte(i)
+    if b >= 0x80 and b <= 0xBF then
+      i = i + 1
+    else
+      break
+    end
+  end
+  return (i > 1) and s:sub(i) or s
+end
+
+-- Read the live active viewport, paging boundedly via blob_read when truncated so
+-- wide/CJK/table screens > 8 KiB still expose their bottom lines with valid UTF-8.
+local function read_active_viewport_tail(sid, bid)
   local res = rex.call("block.method", {
     session_id = sid,
     block_id = bid,
     method = "format",
-    args = { format = "text", trim = true, max_bytes = FORMAT_MAX_BYTES },
+    args = {
+      format = "text",
+      area = { from = { tag = "active", x = 0, y = 0 } },
+      trim = true,
+      unwrap = true,
+      max_bytes = LIVE_FORMAT_MAX_BYTES,
+    },
   })
-  local content = res and res.content
+  if not res or type(res.content) ~= "string" then return nil end
+  if res.id == nil then return res.content end
+
+  local tail_cap = LIVE_FORMAT_MAX_BYTES * 2
+  local chunks = {}
+  local offset = #res.content
+  local jumped = false
+  if type(res.total) == "number" and res.total > LIVE_FORMAT_MAX_BYTES and (res.total - LIVE_FORMAT_MAX_BYTES) > #res.content then
+    offset = res.total - LIVE_FORMAT_MAX_BYTES
+    jumped = true
+  else
+    chunks[1] = res.content
+  end
+
+  local first_page = true
+  for _ = 1, LIVE_BLOB_MAX_PAGES do
+    local chunk
+    if first_page and jumped then
+      -- Retry +0..+3 bytes in case blob_read rejects starting mid-UTF-8 codepoint.
+      for delta = 0, 3 do
+        chunk = rex.call("block.method", {
+          session_id = sid,
+          block_id = bid,
+          method = "blob_read",
+          args = { id = res.id, offset = offset + delta, max_bytes = tail_cap },
+        })
+        if chunk and type(chunk.data) == "string" then
+          offset = offset + delta
+          break
+        end
+      end
+    else
+      chunk = rex.call("block.method", {
+        session_id = sid,
+        block_id = bid,
+        method = "blob_read",
+        args = { id = res.id, offset = offset, max_bytes = tail_cap },
+      })
+    end
+    first_page = false
+    if not chunk or type(chunk.data) ~= "string" or chunk.data == "" then break end
+    chunks[#chunks + 1] = chunk.data
+    offset = offset + #chunk.data
+    if chunk.eof then break end
+  end
+
+  if #chunks == 0 then return res.content end
+  local out = table.concat(chunks)
+  local trimmed = jumped
+  if #out > tail_cap then
+    out = out:sub(#out - tail_cap + 1)
+    trimmed = true
+  end
+  if trimmed then
+    out = strip_leading_utf8_cont(out)
+    out = out:match("\n(.*)$") or out
+  end
+  return out
+end
+
+local function l1_signature(state, updated_at, msg)
+  return tostring(state or "") .. "\31" .. tostring(updated_at or "") .. "\31" .. tostring(msg or "")
+end
+
+-- L3: conservative screen-tail fallback ONLY when L1 records are empty.
+local function parse_l3_fallback(sid, bid)
+  local content = read_active_viewport_tail(sid, bid)
   if type(content) ~= "string" or content == "" then
     return { state = "unknown", msg = "", source = "L3" }
   end
   local lines = {}
   for line in (content .. "\n"):gmatch("([^\r\n]*)\r?\n") do
-    local cleaned = one_line(line)
+    local cleaned = steps_mod.strip_controls(line)
     if cleaned ~= "" then lines[#lines + 1] = cleaned end
   end
   local start_i = math.max(1, #lines - 14)
   for i = #lines, start_i, -1 do
     local line = lines[i]
-    local low = line:lower()
-    if low:find("trust this folder", 1, true)
-      or low:find("permission required", 1, true)
-      or low:find("allow this", 1, true)
-      or low:find("allow once", 1, true)
-      or low:find("allow always", 1, true)
-      or low:find("do you want to allow", 1, true)
-      or low:find("do you want to proceed", 1, true)
-      or low:find("do you want to run", 1, true)
-      or low:find("do you want to continue", 1, true)
-      or low:find("approve?", 1, true) then
-      return { state = "blocked", kind = "permission", msg = line, source = "L3" }
-    end
-    if low:find("[y/n]", 1, true) or low:find("(y/n)", 1, true) then
-      return { state = "blocked", kind = "question", msg = line, source = "L3" }
-    end
-    if low:find("rate limit", 1, true)
-      or low:find("authentication failed", 1, true)
-      or low:find("unauthorized", 1, true)
-      or low:match("^error:")
-      or low:match("^fatal:")
-      or low:match("^panic:") then
-      return { state = "error", msg = line, source = "L3" }
-    end
-    if low:find("thinking...", 1, true)
-      or low:find("working...", 1, true)
-      or low:find("running...", 1, true)
-      or low:find("generating...", 1, true)
-      or low:find("streaming...", 1, true)
-      or line:match("^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]") then
-      return { state = "working", msg = line, source = "L3" }
+    if not steps_mod.is_prompt_input_echo(line) then
+      local low = line:lower()
+      if low:find("trust this folder", 1, true)
+        or low:find("permission required", 1, true)
+        or low:find("allow this", 1, true)
+        or low:find("allow once", 1, true)
+        or low:find("allow always", 1, true)
+        or low:find("do you want to allow", 1, true)
+        or low:find("do you want to proceed", 1, true)
+        or low:find("do you want to run", 1, true)
+        or low:find("do you want to continue", 1, true)
+        or low:find("approve?", 1, true) then
+        return { state = "blocked", kind = "permission", msg = line, source = "L3" }
+      end
+      if low:find("[y/n]", 1, true) or low:find("(y/n)", 1, true) then
+        return { state = "blocked", kind = "question", msg = line, source = "L3" }
+      end
+      if low:find("rate limit", 1, true)
+        or low:find("authentication failed", 1, true)
+        or low:find("unauthorized", 1, true)
+        or low:match("^error:")
+        or low:match("^fatal:")
+        or low:match("^panic:") then
+        return { state = "error", msg = line, source = "L3" }
+      end
+      if low:find("thinking...", 1, true)
+        or low:find("working...", 1, true)
+        or low:find("running...", 1, true)
+        or low:find("generating...", 1, true)
+        or low:find("streaming...", 1, true)
+        or steps_mod.has_spinner_prefix(line) then
+        return { state = "working", msg = line, source = "L3" }
+      end
     end
   end
   return { state = "unknown", msg = "", source = "L3" }
@@ -692,16 +786,31 @@ local function get_or_init_instance(b)
     retained_errors = {},
     retained_order = {},
     dismissed_done = {},
+    live_steps = {},
+    live_order = {},
+    last_live_fp = "",
     last_refresh_ok = false,
     init_scheduled = false,
     dirty = false,
     debounce_armed = false,
     debounce_timer = nil,
     fallback_timer = nil,
+    live_timer = nil,
     anim_timer = nil,
     anim_frame = 0,
     closed = false,
-    stats = { redraws = 0, events = 0, ticks = 0, closed = 0 },
+    stats = {
+      redraws = 0,
+      events = 0,
+      ticks = 0,
+      closed = 0,
+      live_format_selected = 0,
+      live_format_other = 0,
+      live_format_targets = {},
+      l3_format_calls = 0,
+      live_samples = 0,
+      live_redraws = 0,
+    },
   }
   instances[b.id] = inst
   return inst
@@ -709,6 +818,111 @@ end
 
 local function cancel_timer(t)
   if t then pcall(function() t:cancel() end) end
+end
+
+local function get_live_state(inst, bid, create)
+  if not bid or bid == "" then return nil end
+  local st = inst.live_steps[bid]
+  if st or not create then return st end
+  st = steps_mod.new_state()
+  inst.live_steps[bid] = st
+  inst.live_order[#inst.live_order + 1] = bid
+  while #inst.live_order > MAX_LIVE_STEP_PANES do
+    local oldest = table.remove(inst.live_order, 1)
+    if oldest and oldest ~= inst.selected_id then
+      inst.live_steps[oldest] = nil
+      inst.stats.live_format_targets[oldest] = nil
+    elseif oldest then
+      inst.live_order[#inst.live_order + 1] = oldest
+      break
+    end
+  end
+  return st
+end
+
+local function drop_live_state(inst, bid)
+  if not bid then return end
+  inst.stats.live_format_targets[bid] = nil
+  if not inst.live_steps[bid] then return end
+  inst.live_steps[bid] = nil
+  for i = #inst.live_order, 1, -1 do
+    if inst.live_order[i] == bid then table.remove(inst.live_order, i) end
+  end
+end
+
+local function find_item_by_id(inst, bid)
+  if not bid then return nil end
+  for _, it in ipairs(inst.items) do
+    if it.block_id == bid then return it end
+  end
+  return nil
+end
+
+-- O(1) selected-pane active-viewport sampling; never reads unselected background panes.
+local find_block_in_view
+local function sample_selected_live(inst, trigger_redraw)
+  if inst.closed then return false end
+  local bid = inst.selected_id
+  local item = find_item_by_id(inst, bid)
+  if not item or item.exited or not item.session_id or item.session_id == "" then
+    return false
+  end
+  local target_bid = item.block_id
+  -- Always verify live server view before calling format so closing panes or
+  -- cross-session moves never emit 404 WARNs (runs at most once per 0.5s for 1 pane).
+  local v = session_view(item.session_id, true)
+  if not v or not find_block_in_view(v, target_bid) then
+    return false
+  end
+  local st = get_live_state(inst, target_bid, true)
+  local content = read_active_viewport_tail(item.session_id, target_bid)
+  if target_bid == inst.selected_id then
+    inst.stats.live_format_selected = inst.stats.live_format_selected + 1
+  else
+    inst.stats.live_format_other = inst.stats.live_format_other + 1
+  end
+  inst.stats.live_format_targets[target_bid] = (inst.stats.live_format_targets[target_bid] or 0) + 1
+  inst.stats.live_samples = inst.stats.live_samples + 1
+  if type(content) ~= "string" then return false end
+  local changed = steps_mod.ingest_frame(st, item.agent, content, os.time())
+  local fp = steps_mod.fingerprint(st)
+  if changed or fp ~= inst.last_live_fp then
+    inst.last_live_fp = fp
+    if changed and trigger_redraw then
+      inst.render_seq = inst.render_seq + 1
+      inst.stats.live_redraws = inst.stats.live_redraws + 1
+      inst.block:redraw()
+    end
+    return true
+  end
+  return false
+end
+
+local function sync_live_timer(inst)
+  local item = not inst.closed and find_item_by_id(inst, inst.selected_id) or nil
+  local active = item ~= nil and not item.exited
+  if not active then
+    if inst.live_timer then
+      cancel_timer(inst.live_timer)
+      inst.live_timer = nil
+    end
+    return
+  end
+  if inst.live_timer then return end
+  inst.live_timer = inst.block:every(LIVE_SAMPLE_SEC, function()
+    if inst.closed then
+      cancel_timer(inst.live_timer)
+      inst.live_timer = nil
+      return
+    end
+    local cur = find_item_by_id(inst, inst.selected_id)
+    if not cur or cur.exited then
+      cancel_timer(inst.live_timer)
+      inst.live_timer = nil
+      return
+    end
+    sample_selected_live(inst, true)
+  end)
 end
 
 local function sync_anim_timer(inst)
@@ -844,6 +1058,7 @@ local function scan_window(inst, target_sid, session_label, w, now_sec, live_ite
           if not force_probe and not inst.force_l3 and cached_l3 and now_m - cached_l3.t < L3_COOLDOWN_SEC then
             sig = cached_l3.v
           else
+            inst.stats.l3_format_calls = inst.stats.l3_format_calls + 1
             sig = parse_l3_fallback(target_sid, bid)
             l3_cache[bid] = { t = now_m, v = sig }
           end
@@ -900,6 +1115,17 @@ local function scan_window(inst, target_sid, session_label, w, now_sec, live_ite
           done_key = done_key,
           exited = false,
         }
+        if sig.source == "L1" and item.msg ~= "" then
+          local st = get_live_state(inst, bid, true)
+          local sig_key = l1_signature(sig.state, sig.updated_at, item.msg)
+          if st.last_l1_sig ~= sig_key then
+            local anchor_kind = sig.state == "error" and "error"
+              or (sig.state == "blocked" and "prompt"
+              or (sig.state == "done" and "result" or "L1"))
+            steps_mod.push_anchor(st, item.msg, anchor_kind, "L1", updated_at_sec)
+            st.last_l1_sig = sig_key
+          end
+        end
         inst.tracked[bid] = item
         live_items[#live_items + 1] = item
       end
@@ -907,7 +1133,7 @@ local function scan_window(inst, target_sid, session_label, w, now_sec, live_ite
   end
 end
 
-local function find_block_in_view(view, bid)
+find_block_in_view = function(view, bid)
   if not view or not bid then return nil end
   for _, w in ipairs(view.windows or {}) do
     for _, layer in ipairs(w.layers or {}) do
@@ -967,6 +1193,10 @@ local function clear_scope_state(inst)
   inst.retained_errors = {}
   inst.retained_order = {}
   inst.dismissed_done = {}
+  inst.live_steps = {}
+  inst.live_order = {}
+  inst.last_live_fp = ""
+  inst.stats.live_format_targets = {}
   inst.selected_id = nil
   inst.notice = nil
 end
@@ -974,6 +1204,7 @@ end
 local function refresh_instance(inst, force_probe)
   if inst.closed then return false end
   local prev_sid, prev_wid = inst.session_id, inst.window_id
+  local prev_selected = inst.selected_id
   local host_sid, host_view, host_w, host_status = locate_host(inst, force_probe)
 
   -- A terminal image view has one detached controller. Only close it when
@@ -1174,16 +1405,41 @@ local function refresh_instance(inst, force_probe)
   inst.last_refresh_ok = true
   inst.force_l3 = false
   sync_selection(inst)
+  -- Prune step histories only for panes no longer tracked or retained (keeps history across switches/done).
+  for i = #inst.live_order, 1, -1 do
+    local bid = inst.live_order[i]
+    if not inst.tracked[bid] and not inst.retained_errors[bid] then
+      inst.live_steps[bid] = nil
+      inst.stats.live_format_targets[bid] = nil
+      table.remove(inst.live_order, i)
+    end
+  end
+  for bid in pairs(inst.stats.live_format_targets) do
+    if not inst.tracked[bid] and not inst.retained_errors[bid] then
+      inst.stats.live_format_targets[bid] = nil
+    end
+  end
+  local sel_item = find_item_by_id(inst, inst.selected_id)
+  if sel_item and not sel_item.exited then
+    local sel_st = get_live_state(inst, inst.selected_id, false)
+    if inst.selected_id ~= prev_selected or not sel_st or sel_st.last_raw == nil or force_probe then
+      sample_selected_live(inst, false)
+    end
+  end
+  sync_live_timer(inst)
   sync_anim_timer(inst)
   prune_shared_caches(mono_now())
 
   -- Lightweight fingerprint covering all display-affecting fields to skip redundant redraws on idle ticks.
+  local sel_live_fp = steps_mod.fingerprint(inst.selected_id and inst.live_steps[inst.selected_id] or nil)
+  inst.last_live_fp = sel_live_fp
   local parts = {
     inst.scope,
     tostring(inst.selected_id or ""),
     tostring(inst.notice or ""),
     tostring(inst.window_label or ""),
     tostring(inst.session_label or ""),
+    sel_live_fp,
   }
   for _, it in ipairs(live_items) do
     parts[#parts + 1] = table.concat({
@@ -1218,6 +1474,13 @@ local function make_snapshot(inst)
   local public_items = {}
   local now_sec = os.time()
   for _, it in ipairs(inst.items) do
+    local st = inst.live_steps[it.block_id]
+    local step_texts = {}
+    if st and st.ring then
+      for i = 1, #st.ring do
+        step_texts[#step_texts + 1] = st.ring[i].text
+      end
+    end
     public_items[#public_items + 1] = {
       block_id = it.block_id,
       session_id = it.session_id,
@@ -1237,7 +1500,12 @@ local function make_snapshot(inst)
       unread = it.unread == true,
       exited = it.exited == true,
       exit_code = it.exit_code,
+      steps = rex.json.array(step_texts),
     }
+  end
+  local live_targets_copy = {}
+  for k, v in pairs(inst.stats.live_format_targets) do
+    live_targets_copy[k] = v
   end
   return {
     session_id = inst.session_id,
@@ -1258,10 +1526,17 @@ local function make_snapshot(inst)
       events = inst.stats.events,
       ticks = inst.stats.ticks,
       closed = inst.stats.closed,
+      live_format_selected = inst.stats.live_format_selected,
+      live_format_other = inst.stats.live_format_other,
+      live_format_targets = live_targets_copy,
+      l3_format_calls = inst.stats.l3_format_calls,
+      live_samples = inst.stats.live_samples,
+      live_redraws = inst.stats.live_redraws,
       cache_sizes = {
         view = table_count(shared_view_cache),
         proc = table_count(shared_proc_cache),
         l3 = table_count(l3_cache),
+        live_steps = table_count(inst.live_steps),
       },
     },
   }
@@ -1317,6 +1592,8 @@ local function move_selection(inst, delta, by_row)
   local next_i = math.min(#inst.items, cur + delta * columns)
   inst.selected_id = inst.items[next_i].block_id
   inst.notice = nil
+  sample_selected_live(inst, false)
+  sync_live_timer(inst)
   inst.render_seq = inst.render_seq + 1
   inst.block:redraw()
 end
@@ -1325,6 +1602,7 @@ local function dismiss_item(inst, bid)
   local target_id = bid or inst.selected_id
   if not target_id then return { ok = false, reason = "no_selection" } end
   if remove_retained_error(inst, target_id) then
+    drop_live_state(inst, target_id)
     refresh_instance(inst)
     inst.notice = nil
     inst.render_seq = inst.render_seq + 1
@@ -1804,30 +2082,120 @@ local function render_message(inst, ui, y, index)
   local source = " · " .. (it.source or "?")
   ui:print(1, y + 1, bold("Message"), muted(fit(caption, w - 7 - rex.text.width(source)) .. source))
   local line = y + 2
-  local function write(text, style)
-    local wrapped = rex.text.wrap(text, w - 2)
-    if type(wrapped) == "string" then wrapped = { wrapped } end
-    for _, part in ipairs(wrapped or {}) do
-      if line > ui.height then return end
-      ui:print(3, line, style(trunc(part, w - 2)))
-      line = line + 1
-    end
+  local function write_meta(text, style)
+    if line > ui.height then return end
+    ui:print(3, line, style(steps_mod.shorten_path_in_text(text, math.max(1, w - 2), HOME)))
+    line = line + 1
   end
   if inst.detail_open then
     local status = it.exited and "exit " .. tostring(it.exit_code or "?") or it.state
-    write(status .. (it.kind and " · " .. it.kind or "") .. " · pid " .. tostring(it.pid or "-"), muted)
+    write_meta(status .. (it.kind and " · " .. it.kind or "") .. " · pid " .. tostring(it.pid or "-"), muted)
     local id_line = (inst.scope == "all") and (it.block_id .. " · " .. (it.session_id or "-")) or it.block_id
-    write(id_line, muted)
-    write(it.cwd ~= "" and it.cwd or "-", muted)
+    write_meta(id_line, muted)
+    write_meta(it.cwd ~= "" and it.cwd or "-", muted)
   elseif it.cwd ~= "" and line < ui.height then
-    write(trunc("Directory · " .. display_directory(it.cwd), w - 2), muted)
+    local dir_text = "Directory · " .. display_directory(it.cwd)
+    ui:print(3, line, muted(trunc(dir_text, math.max(1, w - 2))))
+    line = line + 1
   end
-  if it.msg ~= "" then
-    write(it.msg, cached_style(nil, nil, false, false))
-  else
+  local avail_rows = ui.height - line + 1
+  if avail_rows <= 0 then return end
+
+  local entries = {}
+  local st = inst.live_steps[it.block_id]
+  if st and st.ring then
+    for i = 1, #st.ring do
+      entries[#entries + 1] = st.ring[i]
+    end
+  end
+  -- Append L1/L3 status message: urgent states (blocked/error/exited/done) check only
+  -- the visible tail so narrow/short panes never hide them behind newer steps, while
+  -- non-urgent working/idle messages never re-promote an already-ingested old L1 entry.
+  local clean_msg = steps_mod.strip_controls(it.msg)
+  if clean_msg ~= "" and not (it.source == "L3" and steps_mod.is_pure_spinner(clean_msg)) then
+    local msg_key = steps_mod.step_key(clean_msg)
+    local keep_urgent = it.exited or it.state == "blocked" or it.state == "error" or it.state == "done"
+    local msg_kind = it.exited and "error"
+      or (it.state == "error" and "error"
+      or (it.state == "blocked" and "prompt"
+      or (it.state == "done" and "result" or "L1")))
+    if keep_urgent then
+      local visible_start = math.max(1, #entries - avail_rows + 1)
+      local in_visible_tail = false
+      for i = #entries, visible_start, -1 do
+        if steps_mod.step_key(entries[i].text) == msg_key then
+          in_visible_tail = true
+          break
+        end
+      end
+      if not in_visible_tail then
+        for i = #entries, 1, -1 do
+          if steps_mod.step_key(entries[i].text) == msg_key then
+            table.remove(entries, i)
+          end
+        end
+        entries[#entries + 1] = { text = clean_msg, kind = msg_kind, ts = it.updated_at_sec }
+      end
+    else
+      local already = false
+      for i = #entries, 1, -1 do
+        if steps_mod.step_key(entries[i].text) == msg_key then
+          already = true
+          break
+        end
+      end
+      local already_ingested_l1 = (it.source == "L1" and st ~= nil
+        and st.last_l1_sig == l1_signature(it.state, it.updated_at, it.msg))
+      if not already and (#entries == 0 or not already_ingested_l1) then
+        entries[#entries + 1] = { text = clean_msg, kind = msg_kind, ts = it.updated_at_sec }
+      end
+    end
+  end
+
+  if #entries == 0 then
     local status = it.exited and "Exited with error" or it.kind or it.state
     local time = it.updated_at_sec and os.date("%H:%M:%S", it.updated_at_sec)
-    write(status .. (time and " · updated " .. time or ""), dim)
+    write_meta(status .. (time and " · updated " .. time or ""), dim)
+    return
+  end
+
+  local show_count = math.min(#entries, avail_rows)
+  local first_i = #entries - show_count + 1
+  local show_ts = (w >= 46)
+  for i = first_i, #entries do
+    local entry = entries[i]
+    local is_latest = (i == #entries)
+    local mark, mark_fg
+    if entry.kind == "prompt" then
+      mark, mark_fg = "!", BLOCKED_FG
+    elseif entry.kind == "error" then
+      mark, mark_fg = "✕", ERROR_FG
+    elseif entry.kind == "result" then
+      mark, mark_fg = "✓", DONE_FG
+    elseif is_latest then
+      mark, mark_fg = "›", ACCENT
+    else
+      mark, mark_fg = "·", MUTED_COLOR
+    end
+    local x = ui:print(3, line, cached_style(mark_fg, nil, is_latest, false)(mark .. " "))
+    if show_ts and entry.ts then
+      x = ui:print(x, line, muted(os.date("%H:%M", entry.ts) .. " "))
+    end
+    local room = math.max(1, w - x + 1)
+    local body_style
+    if is_latest then
+      if entry.kind == "error" then
+        body_style = cached_style(ERROR_FG, nil, true, false)
+      elseif entry.kind == "prompt" then
+        body_style = cached_style(BLOCKED_FG, nil, true, false)
+      else
+        body_style = cached_style(nil, nil, true, false)
+      end
+    else
+      body_style = muted
+    end
+    ui:print(x, line, body_style(steps_mod.shorten_path_in_text(entry.text, room, HOME)))
+    line = line + 1
   end
 end
 
@@ -1888,9 +2256,16 @@ local function render_board(inst, ui, sel_idx)
     return
   end
 
-  -- Always fit one complete card row. Prefer the selected message over a clipped row.
-  local reserve = inst.detail_open and 7 or 4
-  if available < CARD_ROWS + reserve then reserve = 0 end
+  -- Always fit one complete card row. On compact/narrow panes compress Activity first
+  -- so Message retains room for the live step timeline.
+  local desired_reserve = inst.detail_open and 9 or 7
+  local min_reserve = inst.detail_open and 7 or 4
+  local reserve = 0
+  if available >= CARD_ROWS + desired_reserve then
+    reserve = desired_reserve
+  elseif available >= CARD_ROWS + min_reserve then
+    reserve = available - CARD_ROWS
+  end
   y = render_roster(inst, ui, y, available - reserve, sel_idx, now)
   local remaining = h - y + 1
   local activity_rows = math.min(total, remaining - reserve - 2)
@@ -1930,6 +2305,8 @@ local NOISE_EVENTS = {
   ["terminal.title_changed"] = true,
   ["terminal.pwd_changed"] = true,
   ["terminal.bell"] = true,
+  ["terminal.progress_report"] = true,
+  ["terminal.desktop_notification"] = true,
 }
 local WATCHED_EVENTS = {
   "terminal.program_status_changed",
@@ -1939,6 +2316,8 @@ local WATCHED_EVENTS = {
   "terminal.pwd_changed",
   "terminal.bell",
   "terminal.title_changed",
+  "terminal.progress_report",
+  "terminal.desktop_notification",
   "block_created",
   "block_closed",
   "window_created",
@@ -1949,6 +2328,61 @@ local WATCHED_EVENTS = {
   "session_destroyed",
   "session_label_changed",
 }
+
+local function capture_push_anchor(inst, ev_name, ev_bid, payload)
+  if not ev_bid or not inst.tracked[ev_bid] or type(payload) ~= "table" then return end
+  local now_sec = os.time()
+  if ev_name == "terminal.program_status_changed" then
+    local rec = payload.record or payload
+    if type(rec) ~= "table" then return end
+    local text = steps_mod.strip_controls(rec.msg or "")
+    if text == "" and rec.progress ~= nil then
+      text = steps_mod.strip_controls(rec.title or "")
+    end
+    if text ~= "" then
+      local st = get_live_state(inst, ev_bid, true)
+      local sig_key = l1_signature(rec.state, rec.updated_at, text)
+      if st.last_l1_sig ~= sig_key then
+        local kind = rec.state == "error" and "error"
+          or (rec.state == "blocked" and "prompt"
+          or (rec.state == "done" and "result" or "L1"))
+        local pushed = steps_mod.push_anchor(st, text, kind, "L1", now_sec)
+        st.last_l1_sig = sig_key
+        if pushed and ev_bid == inst.selected_id then
+          inst.last_live_fp = steps_mod.fingerprint(st)
+          inst.render_seq = inst.render_seq + 1
+          inst.block:redraw()
+        end
+      end
+    end
+  elseif ev_name == "terminal.progress_report" then
+    local pct = tonumber(payload.progress)
+    local pstate = payload.state
+    if pct and pct >= 0 and pct <= 100 and pstate ~= "remove" then
+      local label = (pstate == "error") and ("Progress error " .. tostring(math.floor(pct)) .. "%")
+        or ("Progress " .. tostring(math.floor(pct)) .. "%")
+      local st = get_live_state(inst, ev_bid, true)
+      if steps_mod.push_anchor(st, label, pstate == "error" and "error" or "step", "progress", now_sec)
+        and ev_bid == inst.selected_id then
+        inst.last_live_fp = steps_mod.fingerprint(st)
+        inst.render_seq = inst.render_seq + 1
+        inst.block:redraw()
+      end
+    end
+  elseif ev_name == "terminal.desktop_notification" then
+    local title = steps_mod.strip_controls(payload.title or "")
+    local body = steps_mod.strip_controls(payload.body or "")
+    local text = (title ~= "" and body ~= "") and (title .. ": " .. body) or (body ~= "" and body or title)
+    if text ~= "" then
+      local st = get_live_state(inst, ev_bid, true)
+      if steps_mod.push_anchor(st, text, "result", "notify", now_sec) and ev_bid == inst.selected_id then
+        inst.last_live_fp = steps_mod.fingerprint(st)
+        inst.render_seq = inst.render_seq + 1
+        inst.block:redraw()
+      end
+    end
+  end
+end
 
 for _, ev_name in ipairs(WATCHED_EVENTS) do
   rex.on(ev_name, function(payload)
@@ -1969,9 +2403,17 @@ for _, ev_name in ipairs(WATCHED_EVENTS) do
     end
     for _, inst in pairs(instances) do
       if not inst.closed then
+        if ev_name == "block_closed" and ev_bid and ev_bid == inst.selected_id and inst.live_timer then
+          cancel_timer(inst.live_timer)
+          inst.live_timer = nil
+        elseif (ev_name == "window_closed" or ev_name == "session_closed" or ev_name == "session_destroyed") and inst.live_timer then
+          cancel_timer(inst.live_timer)
+          inst.live_timer = nil
+        end
         local scope_match = (inst.scope == "all") or not ev_sid or ev_sid == inst.session_id
         if scope_match then
-          -- Skip unrelated shell title/pwd/bell churn unless this pane is a tracked agent.
+          capture_push_anchor(inst, ev_name, ev_bid, payload)
+          -- Skip unrelated shell title/pwd/bell/progress/notify churn unless this pane is a tracked agent.
           local relevant = is_structural or not is_noise or not ev_bid or (inst.tracked[ev_bid] ~= nil) or (inst.retained_errors[ev_bid] ~= nil)
           if relevant then
             if is_proc_or_exit then inst.force_l3 = true end
@@ -2022,11 +2464,16 @@ local bt = rex.block_type{
     inst.stats.closed = inst.stats.closed + 1
     cancel_timer(inst.debounce_timer)
     cancel_timer(inst.fallback_timer)
+    cancel_timer(inst.live_timer)
     cancel_timer(inst.anim_timer)
     inst.debounce_timer = nil
     inst.fallback_timer = nil
+    inst.live_timer = nil
     inst.anim_timer = nil
     inst.debounce_armed = false
+    inst.live_steps = {}
+    inst.live_order = {}
+    inst.stats.live_format_targets = {}
     last_closed_stats[b.id] = inst.stats
     last_closed_order[#last_closed_order + 1] = b.id
     if #last_closed_order > MAX_CLOSED_STATS then
@@ -2083,6 +2530,8 @@ bt.on.mouse = function(b, ev)
         inst.last_click_id = h.block_id
         inst.last_click_t = now_m
         inst.notice = nil
+        sample_selected_live(inst, false)
+        sync_live_timer(inst)
         inst.render_seq = inst.render_seq + 1
         if is_double then
           local result = jump_to_item(inst, h.block_id)
@@ -2188,6 +2637,8 @@ bt.methods["select"] = {
       for _, it in ipairs(inst.items) do
         if it.block_id == args.block_id then
           inst.selected_id = it.block_id
+          sample_selected_live(inst, false)
+          sync_live_timer(inst)
           inst.render_seq = inst.render_seq + 1
           b:redraw()
           return { ok = true, selected_id = inst.selected_id }
@@ -2199,6 +2650,8 @@ bt.methods["select"] = {
       local idx = math.floor(args.index)
       if idx >= 1 and idx <= #inst.items then
         inst.selected_id = inst.items[idx].block_id
+        sample_selected_live(inst, false)
+        sync_live_timer(inst)
         inst.render_seq = inst.render_seq + 1
         b:redraw()
         return { ok = true, selected_id = inst.selected_id }

@@ -18,6 +18,9 @@ class RexueBase(unittest.TestCase):
     config = "driver.lua"
     server_args = ()
 
+    def before_server_start(self):
+        pass
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(tmp.cleanup)
@@ -26,15 +29,15 @@ class RexueBase(unittest.TestCase):
         self.env.update(HOME=str(home), LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.endpoint = "unix://" + str(home / "test.sock")
         for f in ("rexue.lua", "rexue_diff.lua", "rexue_diff_git.lua",
-                  "rexue_diff_syntax.lua", "rexue_diff_sbs.lua", "rexue_agents.lua",
+                  "rexue_diff_syntax.lua", "rexue_diff_sbs.lua",
                   "examples/init.lua", "examples/rexue.toml", "tests/driver.lua"):
             shutil.copy(ROOT / f, home)
+        for module in ROOT.glob("rexue_agents*.lua"):
+            shutil.copy(module, home)
         for module in ROOT.glob("rexue_notes*.lua"):
             shutil.copy(module, home)
-        kitty = ROOT / "rexue_agents_kitty.lua"
-        if kitty.is_file():
-            shutil.copy(kitty, home)
         self.settings = home / "rexue.toml"
+        self.before_server_start()
         self.log = (home / "server.log").open("w+")
         self.addCleanup(self.log.close)
         self.server = subprocess.Popen([
@@ -211,6 +214,27 @@ class RexueAgentsCLI(RexueBase):
 
 
 class Rexue(RexueBase):
+
+    def before_server_start(self):
+        if self._testMethodName == "test_agents_live_o1_sampling_idle_redraw_and_cleanup":
+            self.format_trace_file = self.home / "format_trace.log"
+            agents_copy = self.home / "rexue_agents.lua"
+            orig_src = agents_copy.read_text()
+            wrapper = (
+                f'local _orig_rex_call = rex.call\n'
+                f'local _trace_path = {json.dumps(str(self.format_trace_file))}\n'
+                f'rex.call = function(name, args)\n'
+                f'  if name == "block.method" and type(args) == "table" and args.method == "format" then\n'
+                f'    local f = io.open(_trace_path, "a")\n'
+                f'    if f then\n'
+                f'      f:write(tostring(args.block_id) .. "\\n")\n'
+                f'      f:close()\n'
+                f'    end\n'
+                f'  end\n'
+                f'  return _orig_rex_call(name, args)\n'
+                f'end\n'
+            )
+            agents_copy.write_text(wrapper + orig_src)
 
     def test_projects(self):
         special = self.repo(".config/配置 $x ' (1)")
@@ -2053,6 +2077,387 @@ end
 
         self.rex("send-key", "-s", self.sid, "-b", pbid, "q", raw=True)
         self.wait(lambda: not self.agents_controllers())
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_live_message_steps_scrollback_and_l1_authority(self):
+        # 1. Real-like agy with L1 msg=None + alt-screen steps + OSC/APC injection + narrow Layout (Dev) width.
+        agy_cli = self.make_fake_cli("agy",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J')\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=antigravity:title=LiveTask\\x1b\\\\')\n"
+            "sys.stdout.write('▸ Reading /Users/example/projects/very/deep/path/rexue_agents.lua\\r\\n')\n"
+            "sys.stdout.write('▸ Running command: python3 tests/agents_steps.py\\r\\n')\n"
+            "sys.stdout.write('\\x1b[31mError: assertion failed\\x1b[0m\\x1b]2;EVIL_OSC\\x07\\x1b_Ga=T;AAAA\\x1b\\\\\\r\\n')\n"
+            "sys.stdout.write('⠋ Thinking... 1.2s\\r\\n')\n"
+            "sys.stdout.write('────────────────────────────────────────────────────────────\\r\\n')\n"
+            "sys.stdout.write('Type a message... alt+m model · esc cancel\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "live1")
+        # 2. Primary-screen 400-line scrollback tail check (verifies active viewport fix for L3 fallback).
+        l3_cli = self.make_fake_cli("codex",
+            "import sys, time\n"
+            "for i in range(1, 401):\n"
+            "    sys.stdout.write(f'line-{i:04d} filler=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n')\n"
+            "sys.stdout.write('Do you want to allow this command?\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "live_l3")
+        # 3. L1 idle with stale permission prompt text MUST stay idle (state machine isolation).
+        l1_cli = self.make_fake_cli("pi",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=idle:app=pi\\x1b\\\\')\n"
+            "sys.stdout.write('History: Do you want to allow this command?\\n')\n"
+            "sys.stdout.write('All 14 tests OK\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "live_l1_auth")
+
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "resize", {"columns": 80, "rows": 26})
+        _, agy_bid = self.open_agent_pane("agy-live", agy_cli)
+        _, l3_bid = self.open_agent_pane("codex-tail", l3_cli)
+        _, pi_bid = self.open_agent_pane("pi-auth", l1_cli)
+
+        snap = self.wait_agents(panel, lambda s: len(s["items"]) == 3 and all(
+            it["source"] == "L1" for it in s["items"] if it["block_id"] == pi_bid
+        ) and any(it["block_id"] == l3_bid and it["state"] == "blocked" for it in s["items"]))
+        by_id = {it["block_id"]: it for it in snap["items"]}
+        self.assertEqual(by_id[l3_bid]["state"], "blocked")
+        self.assertEqual(by_id[l3_bid]["source"], "L3")
+        self.assertEqual(by_id[pi_bid]["state"], "idle")
+        self.assertEqual(by_id[pi_bid]["source"], "L1")
+
+        self.agent_call(panel, "select", {"block_id": agy_bid})
+        self.wait(lambda: any("Error: assertion failed" in st for st in
+                              next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == agy_bid)))
+        cap_wide = self.rex("capture", "-b", panel, "--trim", raw=True)
+        self.assertIn("Message", cap_wide)
+        self.assertIn("Reading", cap_wide)
+        self.assertIn("Error: assertion failed", cap_wide)
+        self.assertNotIn("EVIL_OSC", cap_wide)
+        self.assertNotIn("_Ga=T", cap_wide)
+        self.assertNotIn("esc cancel", cap_wide)
+
+        # Narrow Layout (Dev) 34x24: Message retains timeline space and shortens long paths cleanly.
+        self.agent_call(panel, "resize", {"columns": 34, "rows": 24})
+        cap_narrow = self.rex("capture", "-b", panel, "--trim", raw=True)
+        self.assertIn("Message", cap_narrow)
+        self.assertIn("…", cap_narrow)
+        self.assertIn("Error: assertion failed", cap_narrow)
+        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_live_tail_blob_read_and_l1_l3_message_guards(self):
+        # Active viewport > 15 KiB with CJK table rows (exceeds 8192-byte single format page).
+        # Wait until both panes confirm resize(211, 60) before writing so unwrap/active stay > 8 KiB.
+        big_go = self.home / "big_go"
+        agy_done = self.home / "agy_done"
+        l3_done = self.home / "l3_done"
+        agy_big = self.make_fake_cli("agy",
+            "import os, sys, time\n"
+            f"go, done = {str(big_go)!r}, {str(agy_done)!r}\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=antigravity:title=BigScreen\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "while not os.path.exists(go): time.sleep(0.02)\n"
+            "sys.stdout.write('\\x1b[2J\\x1b[H')\n"
+            "row = '│ ' + ('中文表格列测试内容' * 10) + ' │\\r\\n'\n"
+            "for i in range(57):\n"
+            "    sys.stdout.write(f'{i:02d}' + row)\n"
+            "sys.stdout.write('▸ Editing final_tail_step.lua\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "open(done, 'w').write('ok')\n"
+            "time.sleep(60)\n", "big_agy")
+        l3_big = self.make_fake_cli("codex",
+            "import os, sys, time\n"
+            f"go, done = {str(big_go)!r}, {str(l3_done)!r}\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.flush()\n"
+            "while not os.path.exists(go): time.sleep(0.02)\n"
+            "sys.stdout.write('\\x1b[2J\\x1b[H')\n"
+            "row = '│ ' + ('宽屏中文权限测试数据' * 9) + ' │\\r\\n'\n"
+            "for i in range(57):\n"
+            "    sys.stdout.write(f'{i:02d}' + row)\n"
+            "sys.stdout.write('Do you want to allow this command?\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "open(done, 'w').write('ok')\n"
+            "time.sleep(60)\n", "big_l3")
+        # L1 working with old msg + 5 steps + ticking timer must NOT re-push old L1 or duplicate steps.
+        l1_old = self.make_fake_cli("pi",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J')\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=pi:msg=SW5pdGlhbCB0YXNr\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(0.2)\n"
+            "for t in (1, 2, 3, 4, 5, 6):\n"
+            "    sys.stdout.write('\\x1b[H\\x1b[2J')\n"
+            "    for ch in ('a', 'b', 'c', 'd', 'e'):\n"
+            "        sys.stdout.write(f'→ read {ch}.lua\\r\\n')\n"
+            "    sys.stdout.write(f'⠋ Working... ({t}s)\\r\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    time.sleep(0.35)\n"
+            "time.sleep(60)\n", "l1_old_5")
+        # L3-only pane with pure spinner must NOT append spinner as latest step in Message.
+        l3_spin = self.make_fake_cli("grok",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('$ echo hi\\r\\n')\n"
+            "sys.stdout.write('⠋ Thinking... (2s)\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "l3_spin")
+
+        # Item A: L3-only prompt echoes must NOT trigger working/error/blocked or appear in Message.
+        l3_echo_1 = self.make_fake_cli("codex",
+            "import sys, time\n"
+            "sys.stdout.write('• Reading plan.py\\n')\n"
+            "sys.stdout.write('❯ 请检查我的输入回显\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "echo1")
+        l3_echo_2 = self.make_fake_cli("codex",
+            "import sys, time\n"
+            "sys.stdout.write('• Reading plan.py\\n')\n"
+            "sys.stdout.write('› 解释一下 authentication failed 的含义\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "echo2")
+        l3_echo_3 = self.make_fake_cli("codex",
+            "import sys, time\n"
+            "sys.stdout.write('• Reading plan.py\\n')\n"
+            "sys.stdout.write('> 检查此字符串 [y/n] 的解析\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "echo3")
+        l3_real_allow = self.make_fake_cli("codex",
+            "import sys, time\n"
+            "sys.stdout.write('• Reading plan.py\\n')\n"
+            "sys.stdout.write('Do you want to allow this? [y/n]\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "echo_ok")
+        # Item B: blocked permission L1 msg + 6 Reading file steps on a 34x18 panel MUST keep permission visible.
+        blk_narrow = self.make_fake_cli("claude",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J')\n"
+            "sys.stdout.write('\\x1b]7501;state=blocked:kind=permission:app=claude-code:msg=QWxsb3cgd3JpdGUgdG8gUkVBRE1FPw==\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(0.15)\n"
+            "for i in range(6):\n"
+            "    sys.stdout.write(f'⏺ Reading file{i}.py\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "blk_n34")
+
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "resize", {"columns": 80, "rows": 28})
+        _, agy_bid = self.open_agent_pane("big-agy", agy_big)
+        _, l3_bid = self.open_agent_pane("big-l3", l3_big)
+        for bid in (agy_bid, l3_bid):
+            self.rex("api", "call", "block.method", json.dumps({
+                "session_id": self.sid, "block_id": bid, "method": "resize", "args": {"columns": 211, "rows": 60},
+            }), raw=True)
+
+        def sized(bid):
+            sz = json.loads(self.rex("api", "call", "block.method", json.dumps({
+                "session_id": self.sid, "block_id": bid, "method": "size",
+            }), raw=True))
+            return sz.get("columns") == 211 and sz.get("rows") == 60
+
+        self.wait(lambda: sized(agy_bid) and sized(l3_bid))
+        big_go.write_text("go")
+        self.wait(lambda: agy_done.exists() and l3_done.exists())
+        fmt_args = {
+            "format": "text",
+            "area": {"from": {"tag": "active", "x": 0, "y": 0}},
+            "trim": True,
+            "unwrap": True,
+            "max_bytes": 8192,
+        }
+        for bid, tail_marker in (
+            (agy_bid, "final_tail_step.lua"),
+            (l3_bid, "Do you want to allow this command?"),
+        ):
+            page1 = json.loads(self.rex("api", "call", "block.method", json.dumps({
+                "session_id": self.sid, "block_id": bid, "method": "format", "args": fmt_args,
+            }), raw=True))
+            self.assertIn("id", page1, f"{bid} did not paginate at 8192 bytes: total={page1.get('total')}")
+            self.assertGreater(page1.get("total", 0), 8192, page1)
+            self.assertNotIn(tail_marker, page1.get("content", ""), f"{tail_marker} fit on first 8192-byte page")
+        _, pi_bid = self.open_agent_pane("l1-old", l1_old)
+        _, grok_bid = self.open_agent_pane("l3-spin", l3_spin)
+        _, e1_bid = self.open_agent_pane("echo-1", l3_echo_1)
+        _, e2_bid = self.open_agent_pane("echo-2", l3_echo_2)
+        _, e3_bid = self.open_agent_pane("echo-3", l3_echo_3)
+        _, eok_bid = self.open_agent_pane("echo-ok", l3_real_allow)
+        _, bn_bid = self.open_agent_pane("blk-n34", blk_narrow)
+
+        snap = self.wait_agents(panel, lambda s: len(s["items"]) == 9 and any(
+            it["block_id"] == eok_bid and it["state"] == "blocked" for it in s["items"]
+        ) and any(
+            it["block_id"] == bn_bid and it["state"] == "blocked" and it["msg"] == "Allow write to README?"
+            for it in s["items"]
+        ))
+        self.wait_agents(panel, lambda s: any(
+            it["block_id"] == l3_bid and it["state"] == "blocked" and it["source"] == "L3"
+            for it in s["items"]
+        ))
+        # Verify Item A on L3 states, steps, and actual Message rendering.
+        for ebid, draft in (
+            (e1_bid, "请检查我的输入回显"),
+            (e2_bid, "authentication failed"),
+            (e3_bid, "检查此字符串"),
+        ):
+            self.agent_call(panel, "select", {"block_id": ebid})
+            self.wait(lambda b=ebid: any("Reading plan.py" in st for st in
+                                         next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == b)))
+            e_item = next(it for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == ebid)
+            self.assertEqual(e_item["state"], "unknown", e_item)
+            self.assertEqual(e_item["steps"], ["Reading plan.py"], e_item["steps"])
+            e_msg = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+            self.assertIn("Reading plan.py", e_msg)
+            self.assertNotIn(draft, e_msg)
+        self.agent_call(panel, "select", {"block_id": eok_bid})
+        eok_msg = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+        self.assertIn("Do you want to allow this? [y/n]", eok_msg)
+
+        # Verify Item B on 34x18 narrow/short panel: blocked permission text stays visible.
+        self.agent_call(panel, "select", {"block_id": bn_bid})
+        self.wait(lambda: any("Reading file5.py" in st for st in
+                              next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == bn_bid)))
+        self.agent_call(panel, "resize", {"columns": 34, "rows": 18})
+        cap_bn = self.rex("capture", "-b", panel, "--trim", raw=True)
+        bn_msg = cap_bn.split("Message", 1)[1]
+        self.assertIn("Allow write to README?", bn_msg, cap_bn)
+        self.agent_call(panel, "resize", {"columns": 80, "rows": 28})
+        self.agent_call(panel, "select", {"block_id": agy_bid})
+        self.wait(lambda: any("final_tail_step.lua" in st for st in
+                              next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == agy_bid)))
+        agy_steps = next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == agy_bid)
+        self.assertTrue(all("\ufffd" not in st for st in agy_steps), agy_steps)
+        cap_agy = self.rex("capture", "-b", panel, "--trim", raw=True)
+        self.assertIn("final_tail_step.lua", cap_agy)
+
+        self.agent_call(panel, "select", {"block_id": pi_bid})
+        self.wait(lambda: any("read e.lua" in st for st in
+                              next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == pi_bid)))
+        s0 = self.agent_call(panel, "snapshot")["stats"]
+        time.sleep(2.2)
+        snap_pi = self.agent_call(panel, "snapshot")
+        pi_item = next(it for it in snap_pi["items"] if it["block_id"] == pi_bid)
+        self.assertLessEqual(len(pi_item["steps"]), 6, pi_item["steps"])
+        self.assertEqual(pi_item["steps"][-1], "read e.lua", pi_item["steps"])
+        self.assertEqual(snap_pi["stats"]["live_redraws"] - s0["live_redraws"], 0)
+        cap_pi = self.rex("capture", "-b", panel, "--trim", raw=True)
+        msg_lines = cap_pi.split("Message", 1)[1].splitlines()
+        self.assertFalse(any("Initial task" in ln for ln in msg_lines[-3:]), msg_lines)
+
+        self.agent_call(panel, "select", {"block_id": grok_bid})
+        self.wait(lambda: any("echo hi" in st for st in
+                              next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == grok_bid)))
+        cap_grok = self.rex("capture", "-b", panel, "--trim", raw=True)
+        grok_msg = cap_grok.split("Message", 1)[1]
+        self.assertNotIn("Thinking...", grok_msg)
+
+        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_live_o1_sampling_idle_redraw_and_cleanup(self):
+        # Trace wrapper was installed in before_server_start so no mid-test config reload interrupts the plugin.
+        trace_file = self.format_trace_file
+
+        bg_cli = self.make_fake_cli("pi",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=pi\\x1b\\\\')\n"
+            "sys.stdout.write('→ read src/bg.lua\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "o1_bg")
+        bg_l3_cli = self.make_fake_cli("codex",
+            "import sys, time\n"
+            "sys.stdout.write('• Inspecting bg_l3.lua\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "o1_bg_l3")
+        flag = self.home / "o1_mode"
+        flag.write_text("steady")
+        sel_cli = self.make_fake_cli("agy",
+            "import os, sys, time\n"
+            f"flag = {str(flag)!r}\n"
+            "spins = ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏']\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J')\n"
+            "sys.stdout.write('\\x1b]7501;state=blocked:kind=permission:app=antigravity\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "n = 0\n"
+            "while True:\n"
+            "    mode = open(flag).read().strip() if os.path.exists(flag) else 'steady'\n"
+            "    sp = spins[n % len(spins)]\n"
+            "    if mode == 'done':\n"
+            "        sys.stdout.write('\\x1b]7501;state=done:app=antigravity:msg=RmluaXNoZWQ=\\x1b\\\\')\n"
+            "        sys.stdout.write('\\x1b[H\\x1b[2J▸ Reading steady_step.lua\\r\\nDone! All green\\r\\n')\n"
+            "        sys.stdout.flush()\n"
+            "        time.sleep(60)\n"
+            "        break\n"
+            "    else:\n"
+            "        sys.stdout.write('\\x1b[H\\x1b[2J')\n"
+            "        for ch in ('a', 'b', 'c', 'd'):\n"
+            "            sys.stdout.write(f'▸ Reading step_{ch}.lua\\r\\n')\n"
+            "        sys.stdout.write(f'▸ Reading steady_step.lua\\r\\n{sp} Thinking... ({n*0.04:.1f}s)\\r\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    n += 1\n"
+            "    time.sleep(0.04)\n", "o1_sel")
+
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "resize", {"columns": 80, "rows": 28})
+        bg_l1_bids = []
+        for i in range(5):
+            _, bid = self.open_agent_pane(f"bg-{i}", bg_cli)
+            bg_l1_bids.append(bid)
+        _, bg_l3_bid = self.open_agent_pane("bg-l3", bg_l3_cli)
+        sel_wid, sel_bid = self.open_agent_pane("sel-agy", sel_cli)
+
+        self.wait_agents(panel, lambda s: len(s["items"]) == 7)
+        self.assertTrue(self.agent_call(panel, "select", {"block_id": sel_bid})["ok"])
+        self.wait(lambda: any("steady_step.lua" in st for st in
+                              next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == sel_bid)))
+
+        # Reset trace and stats window across ~3.6 live ticks during spinner-only steady churn.
+        trace_file.write_text("")
+        s0 = self.agent_call(panel, "snapshot")["stats"]
+        time.sleep(1.8)
+        s1 = self.agent_call(panel, "snapshot")["stats"]
+        traced_ids = [ln.strip() for ln in trace_file.read_text().splitlines() if ln.strip()]
+        self.assertEqual(s1["live_format_other"], 0)
+        self.assertGreaterEqual(s1["live_format_selected"] - s0["live_format_selected"], 2)
+        self.assertGreaterEqual(traced_ids.count(sel_bid), 2, traced_ids)
+        for bid in bg_l1_bids:
+            self.assertEqual(traced_ids.count(bid), 0, f"unselected L1 pane {bid} was format-polled: {traced_ids}")
+            self.assertEqual(
+                s1["live_format_targets"].get(bid, 0) - s0["live_format_targets"].get(bid, 0),
+                0,
+                f"unselected L1 pane {bid} live_format_targets changed: {s0['live_format_targets']} -> {s1['live_format_targets']}",
+            )
+        # Any format call on the L3-only background pane must come strictly from L3 fallback, never live sampling.
+        self.assertEqual(
+            s1["live_format_targets"].get(bg_l3_bid, 0) - s0["live_format_targets"].get(bg_l3_bid, 0),
+            0,
+        )
+        if traced_ids.count(bg_l3_bid) > 0:
+            self.assertGreaterEqual(s1["l3_format_calls"] - s0["l3_format_calls"], traced_ids.count(bg_l3_bid))
+        self.assertEqual(s1["live_redraws"] - s0["live_redraws"], 0)
+
+        # Transition to done (single OSC report) and let debounced refresh settle before switching & closing.
+        flag.write_text("done")
+        self.wait(lambda: any(it["block_id"] == sel_bid and it["state"] == "done"
+                              for it in self.agent_call(panel, "snapshot")["items"]))
+        other_bid = next(it["block_id"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] != sel_bid)
+        self.agent_call(panel, "select", {"block_id": other_bid})
+        time.sleep(0.2)
+        retained = next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == sel_bid)
+        self.assertTrue(any("steady_step.lua" in st for st in retained), retained)
+
+        # Closing pane prunes its live_steps and live_format_targets entries.
+        before_snap = self.agent_call(panel, "snapshot")
+        before_cache = before_snap["stats"]["cache_sizes"]["live_steps"]
+        self.assertIn(sel_bid, before_snap["stats"]["live_format_targets"])
+        self.rex("window", "close", "-s", self.sid, sel_wid, raw=True)
+        self.wait(lambda: all(it["block_id"] != sel_bid for it in self.agent_call(panel, "snapshot")["items"]))
+        after_snap = self.agent_call(panel, "snapshot")
+        after_cache = after_snap["stats"]["cache_sizes"]["live_steps"]
+        self.assertLess(after_cache, before_cache)
+        self.assertNotIn(sel_bid, after_snap["stats"]["live_format_targets"])
+
+        self.rex("block", "close", "-s", self.sid, panel, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
 
