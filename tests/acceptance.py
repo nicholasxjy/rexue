@@ -2623,7 +2623,7 @@ class RexueDiff(RexueBase):
         self.assertIn("truncat", first_line, f"Header missing truncation tag with sidebar hidden:\n{hidden_screen}")
         self.assertIn("2000", first_line)
 
-        # Resize narrow (50x19 -> sidebar auto-hides): header must remain non-blank and show truncation badge.
+        # Resize narrow (50x19): header must remain non-blank and show truncation badge.
         self.send_keys(diff_bid, "b")
         self.wait_info(diff_bid, lambda d: d.get("show_sidebar") is True, render=False)
         self.send_keys(diff_bid, "m")
@@ -2890,7 +2890,7 @@ class RexueDiff(RexueBase):
         sbs = self.wait_info(diff_bid, lambda d: d.get("effective_layout") == "sbs", render=False)
         self.assertEqual(sbs["view_row_count"], 21)
 
-    def test_narrow_auto_hide_focus_and_idempotent_expand(self):
+    def test_narrow_stacked_file_list_and_diff(self):
         (self.main / "a.txt").write_text("old a\n")
         (self.main / "b.txt").write_text("old b\n")
         self.git("add", "a.txt", "b.txt", cwd=self.main)
@@ -2898,27 +2898,92 @@ class RexueDiff(RexueBase):
         (self.main / "a.txt").write_text("new a\n")
         (self.main / "b.txt").write_text("new b\n")
 
-        diff_bid = self.open_diff()["block_ids"][0]
-        self.wait_info(diff_bid, lambda d: d.get("file_count") == 2 and d.get("last_width", 0) > 0)
+        bid = self.open_diff()["block_ids"][0]
+        wide = self.wait_info(bid, lambda d: d.get("file_count") == 2 and d.get("last_width") == 120)
 
-        # Pressing right on an already-expanded group header must stay expanded (idempotent).
-        self.send_keys(diff_bid, "g")
-        time.sleep(0.05)
-        rows_before = self.diff_info(diff_bid)["tree_row_count"]
-        self.send_keys(diff_bid, "right")
-        time.sleep(0.05)
-        self.assertEqual(self.diff_info(diff_bid)["tree_row_count"], rows_before)
+        # Right on an already-expanded group must leave it expanded.
+        self.send_keys(bid, "g", "right")
+        self.assertEqual(self.diff_info(bid)["tree_row_count"], wide["tree_row_count"])
 
-        # Narrow width (50x24) auto-hides sidebar and forces focus to diff.
-        self.diff_resize(diff_bid, 50, 24)
-        narrow = self.wait_info(diff_bid, lambda d: d.get("last_width") == 50 and d.get("focus") == "diff", render=False)
-        selected_before = narrow["selected_path"]
-        self.send_keys(diff_bid, "j")
-        time.sleep(0.05)
-        self.assertEqual(self.diff_info(diff_bid)["selected_path"], selected_before)
-        self.send_keys(diff_bid, "tab")
-        time.sleep(0.05)
-        self.assertEqual(self.diff_info(diff_bid)["focus"], "diff")
+        def cell(screen, text):
+            return next((y, line.index(text)) for y, line in enumerate(screen.splitlines()) if text in line)
+
+        def stacked(selected, other):
+            # The unselected filename can only appear in the list, not in the headers.
+            old, new = f"- old {selected}", f"+ new {selected}"
+            name = f"{other}.txt"
+            screen = self.wait_capture(bid, lambda s: name in s and old in s and new in s)
+            self.assertLess(cell(screen, name)[0], cell(screen, old)[0], screen)
+            return screen
+
+        narrow = self.wait_info(bid, lambda d: d["last_width"] == 55, size=(55, 24))
+        self.assertEqual((narrow["last_right_w"], narrow["focus"]), (55, "files"))
+        stacked("a", "b")
+        self.send_keys(bid, "left")
+        self.wait_info(bid, lambda d: d["tree_row_count"] == 1, render=False)
+        self.send_keys(bid, "right", "j", "j")
+        stacked("b", "a")
+        self.send_keys(bid, "tab")
+        self.wait_info(bid, lambda d: d["focus"] == "diff", render=False)
+        visible = stacked("b", "a")
+        self.send_keys(bid, "tab")
+        self.wait_info(bid, lambda d: d["focus"] == "files", render=False)
+
+        self.send_keys(bid, "b")
+        hidden = self.wait_capture(bid, lambda s: "a.txt" not in s and "+ new b" in s)
+        self.assertEqual(cell(visible, "+ new b")[1], cell(hidden, "+ new b")[1])
+        self.assertEqual(self.diff_info(bid)["focus"], "diff")
+        self.send_keys(bid, "b")
+        stacked("b", "a")
+        self.send_keys(bid, "/", "a")
+        self.wait_capture(bid, lambda s: "/ a" in s and "b.txt" not in s and "+ new a" in s)
+        self.send_keys(bid, "enter", "esc")
+        screen = stacked("a", "b")
+
+        def mouse(screen, text, **payload):
+            y, x = cell(screen, text)
+            event = {"type": "mouse", "payload": {"x": x, "y": y, **payload}}
+            self.rex("api", "call", "-s", self.sid, "block.event",
+                     json.dumps({"block_id": bid, "event": event}), raw=True)
+
+        # Rex API 69 delivers motion to Lua blocks while a button is down.
+        mouse(screen, "b.txt", action="motion", buttons={"left": True})
+        screen = stacked("b", "a")
+        self.assertEqual(self.diff_info(bid)["focus"], "diff")
+        mouse(screen, "a.txt", action="press", button="left")
+        screen = stacked("a", "b")
+        self.assertEqual(self.diff_info(bid)["focus"], "files")
+        mouse(screen, "+ new a", action="press", button="left")
+        self.wait_info(bid, lambda d: d["focus"] == "diff" and d["diff_cursor"] == d["view_row_count"], render=False)
+        stacked("a", "b")
+
+        split = self.wait_info(bid, lambda d: d["last_width"] == 56, size=(56, 24))
+        self.assertLess(split["last_right_w"], 56)
+        self.wait_capture(bid, lambda s: "b.txt" in s and "+ new a" in s)
+
+    def test_narrow_diff_scroll_regions(self):
+        for i in range(10):
+            (self.main / f"file{i}.txt").write_text(f"preview {i}\n" + "line\n" * 20)
+        bid = self.open_diff()["block_ids"][0]
+        self.wait_info(bid, lambda d: d["last_width"] == 32 and d["file_count"] == 10, size=(32, 15))
+        screen = self.wait_capture(bid, lambda s: "file1.txt" in s and "+ preview 0" in s)
+
+        def wheel_down(text):
+            y = next(i for i, line in enumerate(screen.splitlines(), 1) if text in line)
+            self.rex("send", "-s", self.sid, "-b", bid, f"\x1b[<65;5;{y}M", raw=True)
+
+        wheel_down("file1.txt")
+        screen = self.wait_capture(bid, lambda s: "file0.txt" not in s and "+ preview 4" in s)
+        wheel_down("+ preview 4")
+        scrolled = self.wait_info(bid, lambda d: d["diff_scroll"] > 1, render=False)
+        self.assertEqual(scrolled["selected_path"], "file4.txt")
+        self.send_keys(bid, "/", "8")
+        self.wait_capture(bid, lambda s: "/ 8" in s and "+ preview 8" in s)
+        self.diff_resize(bid, 32, 6)
+        self.wait_capture(bid, lambda s: "/ 8" in s and "file8.txt" in s and "+ preview 8" in s)
+        self.diff_resize(bid, 32, 5)
+        self.wait_info(bid, lambda d: d["last_height"] == 5 and d["focus"] == "diff", render=False)
+        self.wait_capture(bid, lambda s: "/ 8" not in s and "+ preview 8" in s)
 
     def test_minimal_install_without_diff(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as td:

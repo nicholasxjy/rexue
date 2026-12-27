@@ -17,7 +17,7 @@ git_mod.configure{
 }
 
 local AUTO_SBS_MIN_RIGHT_W = 100
-local MIN_SIDEBAR_FRAME_W = 56
+local STACK_BELOW_W = 56
 local MIN_MINIMAP_RIGHT_W = 60
 local HSCROLL_STEP = 4
 local HSCROLL_FAST = 16
@@ -336,8 +336,27 @@ local function sidebar_width(frame_w)
   return math.max(18, math.floor(frame_w * 0.30))
 end
 
-local function sidebar_visible(self, fw)
-  return self.state.show_sidebar ~= false and (fw == 0 or fw >= MIN_SIDEBAR_FRAME_W)
+local function narrow_frame(self)
+  return (self.cache.last_width or 0) < STACK_BELOW_W
+end
+
+local function file_list_fits(self)
+  -- Leave room for a filter, a filename and a code row alongside the three bars.
+  return not narrow_frame(self) or (self.cache.last_height or 6) >= 6
+end
+
+local function sidebar_visible(self)
+  return self.state.show_sidebar ~= false and file_list_fits(self)
+end
+
+local function filter_visible(self)
+  return self.cache.filter_mode or (self.cache.filter_query or "") ~= ""
+end
+
+local function stacked_list_height(self, body_h)
+  local rows = math.max(1, #self.cache.tree_rows) + (filter_visible(self) and 1 or 0)
+  -- Let short lists give space back to the preview. Reserve its title and at least one code row.
+  return math.min(rows, math.max(2, math.floor((body_h - 1) / 3)), body_h - 2)
 end
 
 local function split_widths(w)
@@ -613,6 +632,16 @@ local function schedule_entry_diff(self, entry)
   end
 end
 
+local function preview_row(self, idx)
+  self.cache.file_sel = idx
+  ensure_file_visible(self)
+  local row = current_tree_row(self)
+  if row and row.kind == "file" and row.entry.key ~= self.state.selected_key then
+    self.cache.hscroll = 0
+    schedule_entry_diff(self, row.entry)
+  end
+end
+
 local function update_title(self)
   local repo = self.state.repo or ""
   local name = basename(repo)
@@ -866,7 +895,7 @@ end
 --------------------------------------------------------------------------------
 -- Steady 3-Row Chrome: 1-row Header + 1-row Subheader + 1-row Footer
 --------------------------------------------------------------------------------
-local function draw_header(self, hdr, p, layout)
+local function draw_header(self, hdr, p, layout, stacked)
   hdr:fill(p.hdr)
   local w = hdr.width
   local data = self.cache.repo_data
@@ -893,10 +922,15 @@ local function draw_header(self, hdr, p, layout)
   if is_trunc then
     local lbl = (w < 68) and (" ⚠" .. MAX_FILES .. "+ ") or (" truncated(" .. MAX_FILES .. "+) ")
     add_chip(p.hdr_warn, lbl, true)
+  elseif stacked and data then
+    local count = #data.entries
+    add_chip(p.hdr_dim, count .. (count == 1 and " file" or " files"), false)
   end
-  if hc > 0 then add_chip(p.hdr_dim, hi .. " / " .. hc, false) end
-  if add > 0 then add_chip(p.hdr_stat_add, "+" .. add, false) end
-  if del > 0 then add_chip(p.hdr_stat_del, "-" .. del, false) end
+  if hc > 0 and (not stacked or hc > 1) then add_chip(p.hdr_dim, hi .. " / " .. hc, false) end
+  if not stacked then
+    if add > 0 then add_chip(p.hdr_stat_add, "+" .. add, false) end
+    if del > 0 then add_chip(p.hdr_stat_del, "-" .. del, false) end
+  end
   add_chip(p.hdr_chip, " " .. layout_lbl .. " ", false)
   if w >= 92 then
     local scope_lbl = self.state.scope == "combined" and "combined" or "grouped"
@@ -924,8 +958,10 @@ local function draw_header(self, hdr, p, layout)
   local repo_name = basename(self.state.repo)
   local branch = data and data.branch or (data and data.unborn and "unborn" or "")
   local path = entry and (entry.orig_path and (entry.orig_path .. " → " .. entry.path) or entry.path) or ""
+  if stacked and layout == "unified" then path = "" end -- The preview title already names the file.
   local avail = math.max(0, w - right_len - 2)
   local prefix = repo_name .. (branch ~= "" and (" (" .. branch .. ")") or "")
+  if stacked and text_width(prefix) > avail then prefix = repo_name end
   if avail > 0 then
     if path ~= "" and text_width(prefix) + 3 + math.min(text_width(path), 10) <= avail then
       local p_avail = avail - text_width(prefix) - 3
@@ -984,7 +1020,9 @@ local function draw_diff_subheader(self, sub, p, layout, rail_w)
     local path = entry.orig_path and (entry.orig_path .. " → " .. entry.path) or entry.path
     local tag = "[" .. ll .. hash .. " → " .. rl .. "]"
     local tag_w = text_width(tag)
-    if inner_w >= tag_w + 14 then
+    if narrow_frame(self) and inner_w < tag_w + text_width(path) + 3 then
+      sub:print(1, 1, p.sub_hi(" " .. smart_truncate_path(path, inner_w - 1)))
+    elseif inner_w >= tag_w + 14 then
       sub:print(1, 1, p.sub_hi(" " .. smart_truncate_path(path, inner_w - tag_w - 3)))
       sub:print(inner_w - tag_w, 1, p.sub(tag .. " "))
     else
@@ -1020,7 +1058,7 @@ local function fmt_stats_row(p, add, del, binary, sel_state)
   return out, w
 end
 
-local function build_sidebar_row_entry(p, r, list_w, stat_w, sel_state)
+local function build_sidebar_row_entry(p, r, list_w, stat_w, sel_state, stacked)
   local indent = string.rep(" ", math.max(0, r.depth or 0))
   local is_act = (sel_state == "active")
   local is_pas = (sel_state == "passive")
@@ -1047,7 +1085,7 @@ local function build_sidebar_row_entry(p, r, list_w, stat_w, sel_state)
     local pad_b = (#badge == 1) and (badge .. " ") or badge
     lead_sp = bst(pad_b)
     local label = indent .. format_sidebar_label(r)
-    name_sp = bg_st(rex.text.truncate(label, name_w))
+    name_sp = bg_st(stacked and smart_truncate_path(label, name_w) or rex.text.truncate(label, name_w))
     stat_spans, stat_len = fmt_stats_row(p, r.add, r.del, r.entry and r.entry.binary, sel_state)
   end
   return {
@@ -1062,7 +1100,9 @@ end
 local function draw_file_list(self, pane, p, hit)
   pane:fill(p.side_bg)
   local data = self.cache.repo_data
-  if data and data.truncated and pane.height >= 2 then
+  local pane_h = pane.height
+  -- Stacked layouts already show the truncation count in the top bar.
+  if not hit.stacked and data and data.truncated and pane.height >= 2 then
     local banner
     banner, pane = pane:cut_top(1)
     banner:fill(p.notice)
@@ -1070,7 +1110,7 @@ local function draw_file_list(self, pane, p, hit)
   end
 
   local q = self.cache.filter_query or ""
-  if (self.cache.filter_mode or q ~= "") and pane.height >= 2 then
+  if filter_visible(self) and pane.height >= 2 then
     local fbar
     fbar, pane = pane:cut_top(1)
     fbar:fill(p.filter_bg)
@@ -1090,7 +1130,7 @@ local function draw_file_list(self, pane, p, hit)
   end
 
   local list_w, list_h = pane.width, pane.height
-  self.cache.last_side_h = list_h
+  hit.side_row0 = 2 + (pane_h - list_h)
   hit.side_w = list_w
   hit.side_h = list_h
 
@@ -1100,16 +1140,17 @@ local function draw_file_list(self, pane, p, hit)
     if q ~= "" then msg = "No matching files"
     elseif self.cache.error_msg then msg = "Error loading status"
     else msg = "No changes" end
-    pane:print(2, 2, p.stat_dim(rex.text.truncate(msg, math.max(1, list_w - 2))))
+    pane:print(2, math.max(1, math.min(2, list_h)), p.stat_dim(rex.text.truncate(msg, math.max(1, list_w - 2))))
     return
   end
 
+  self.cache.last_side_h = list_h
   ensure_file_visible(self, list_h)
   local top = self.cache.file_scroll or 1
   local sel = self.cache.file_sel or 1
   local focus_state = (self.state.focus == "files") and "active" or "passive"
   local stat_w = math.min(8, math.max(4, math.floor(list_w * 0.28)))
-  local cache_sig = (self.cache.tree_ver or 0) .. ":" .. (self.cache.scheme or "auto") .. ":" .. list_w .. ":" .. stat_w
+  local cache_sig = (self.cache.tree_ver or 0) .. ":" .. (self.cache.scheme or "auto") .. ":" .. list_w .. ":" .. tostring(hit.stacked)
   if self.cache.side_cache_sig ~= cache_sig then
     self.cache.side_cache_sig = cache_sig
     self.cache.side_row_cache = {}
@@ -1126,7 +1167,7 @@ local function draw_file_list(self, pane, p, hit)
     local ckey = idx .. ":" .. sel_state
     local built = rcache[ckey]
     if not built then
-      built = build_sidebar_row_entry(p, r, list_w, stat_w, sel_state)
+      built = build_sidebar_row_entry(p, r, list_w, stat_w, sel_state, hit.stacked)
       rcache[ckey] = built
     end
     line:fill(built.bg)
@@ -1262,6 +1303,7 @@ end
 local function draw_unified_row(self, line_frame, p, r, idx, gw, is_cur, hscroll, path)
   local w = line_frame.width
   local kind = r.kind
+  local compact = narrow_frame(self)
   if kind == "fold" then
     draw_fold_row(line_frame, p, r.text or r.label or ("⋯ " .. tostring(r.count or 0) .. " unchanged lines ⋯"), is_cur)
     return
@@ -1272,6 +1314,10 @@ local function draw_unified_row(self, line_frame, p, r, idx, gw, is_cur, hscroll
     elseif r.side == "del" then st = p.code.del.number end
     line_frame:fill(st)
     local mark = is_cur and p.code.ctx.cursor("▎") or st(" ")
+    if compact then
+      line_frame:print(1, 1, mark, st(rex.text.truncate(r.text or "", math.max(0, w - 1))))
+      return
+    end
     local blank = string.rep(" ", gw)
     local code_w = math.max(0, w - (1 + gw + 1 + gw + 1))
     line_frame:print(1, 1, mark, st(blank), p.border("│"), st(blank), st(" "), st(rex.text.truncate(r.text or "", code_w)))
@@ -1290,11 +1336,9 @@ local function draw_unified_row(self, line_frame, p, r, idx, gw, is_cur, hscroll
   line_frame:fill(row_bg_st)
   local mark = is_cur and code_st.cursor("▎") or code_st.number(" ")
   local num_st = is_cur and code_st.cursor or code_st.number
-  local old_s = pad_num(r.old_ln, gw)
-  local new_s = pad_num(r.new_ln, gw)
   local sign_ch = kind == "add" and "+" or kind == "del" and "-" or " "
   local sign_st = is_conflict and p.conflict_sign or code_st.sign
-  local prefix_w = 1 + gw + 1 + gw + 1 + 2
+  local prefix_w = compact and (gw + 4) or (2 * gw + 5)
   local code_w = math.max(0, w - prefix_w)
 
   local parts
@@ -1304,11 +1348,17 @@ local function draw_unified_row(self, line_frame, p, r, idx, gw, is_cur, hscroll
   else
     parts = cached_paint(self, idx, path, r.text or "", r.spans, hscroll, code_w, code_st.style)
   end
+  if compact then
+    -- Show the new line number for context and additions, the original for deletions.
+    line_frame:print(1, 1, mark, num_st(pad_num(r.new_ln or r.old_ln, gw)),
+      row_bg_st(" "), sign_st(sign_ch .. " "), unpack(parts))
+    return
+  end
   line_frame:print(1, 1,
     mark,
-    num_st(old_s),
+    num_st(pad_num(r.old_ln, gw)),
     code_st.rule("│"),
-    num_st(new_s),
+    num_st(pad_num(r.new_ln, gw)),
     row_bg_st(" "),
     sign_st(sign_ch .. " "),
     unpack(parts)
@@ -1528,7 +1578,7 @@ local function draw_help(body, p)
     { "z / f", "Expand / collapse all unchanged regions" },
     { "m", "Toggle Grouped / Combined (HEAD vs WT)" },
     { "t", "Toggle Tree / Flat file list" },
-    { "b", "Show / hide left file sidebar" },
+    { "b", "Show / hide file list" },
     { "v", "Cycle layout: auto → sbs → unified" },
     { "c", "Switch dark / light colors" },
     { "h / l  (H / L)", "Horizontal scroll 4 cols (16 cols)" },
@@ -1572,16 +1622,13 @@ local function draw_footer(self, foot, p)
       { key = "Esc", label = "clear" },
     }
   else
-    local side_ok = sidebar_visible(self, self.cache.last_width or 0)
-    if self.state.focus == "files" and not side_ok then
-      self.state.focus = "diff"
-    end
+    local side_ok = sidebar_visible(self)
     if self.state.focus == "files" and side_ok then
       if w < 64 then
         items = {
           { key = "Tab", label = "diff" },
           { key = "/", label = "filter" },
-          { key = "v", label = "mode" },
+          { key = "b", label = "hide" },
           { key = "?", label = "help" },
           { key = "q", label = "close" },
         }
@@ -1627,7 +1674,7 @@ local function draw_footer(self, foot, p)
       local jump_short = self.cache.sbs and "chg" or "hunk"
       if w < 64 then
         items = {
-          { key = "Tab", label = "files" },
+          { key = side_ok and "Tab" or (file_list_fits(self) and "b" or "n/p"), label = "files" },
           { key = "]/[", label = jump_short },
           { key = "v", label = "mode" },
           { key = "?", label = "help" },
@@ -1718,30 +1765,8 @@ local function handle_filter_key(self, ev)
     end
     return true
   end
-  if k == "down" then
-    local rows = self.cache.tree_rows or {}
-    if #rows > 0 then
-      self.cache.file_sel = math.min(#rows, (self.cache.file_sel or 1) + 1)
-      ensure_file_visible(self)
-      local r = rows[self.cache.file_sel]
-      if r and r.kind == "file" then
-        self.cache.hscroll = 0
-        schedule_entry_diff(self, r.entry)
-      end
-    end
-    return true
-  end
-  if k == "up" then
-    local rows = self.cache.tree_rows or {}
-    if #rows > 0 then
-      self.cache.file_sel = math.max(1, (self.cache.file_sel or 1) - 1)
-      ensure_file_visible(self)
-      local r = rows[self.cache.file_sel]
-      if r and r.kind == "file" then
-        self.cache.hscroll = 0
-        schedule_entry_diff(self, r.entry)
-      end
-    end
+  if k == "down" or k == "up" then
+    preview_row(self, self.cache.file_sel + (k == "down" and 1 or -1))
     return true
   end
   if ch ~= "" and not ev.ctrl and not ev.alt and ch:byte(1) >= 0x20 and ch ~= "\x7f" then
@@ -1791,17 +1816,14 @@ local function handle_key(self, ev)
     return true
   end
   if ch == "/" then
-    local fw = self.cache.last_width or 0
-    if fw == 0 or fw >= MIN_SIDEBAR_FRAME_W then
-      self.state.show_sidebar = true
-      self.state.focus = "files"
-      self.cache.filter_mode = true
-      return true
-    end
-    return false
+    if not file_list_fits(self) then return false end
+    self.state.show_sidebar = true
+    self.state.focus = "files"
+    self.cache.filter_mode = true
+    return true
   end
   if k == "tab" then
-    local side_ok = sidebar_visible(self, self.cache.last_width or 0)
+    local side_ok = sidebar_visible(self)
     if side_ok then
       self.state.focus = (self.state.focus == "files") and "diff" or "files"
     else
@@ -1902,7 +1924,7 @@ local function handle_key(self, ev)
     return true
   end
 
-  local side_ok = sidebar_visible(self, self.cache.last_width or 0)
+  local side_ok = sidebar_visible(self)
   if self.state.focus == "files" and not side_ok then
     self.state.focus = "diff"
   end
@@ -1910,42 +1932,13 @@ local function handle_key(self, ev)
   if self.state.focus == "files" and side_ok then
     local rows = self.cache.tree_rows or {}
     if k == "down" or ch == "j" then
-      if #rows > 0 then
-        self.cache.file_sel = math.min(#rows, (self.cache.file_sel or 1) + 1)
-        ensure_file_visible(self)
-        local r = rows[self.cache.file_sel]
-        if r and r.kind == "file" then
-          self.cache.hscroll = 0
-          schedule_entry_diff(self, r.entry)
-        end
-      end
+      preview_row(self, self.cache.file_sel + 1)
       return true
     elseif k == "up" or ch == "k" then
-      if #rows > 0 then
-        self.cache.file_sel = math.max(1, (self.cache.file_sel or 1) - 1)
-        ensure_file_visible(self)
-        local r = rows[self.cache.file_sel]
-        if r and r.kind == "file" then
-          self.cache.hscroll = 0
-          schedule_entry_diff(self, r.entry)
-        end
-      end
+      preview_row(self, self.cache.file_sel - 1)
       return true
-    elseif ch == "g" then
-      if #rows > 0 then
-        self.cache.file_sel = 1
-        ensure_file_visible(self)
-        local r = rows[1]
-        if r and r.kind == "file" then schedule_entry_diff(self, r.entry) end
-      end
-      return true
-    elseif ch == "G" then
-      if #rows > 0 then
-        self.cache.file_sel = #rows
-        ensure_file_visible(self)
-        local r = rows[#rows]
-        if r and r.kind == "file" then schedule_entry_diff(self, r.entry) end
-      end
+    elseif ch == "g" or ch == "G" then
+      preview_row(self, ch == "g" and 1 or #rows)
       return true
     elseif k == "enter" or k == "space" then
       local r = current_tree_row(self)
@@ -2044,6 +2037,14 @@ local function handle_mouse(self, ev)
     and x >= (hit.diff_x_base or 0) + 1 and x <= (hit.diff_x_base or 0) + hit.diff_w
     and y >= (hit.diff_row0 or 3) and y <= (hit.diff_row0 or 3) + (hit.diff_h or 0) - 1
 
+  if kind == "move" and hit.stacked and in_side and ev.button ~= "right" and ev.button ~= "middle" then
+    local idx = self.cache.file_scroll + y - hit.side_row0
+    local row = self.cache.tree_rows[idx]
+    if not row or row.kind ~= "file" or idx == self.cache.file_sel then return false end
+    preview_row(self, idx)
+    return true
+  end
+
   if kind == "wheel" then
     local dy = tonumber(ev.dy)
     if not dy or dy == 0 then return false end
@@ -2051,7 +2052,11 @@ local function handle_mouse(self, ev)
     if in_side then
       local rows = self.cache.tree_rows or {}
       local max_scr = math.max(1, #rows - (hit.side_h or 1) + 1)
-      self.cache.file_scroll = math.max(1, math.min(max_scr, (self.cache.file_scroll or 1) + delta))
+      local old_scroll = self.cache.file_scroll
+      self.cache.file_scroll = math.max(1, math.min(max_scr, old_scroll + delta))
+      if hit.stacked and self.cache.file_scroll ~= old_scroll then
+        preview_row(self, self.cache.file_scroll + y - hit.side_row0)
+      end
       return true
     elseif in_diff or in_rail then
       local total = #(self.cache.view_rows or {})
@@ -2260,13 +2265,14 @@ rex.block_type{
     local fw, fh = frame.width, frame.height
     self.cache.last_width = fw
     self.cache.last_height = fh
-    local show_side = sidebar_visible(self, fw)
+    local show_side = sidebar_visible(self)
+    local stacked = show_side and narrow_frame(self)
     if not show_side and self.state.focus == "files" then
       self.state.focus = "diff"
       self.cache.filter_mode = false
     end
-    local sw = show_side and sidebar_width(fw) or 0
-    local right_w = show_side and math.max(1, fw - sw - 1) or fw
+    local sw = show_side and not stacked and sidebar_width(fw) or 0
+    local right_w = sw > 0 and fw - sw - 1 or fw
     self.cache.last_right_w = right_w
 
     local layout = effective_layout(self, right_w)
@@ -2278,7 +2284,7 @@ rex.block_type{
     local hdr, body = frame:cut_top(1)
     local foot
     body, foot = body:cut_bottom(1)
-    draw_header(self, hdr, p, layout)
+    draw_header(self, hdr, p, layout, stacked)
     draw_footer(self, foot, p)
 
     if self.cache.help then
@@ -2287,20 +2293,17 @@ rex.block_type{
       return
     end
 
-    local hit = { diff_x_base = show_side and (sw + 1) or 0, diff_row0 = 3 }
+    local hit = { stacked = stacked, diff_x_base = fw - right_w, diff_row0 = 3 }
     local right_pane = body
-    if show_side then
+    if stacked then
+      local files
+      files, right_pane = body:cut_top(stacked_list_height(self, body.height))
+      hit.diff_row0 = hit.diff_row0 + files.height
+      draw_file_list(self, files, p, hit)
+    elseif show_side then
       local left_pane, sep_and_right = body:cut_left(sw)
       local sep_pane
       sep_pane, right_pane = sep_and_right:cut_left(1)
-      local extra_top = 0
-      if self.cache.repo_data and self.cache.repo_data.truncated and left_pane.height >= 2 then
-        extra_top = extra_top + 1
-      end
-      if (self.cache.filter_mode or (self.cache.filter_query or "") ~= "") and left_pane.height - extra_top >= 2 then
-        extra_top = extra_top + 1
-      end
-      hit.side_row0 = 2 + extra_top
       draw_file_list(self, left_pane, p, hit)
       local border_st = (self.state.focus == "files") and p.border_active or p.border
       for y = 1, sep_pane.height do
