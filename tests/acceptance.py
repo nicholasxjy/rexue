@@ -1732,6 +1732,241 @@ end
         self.wait(lambda: not k_controllers())
         self.assertEqual(self.server_warn_errors(), [])
 
+    def test_agents_ui_and_interaction_regressions(self):
+        # Agents: compact list at w=22, wide-short down step=1, ? help, Esc closes help/detail/Agents(All), unrelated shell storm ignored.
+        pi_cli = self.make_fake_cli("pi", "import time\ntime.sleep(60)\n", "ui_reg_pi")
+        agy_cli = self.make_fake_cli("agy", "import time\ntime.sleep(60)\n", "ui_reg_agy")
+        _, b1 = self.open_agent_pane("ur1", pi_cli)
+        self.open_agent_pane("ur2", agy_cli)
+        board = self.invoke(action="agents_all", bid=self.bid)["created"]
+        abid = board["block_id"]
+        def capture():
+            return self.rex("capture", "-b", abid, "--trim", raw=True)
+        self.wait_agents(abid, lambda s: len(s["items"]) == 2)
+        # Compact list at w=22 (no crushed bee sprite).
+        self.agent_call(abid, "resize", {"columns": 22, "rows": 14})
+        cap22 = capture()
+        self.assertNotIn("▖▖", cap22)
+        # Wide-short compact list (112x3: board height 2 < CARD_ROWS 3) down moves by 1 row, not columns.
+        self.agent_call(abid, "resize", {"columns": 112, "rows": 3})
+        self.assertTrue(self.agent_call(abid, "select", {"index": 1})["ok"])
+        s0 = self.agent_call(abid, "snapshot")
+        self.assertEqual(s0["selected_id"], s0["items"][0]["block_id"])
+        self.rex("send-key", "-s", self.sid, "-b", abid, "down", raw=True)
+        self.wait(lambda: self.agent_call(abid, "snapshot")["selected_id"] == s0["items"][1]["block_id"])
+        # Unrelated non-agent shell title changes do NOT fire events on the Agents board.
+        before_ev = self.agent_call(abid, "snapshot")["stats"]["events"]
+        self.rex("send", "--submit", "-b", self.bid, "printf '\\033]0;noise-1\\033\\\\\\033]0;noise-2\\033\\\\'", raw=True)
+        time.sleep(0.3)
+        after_ev = self.agent_call(abid, "snapshot")["stats"]["events"]
+        self.assertEqual(after_ev, before_ev)
+        # ? toggles help, Esc closes help -> detail -> floating Agents (All).
+        self.agent_call(abid, "resize", {"columns": 80, "rows": 20})
+        self.rex("send", "-s", self.sid, "-b", abid, "?", raw=True)
+        self.wait(lambda: "Agents — Shortcuts" in capture())
+        self.rex("send-key", "-s", self.sid, "-b", abid, "escape", raw=True)
+        self.wait(lambda: "Agents — Shortcuts" not in capture())
+        self.rex("send-key", "-s", self.sid, "-b", abid, "d", raw=True)
+        self.wait(lambda: self.agent_call(abid, "snapshot")["detail_open"] is True)
+        self.rex("send-key", "-s", self.sid, "-b", abid, "escape", raw=True)
+        self.wait(lambda: self.agent_call(abid, "snapshot")["detail_open"] is False)
+        self.rex("send-key", "-s", self.sid, "-b", abid, "escape", raw=True)
+        self.wait(lambda: all(b["block_id"] != abid for b in self.agents_session_blocks()))
+        self.assertTrue(b1)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_kitty_anim_esc_label_and_cache_gc(self):
+        self.install_test_bees()
+
+        # Item 6: working animation advances seq and Kitty screen toggles ●/• working.
+        pi_status = self.osc7501("working", app="pi", msg="Building")
+        pi_body = f"import time\nprint('{pi_status}', flush=True)\ntime.sleep(60)\n"
+        pi_wid, pi_bid = self.open_agent_pane("work-tab", self.make_fake_cli("pi", pi_body, "k_reg_pi"))
+
+        def wait_screen(bid, predicate, timeout=8):
+            screen = ""
+            def check():
+                nonlocal screen
+                screen = self.rex("capture", "-s", self.sid, "-b", bid, "--trim", raw=True)
+                return predicate(screen)
+            try:
+                self.wait(check, timeout=timeout)
+            except AssertionError as err:
+                self.fail(f"{err}\nLast screen:\n{screen}")
+            return screen
+
+        def block_map():
+            return {b["block_id"]: b for w in self.snapshot()["windows"]
+                    for layer in w["layers"] for b in layer["blocks"]}
+
+        sess_panel = self.invoke(action="agents_session", bid=self.bid)["created"]
+        spbid = sess_panel["block_id"]
+        wait_screen(spbid, lambda s: "work-tab" in s and "Building" in s)
+        s_ctrl, = self.agents_controllers()
+        seen_marks = set()
+        seen_seqs = set()
+        def collect_anim():
+            scr = self.rex("capture", "-s", self.sid, "-b", spbid, "--trim", raw=True)
+            for mark in ("● working", "• working"):
+                if mark in scr:
+                    seen_marks.add(mark)
+            seen_seqs.add(self.agent_call(s_ctrl, "image_frame")["seq"])
+            return len(seen_marks) == 2 and len(seen_seqs) >= 2
+        self.wait(collect_anim, timeout=8)
+
+        # Item 8: renaming another tab updates seq and Kitty host screen without calling refresh RPC.
+        # Stop the working agent so animation ticks do not mask whether rename bumped seq.
+        self.rex("api", "call", "session.close_window", json.dumps({"session_id": self.sid, "window_id": pi_wid}), raw=True)
+        agy_status = self.osc7501("idle", app="antigravity", msg="Waiting")
+        agy_body = f"import time\nprint('{agy_status}', flush=True)\ntime.sleep(60)\n"
+        agy_wid, agy_bid = self.open_agent_pane("first-label", self.make_fake_cli("agy", agy_body, "k_reg_agy"))
+        wait_screen(spbid, lambda s: "first-label" in s and "Waiting" in s)
+        self.wait(lambda: not self.agent_call(s_ctrl, "snapshot")["animating"])
+        seq_before = self.agent_call(s_ctrl, "image_frame")["seq"]
+        self.rex("window", "rename", agy_wid, "second-label", raw=True)
+        self.wait(lambda: any(it["block_id"] == agy_bid and it["window_label"] == "second-label"
+                              for it in self.agent_call(s_ctrl, "snapshot")["items"]))
+        self.wait(lambda: self.agent_call(s_ctrl, "image_frame")["seq"] > seq_before)
+        wait_screen(spbid, lambda s: "second-label" in s)
+
+        # Item 7: Kitty Agents (All) Esc closes help -> detail -> host + detached controller (no respawn).
+        all_panel = self.invoke(action="agents_all", bid=self.bid)["created"]
+        abid = all_panel["block_id"]
+        wait_screen(abid, lambda s: "second-label" in s and "Waiting" in s)
+        all_ctrls_before = set(self.agents_controllers())
+        self.assertEqual(len(all_ctrls_before), 2)
+        all_ctrl, = all_ctrls_before - {s_ctrl}
+
+        self.rex("send", "-s", self.sid, "-b", abid, "?", raw=True)
+        wait_screen(abid, lambda s: "Agents — Shortcuts" in s)
+        self.rex("send-key", "-s", self.sid, "-b", abid, "escape", raw=True)
+        wait_screen(abid, lambda s: "Agents — Shortcuts" not in s and "Waiting" in s)
+        self.assertIn(abid, block_map())
+        self.assertIn(all_ctrl, self.agents_controllers())
+
+        self.rex("send-key", "-s", self.sid, "-b", abid, "d", raw=True)
+        self.wait(lambda: self.agent_call(all_ctrl, "snapshot")["detail_open"] is True)
+        self.rex("send-key", "-s", self.sid, "-b", abid, "escape", raw=True)
+        self.wait(lambda: self.agent_call(all_ctrl, "snapshot")["detail_open"] is False)
+        self.assertIn(abid, block_map())
+        self.assertIn(all_ctrl, self.agents_controllers())
+
+        self.rex("send-key", "-s", self.sid, "-b", abid, "escape", raw=True)
+        self.wait(lambda: abid not in block_map() and all_ctrl not in self.agents_controllers())
+        time.sleep(0.3)
+        self.assertEqual(set(self.agents_controllers()), {s_ctrl})
+
+        # Item 9: closing 6 terminal panes prunes shared_proc_cache instead of leaking closed IDs.
+        extra_wids = []
+        for i in range(6):
+            tab = self.rex("window", "new", f"gc-{i}", "-s", self.sid, "-c", self.main,
+                           "--shell=none", "--", "/bin/sleep", "60")
+            extra_wids.append(tab["window_id"])
+        snap_high = self.agent_call(s_ctrl, "refresh")
+        self.assertGreaterEqual(snap_high["stats"]["cache_sizes"]["proc"], 7)
+        for wid in extra_wids:
+            self.rex("api", "call", "session.close_window", json.dumps({"session_id": self.sid, "window_id": wid}), raw=True)
+        time.sleep(0.25)
+        snap_low = self.agent_call(s_ctrl, "refresh")
+        self.assertLessEqual(snap_low["stats"]["cache_sizes"]["proc"], 2)
+
+        self.rex("send-key", "-s", self.sid, "-b", spbid, "q", raw=True)
+        self.wait(lambda: spbid not in block_map() and not self.agents_controllers())
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_kitty_rename_fixed_age(self):
+        # Pin format_age in the private test copy before server start so age ticks cannot mask missing fingerprint fields.
+        self.install_test_bees()
+        agents_copy = self.home / "rexue_agents.lua"
+        orig = agents_copy.read_text()
+        target_sig = "local function format_age(now_sec, ts_sec)\n  if not ts_sec then return \"\" end"
+        self.assertIn(target_sig, orig)
+        agents_copy.write_text(orig.replace(target_sig, "local function format_age(now_sec, ts_sec)\n  if true then return \"1h\" end", 1))
+        self.stop()
+        sock = self.home / "test.sock"
+        if sock.exists():
+            sock.unlink()
+        self.server = subprocess.Popen([
+            "rex", "server", "run", "--listen", self.endpoint, "--restore=false",
+            "--config", self.home / self.config, "--state-dir", self.home / "state", *self.server_args,
+        ], env=self.env, stdout=self.log, stderr=self.log)
+        self.wait(lambda: sock.exists())
+        self.assertEqual(self.rex("whoami")["pid"], self.server.pid)
+        self.sid = self.rex("new", "fixture", "-c", self.main)["session_id"]
+        self.bid = self.focus()[1]
+        self.ready(self.bid, self.main)
+        self.wait_for_plugin("rexue.agents.view")
+
+        agy_status = self.osc7501("idle", app="antigravity", msg="Waiting")
+        agy_body = f"import time\nprint('{agy_status}', flush=True)\ntime.sleep(60)\n"
+        agy_wid, agy_bid = self.open_agent_pane("first-label", self.make_fake_cli("agy", agy_body, "k_fix_age"))
+
+        def wait_screen(bid, predicate, timeout=8):
+            screen = ""
+            def check():
+                nonlocal screen
+                screen = self.rex("capture", "-s", self.sid, "-b", bid, "--trim", raw=True)
+                return predicate(screen)
+            try:
+                self.wait(check, timeout=timeout)
+            except AssertionError as err:
+                self.fail(f"{err}\nLast screen:\n{screen}")
+            return screen
+
+        def block_map():
+            return {b["block_id"]: b for w in self.snapshot()["windows"]
+                    for layer in w["layers"] for b in layer["blocks"]}
+
+        sess_panel = self.invoke(action="agents_session", bid=self.bid)["created"]
+        spbid = sess_panel["block_id"]
+        wait_screen(spbid, lambda s: "first-label" in s and "Waiting" in s)
+        ctrl, = self.agents_controllers()
+        snap0 = self.agent_call(ctrl, "snapshot")
+        self.assertFalse(snap0["animating"])
+        item0 = next(it for it in snap0["items"] if it["block_id"] == agy_bid)
+        self.assertEqual(item0["age"], "1h")
+        seq_before = self.agent_call(ctrl, "image_frame")["seq"]
+
+        self.rex("window", "rename", agy_wid, "second-label", raw=True)
+        self.wait(lambda: any(it["block_id"] == agy_bid and it["window_label"] == "second-label" and it["age"] == "1h"
+                              for it in self.agent_call(ctrl, "snapshot")["items"]))
+        self.wait(lambda: self.agent_call(ctrl, "image_frame")["seq"] > seq_before)
+        wait_screen(spbid, lambda s: "second-label" in s)
+        self.rex("send-key", "-s", self.sid, "-b", spbid, "q", raw=True)
+        self.wait(lambda: spbid not in block_map() and not self.agents_controllers())
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_kitty_idle_skips_vt_format(self):
+        # Instrument the private copy of rexue_agents_kitty.lua to count image_frame vs format(vt) calls while idle.
+        self.install_test_bees()
+        counts_file = self.home / "kitty_rpc_counts.txt"
+        kitty_copy = self.home / "rexue_agents_kitty.lua"
+        src = kitty_copy.read_text()
+        log_fn = f'local function _cnt(ch) local f = io.open({json.dumps(str(counts_file))}, "a") if f then f:write(ch) f:close() end end\n'
+        i_target = 'local frame = controller_method("image_frame")'
+        f_target = 'local fmt = controller_method("format", { format = "vt" })'
+        self.assertIn(i_target, src)
+        self.assertIn(f_target, src)
+        src = log_fn + src.replace(i_target, '_cnt("i") ' + i_target, 1).replace(f_target, '_cnt("f") ' + f_target, 1)
+        kitty_copy.write_text(src)
+
+        panel = self.invoke(action="agents_session", bid=self.bid)["created"]
+        spbid = panel["block_id"]
+        self.wait(lambda: "No running agents in this session" in self.rex("capture", "-s", self.sid, "-b", spbid, "--trim", raw=True))
+        time.sleep(1.5)
+        counts_file.write_text("")
+        time.sleep(3.2)
+        sample = counts_file.read_text()
+        i_count = sample.count("i")
+        f_count = sample.count("f")
+        print(f"\n[perf] kitty_idle_3.2s image_frame={i_count} format_vt={f_count}")
+        self.assertGreaterEqual(i_count, 6, sample)
+        self.assertEqual(f_count, 0, sample)
+
+        self.rex("send-key", "-s", self.sid, "-b", spbid, "q", raw=True)
+        self.wait(lambda: not self.agents_controllers())
+        self.assertEqual(self.server_warn_errors(), [])
+
 
 class RexueNotes(RexueBase):
     # Exercise the installed action itself, with no simulated picker or client.
@@ -2030,7 +2265,8 @@ class RexueNotes(RexueBase):
         self.enter_text("Existing")
         self.keys("ctrl+n")
         self.enter_text("Pending")
-        self.click_header("←")
+        # Wide edit header right button ("Preview") saves and opens Page 2; left button ("← Notes") returns to Page 1.
+        self.click_header(" Preview")
         self.assertEqual(self.info()["mode"], "preview")
         self.click_header("←")
         self.assertEqual(self.info()["mode"], "list")
@@ -2456,8 +2692,16 @@ class RexueNotes(RexueBase):
             self.assertEqual(self.info()["mode"], "preview")
             self.click_header("Edit")
             self.assertEqual(self.info()["mode"], "edit", f"Edit click failed at {cols}x{rows}")
-            self.click_header("←")
-            self.assertEqual(self.info()["mode"], "preview", f"Back-from-edit click failed at {cols}x{rows}")
+            if cols >= 54:
+                self.click_header("← Notes")
+                self.assertEqual(self.info()["mode"], "list", f"Back-to-list from edit failed at {cols}x{rows}")
+                self.keys("enter", "e")
+                self.assertEqual(self.info()["mode"], "edit")
+                self.click_header(" Preview")
+                self.assertEqual(self.info()["mode"], "preview", f"Preview click from edit failed at {cols}x{rows}")
+            else:
+                self.click_header("←")
+                self.assertEqual(self.info()["mode"], "preview", f"Back-from-edit click failed at {cols}x{rows}")
             self.click_header("Del")
             self.assertTrue(self.info()["confirm_delete"], f"Del click failed at {cols}x{rows}")
             cancel_row = len(self.screen().splitlines()) - 1
@@ -2476,6 +2720,118 @@ class RexueNotes(RexueBase):
                 self.assertLessEqual(self._cell_width(line), cols, f"HELP overflow at {cols}x{rows}: {line!r}")
             self.keys("escape")
             self.assertFalse(self.info()["help"])
+
+    def test_notes_ui_and_editing_regressions(self):
+        self.resize(80, 20)
+        self.wait(lambda: self.info()["last_width"] == 80)
+        self.keys("n")
+        # CJK typing coalesces into a single undo snapshot.
+        self.enter_text("你")
+        self.enter_text("好")
+        self.enter_text("，")
+        self.enter_text("世")
+        self.enter_text("界")
+        # Ctrl+W stops at CJK punctuation '，' instead of deleting the whole sentence.
+        self.keys("ctrl+w")
+        self.assertEqual(self.info()["cursor"], len("你好，".encode("utf-8")))
+        self.keys("ctrl+z")
+        self.assertEqual(self.info()["cursor"], len("你好，世界".encode("utf-8")))
+        self.keys("ctrl+z")
+        self.assertEqual(self.info()["cursor"], 0)
+        # Multi-line note + edit-mode wheel scrolls viewport without moving cursor.
+        self.enter_text("\n".join(f"line {i}" for i in range(1, 40)))
+        end_cursor = self.info()["cursor"]
+        self.rex("api", "call", "block.event", json.dumps({
+            "session_id": self.sid, "block_id": self.pane,
+            "event": {"type": "mouse", "payload": {"kind": "wheel", "dy": -3, "x": 10, "y": 5}},
+        }), raw=True)
+        self.assertEqual(self.info()["cursor"], end_cursor)
+        # Delete-confirm footer at w=34 keeps "y Delete" intact without collision.
+        self.keys("ctrl+s", "escape")
+        self.assertEqual(self.info()["mode"], "preview")
+        self.resize(34, 12)
+        self.wait(lambda: self.info()["last_width"] == 34)
+        self.keys("d")
+        footer = self.screen().splitlines()[-1]
+        self.assertIn("y Delete", footer)
+        self.assertIn("Esc Cancel", footer)
+        self.keys("escape")
+        # Paste works in filter mode (send paste event without trailing submit enter closing filter).
+        self.keys("escape", "/")
+        self.assertTrue(self.info()["filter_mode"])
+        self.rex("api", "call", "block.event", json.dumps({
+            "session_id": self.sid, "block_id": self.pane,
+            "event": {"type": "paste", "payload": {"text": "line 1\n"}},
+        }), raw=True)
+        self.assertEqual(self.info()["filter_query"], "line 1 ")
+
+    def test_refresh_bypasses_stat_cache_same_size_and_mtime_ns(self):
+        self.resize(80, 20)
+        self.wait(lambda: self.info()["last_width"] == 80)
+        self.keys("n")
+        self.enter_text("old")
+        self.keys("ctrl+s", "escape", "escape")
+        self.assertEqual(self.info()["mode"], "list")
+        self.keys("r")
+        note_files = list(self.notes.glob("note-*.md"))
+        self.assertEqual(len(note_files), 1)
+        fp = note_files[0]
+        st = fp.stat()
+        fp.write_text("new")
+        os.utime(fp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        # Press r twice in list mode; forced refresh must bypass (mtime, size) cache.
+        self.keys("r", "r", "enter")
+        self.assertEqual(self.info()["mode"], "preview")
+        self.assertIn("new", self.screen())
+        self.assertNotIn("old", self.screen())
+        # Editing and saving against the refreshed baseline succeeds without conflict.
+        self.keys("e")
+        self.enter_text("!")
+        self.keys("ctrl+s")
+        self.assertFalse(self.info().get("error"))
+        self.assertEqual(fp.read_text(), "new!")
+        # Dirty-draft conflict protection remains intact when reopening Notes triggers refresh.
+        self.enter_text("local")
+        fp.write_text("ext!")
+        self.rex("do", "rexue_notes", "--origin", "palette", "-s", self.sid, "-b", self.bid,
+                 failure="Note changed on disk")
+        self.assertTrue(self.info().get("error"))
+        self.assertTrue(self.info()["dirty"])
+        self.assertIn("new!local", self.screen())
+        self.assertEqual(fp.read_text(), "ext!")
+
+    def test_wheel_scroll_and_vertical_key_unpin(self):
+        self.resize(80, 12)
+        self.wait(lambda: self.info()["last_width"] == 80 and self.info()["last_height"] == 12)
+        self.keys("n")
+        body = "\n".join(f"line-{i:02d}" for i in range(1, 40))
+        self.rex("api", "call", "block.event", json.dumps({
+            "session_id": self.sid, "block_id": self.pane,
+            "event": {"type": "paste", "payload": {"text": body}},
+        }), raw=True)
+        end_cursor = self.info()["cursor"]
+        self.assertIn("line-39", self.screen())
+        # Real SGR wheel-up sequence scrolls viewport up without moving cursor.
+        self.rex("send", "-s", self.sid, "-b", self.pane, "\x1b[<64;10;5M", raw=True)
+        self.wait(lambda: "line-39" not in self.screen())
+        self.assertEqual(self.info()["cursor"], end_cursor)
+        # Pressing Up unpins viewport so line-38 becomes visible with cursor.
+        self.keys("up")
+        self.wait(lambda: "line-38" in self.screen())
+        self.assertLess(self.info()["cursor"], end_cursor)
+        # Wheel up then Down also unpins viewport back to cursor.
+        self.rex("send", "-s", self.sid, "-b", self.pane, "\x1b[<64;10;5M", raw=True)
+        self.wait(lambda: "line-38" not in self.screen())
+        self.keys("down")
+        self.wait(lambda: "line-39" in self.screen())
+        # Wheel up then PageUp unpins and scrolls upward with cursor.
+        self.rex("send", "-s", self.sid, "-b", self.pane, "\x1b[<64;10;5M", raw=True)
+        self.keys("pageup")
+        self.wait(lambda: "line-29" in self.screen() or "line-28" in self.screen())
+        # Wheel down then PageDown unpins and brings viewport back to bottom.
+        self.rex("send", "-s", self.sid, "-b", self.pane, "\x1b[<65;10;5M", raw=True)
+        self.keys("pagedown")
+        self.wait(lambda: "line-39" in self.screen())
 
 
 class RexueDiff(RexueBase):
@@ -2969,12 +3325,15 @@ class RexueDiff(RexueBase):
         self.send_keys(bid, "]")
         self.wait_capture(bid, lambda s: "2 / 2" in s)
         self.assertEqual(self.diff_info(bid)["diff_cursor"], 3)
-        self.send_keys(bid, "c", "[")
-        self.wait_capture(bid, lambda s: "1 / 2" in s)
+        # c cycles auto -> dark -> light -> auto.
+        self.send_keys(bid, "c", "c")
+        self.wait_capture(bid, lambda s: "Theme: light" in s)
         light = self.capture(bid, fmt="vt")
         self.assertIn("48;2;253;227;227", light)
         self.assertIn("48;2;220;242;230", light)
         self.send_keys(bid, "c", "[")
+        self.wait_capture(bid, lambda s: "1 / 2" in s)
+        self.send_keys(bid, "c", "]")
         self.wait_capture(bid, lambda s: "2 / 2" in s)
         dark = self.capture(bid, fmt="vt")
         self.assertIn("48;2;63;33;39", dark)
@@ -3842,6 +4201,98 @@ class RexueDiff(RexueBase):
         log_text = self.log.read()
         self.assertNotIn("ignored unknown fields", log_text)
         self.assertNotIn("n must be a number", log_text)
+
+    def test_ui_and_interaction_regressions(self):
+        # 1. Diff: auto-collapsed b toggle, footer nav key, ctrl modifier guard, filter backspace, help scroll, empty line hscroll.
+        (self.main / "alpha.lua").write_text("local a = 1\n\nreturn a\n")
+        (self.main / "beta.lua").write_text("local b = 1\nreturn b\n")
+        self.git("add", ".")
+        self.commit(self.main, "ui-reg")
+        (self.main / "alpha.lua").write_text("local a = 2\n\nreturn a\n")
+        (self.main / "beta.lua").write_text("local b = 2\nreturn b\n")
+        bid = self.open_diff()["block_ids"][0]
+        self.wait_info(bid, lambda d: d.get("file_count") == 2, size=(90, 24))
+        # Auto-collapsed band (80-103): footer says "b files", not "Tab files".
+        cap90 = self.capture(bid)
+        self.assertIn("b files", cap90.splitlines()[-1])
+        self.assertNotIn("Tab files", cap90.splitlines()[-1])
+        # Toggling b open and closed in 80-103 visually collapses at 90 and restores sidebar at 120.
+        self.send_keys(bid, "b")
+        self.wait_capture(bid, lambda s: "Tab files" in s.splitlines()[-1])
+        self.send_keys(bid, "b")
+        self.wait_capture(bid, lambda s: "b files" in s.splitlines()[-1])
+        self.diff_resize(bid, 120, 24)
+        self.wait_capture(bid, lambda s: "Tab files" in s.splitlines()[-1])
+        # Ctrl+C must NOT trigger bare 'c' theme cycle.
+        self.rex("send-key", "-s", self.sid, "-b", bid, "ctrl+c", raw=True)
+        time.sleep(0.05)
+        self.assertNotIn("Theme:", self.capture(bid))
+        # Empty line must NOT display '◂' when horizontally scrolled.
+        self.select_file(bid, "alpha.lua")
+        self.wait_capture(bid, lambda s: "local a = 2" in s)
+        self.send_keys(bid, "shift+l")
+        self.wait_info(bid, lambda d: d.get("hscroll") == 16, render=False)
+        hs_lines = self.capture(bid).splitlines()
+        self.assertFalse(any(ln.rstrip().endswith("◂") for ln in hs_lines[2:-1]))
+        self.send_keys(bid, "0")
+        # Filter narrows preview to beta.lua; backspace restores full tree while keeping beta.lua selected.
+        self.send_keys(bid, "/")
+        self.rex("send", "-s", self.sid, "-b", bid, "beta", raw=True)
+        self.wait_info(bid, lambda d: d.get("selected_path") == "beta.lua" and d.get("tree_row_count") == 2, render=False)
+        self.send_keys(bid, "backspace", "backspace", "backspace", "backspace")
+        self.wait_info(bid, lambda d: d.get("tree_row_count") == 3 and d.get("selected_path") == "beta.lua", render=False)
+        self.wait_capture(bid, lambda s: "alpha.lua" in s and "local b = 2" in s)
+        self.send_keys(bid, "esc")
+        # Help overlay scrolls on short pane.
+        self.diff_resize(bid, 90, 12)
+        self.send_keys(bid, "shift+/")
+        self.wait_capture(bid, lambda s: "Keyboard Shortcuts" in s and "1-" in s)
+        self.send_keys(bid, "j", "j", "j", "j", "j", "j", "j", "j", "j", "j", "j", "j")
+        self.wait_capture(bid, lambda s: "Toggle help" in s)
+        self.send_keys(bid, "esc")
+
+    def test_unified_exact_width_and_filtered_band_toggle(self):
+        # Item 4: at 90x14 with gw=3 and rail, 76*'A'+'YZ' (78 cols) fits exactly; 77*'A'+'YZ' overflows with ▸.
+        lines = [f"pad line {i}" for i in range(1, 100)]
+        exact = "A" * 76 + "YZ"
+        over1 = "A" * 77 + "YZ"
+        (self.main / "alpha.lua").write_text("\n".join(lines + [exact + "x", over1 + "x"]) + "\n")
+        (self.main / "beta.lua").write_text("local b = 1\n")
+        self.git("add", ".")
+        self.commit(self.main, "width-band")
+        (self.main / "alpha.lua").write_text("\n".join(lines + [exact, over1]) + "\n")
+        (self.main / "beta.lua").write_text("local b = 2\n")
+        bid = self.open_diff()["block_ids"][0]
+        self.wait_info(bid, lambda d: d.get("file_count") == 2, size=(90, 14))
+        self.select_file(bid, "alpha.lua")
+        self.wait_capture(bid, lambda s: "│100" in s)
+        scr = self.capture(bid).splitlines()
+        row_exact = next(ln for ln in scr if "│100" in ln and "+ " in ln)
+        row_over1 = next(ln for ln in scr if "│101" in ln and "+ " in ln)
+        self.assertIn("YZ", row_exact, row_exact)
+        self.assertNotIn("▸", row_exact, row_exact)
+        self.assertIn("▸", row_over1, row_over1)
+        # Compact narrow layout (w=70) still renders cleanly without prefix breakage.
+        self.diff_resize(bid, 70, 14)
+        self.wait_capture(bid, lambda s: "YZ" in s or "▸" in s)
+        self.diff_resize(bid, 90, 24)
+        self.wait_capture(bid, lambda s: "b files" in s.splitlines()[-1])
+
+        # Item 5: non-empty filter must NOT prevent 'b' from collapsing/reopening sidebar in 80-103 band.
+        self.send_keys(bid, "/")
+        self.rex("send", "-s", self.sid, "-b", bid, "alp", raw=True)
+        self.wait_capture(bid, lambda s: "alpha.lua" in s and "beta.lua" not in s)
+        self.send_keys(bid, "enter")
+        self.wait_capture(bid, lambda s: "Tab files" in s.splitlines()[-1])
+        self.send_keys(bid, "b")
+        self.wait_capture(bid, lambda s: "b files" in s.splitlines()[-1])
+        self.send_keys(bid, "b")
+        self.wait_capture(bid, lambda s: "Tab files" in s.splitlines()[-1] and "alpha.lua" in s and "beta.lua" not in s)
+        self.send_keys(bid, "b")
+        self.wait_capture(bid, lambda s: "b files" in s.splitlines()[-1])
+        # Resizing wide restores sidebar automatically with filter preserved.
+        self.diff_resize(bid, 120, 24)
+        self.wait_capture(bid, lambda s: "Tab files" in s.splitlines()[-1] and "alpha.lua" in s and "beta.lua" not in s)
 
 
 if __name__ == "__main__":

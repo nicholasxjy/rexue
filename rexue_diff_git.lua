@@ -21,12 +21,14 @@ local BINARY_SNIFF_BYTES = 8000
 local NO_EOF_TEXT = "⊘ No newline at end of file"
 
 local DEFAULT_EXEC = nil
+local DEFAULT_EXEC_START = nil
 local DEFAULT_FS = nil
 local DEFAULT_TIME_LEFT = nil
 
 function M.configure(opts)
   opts = opts or {}
   if opts.exec ~= nil then DEFAULT_EXEC = opts.exec end
+  if opts.exec_start ~= nil then DEFAULT_EXEC_START = opts.exec_start end
   if opts.fs ~= nil then DEFAULT_FS = opts.fs end
   if opts.time_left ~= nil then DEFAULT_TIME_LEFT = opts.time_left end
 end
@@ -36,6 +38,16 @@ local function get_exec(opts)
   if DEFAULT_EXEC then return DEFAULT_EXEC end
   if type(rex) == "table" and type(rex.exec) == "function" then
     return rex.exec
+  end
+  return nil
+end
+
+local function get_exec_start(opts)
+  if opts and opts.exec_start then return opts.exec_start end
+  if opts and opts.exec then return nil end
+  if DEFAULT_EXEC_START then return DEFAULT_EXEC_START end
+  if not DEFAULT_EXEC and type(rex) == "table" and type(rex.exec) == "table" and type(rex.exec.start) == "function" then
+    return rex.exec.start
   end
   return nil
 end
@@ -81,20 +93,56 @@ local function git_argv(repo, ...)
   return args
 end
 
+local function git_run_args(repo, subargs)
+  local args = { "git", "--no-pager", "--literal-pathspecs", "-c", "core.quotepath=false", "-C", repo }
+  for i = 1, #subargs do
+    args[#args + 1] = subargs[i]
+  end
+  return args
+end
+
 local function run_git(repo, subargs, opts)
   local exec_fn = get_exec(opts)
   if not exec_fn then
     return nil, "No exec function available"
   end
-  local args = { "git", "--no-pager", "--literal-pathspecs", "-c", "core.quotepath=false", "-C", repo }
-  for i = 1, #subargs do
-    args[#args + 1] = subargs[i]
-  end
+  local args = git_run_args(repo, subargs)
   local res, err = exec_fn(args, { timeout = (opts and opts.timeout) or 15 })
   if not res then
     return nil, err or "Failed to execute git"
   end
   return res
+end
+
+local function run_git_batch(repo, cmds, opts)
+  local exec_start = get_exec_start(opts)
+  local timeout = (opts and opts.timeout) or 15
+  if exec_start and #cmds > 1 then
+    local jobs = {}
+    for i = 1, #cmds do
+      local job, err = exec_start(git_run_args(repo, cmds[i]), { timeout = timeout })
+      if not job then
+        -- Wait already-launched jobs before returning error so none leak.
+        for j = 1, i - 1 do pcall(function() jobs[j]:wait() end) end
+        return nil, err or "Failed to execute git"
+      end
+      jobs[i] = job
+    end
+    local results = {}
+    for i = 1, #jobs do
+      local res, err = jobs[i]:wait()
+      if not res then return nil, err or "Failed to wait for git" end
+      results[i] = res
+    end
+    return results
+  end
+  local results = {}
+  for i = 1, #cmds do
+    local res, err = run_git(repo, cmds[i], opts)
+    if not res then return nil, err end
+    results[i] = res
+  end
+  return results
 end
 
 --------------------------------------------------------------------------------
@@ -327,15 +375,22 @@ function M.slice_spans(spans, start_col, max_cols, width_fn)
   local col = 0
   local used = 0
   local out = {}
+  local cur_hl = nil
+  local buf = {}
+
+  local function flush_buf()
+    if #buf == 0 then return end
+    out[#out + 1] = { text = table.concat(buf), hl = cur_hl }
+    buf = {}
+  end
 
   local function push(text, hl)
     if text == "" then return end
-    local prev = out[#out]
-    if prev and prev.hl == hl then
-      prev.text = prev.text .. text
-    else
-      out[#out + 1] = { text = text, hl = hl }
+    if cur_hl ~= hl then
+      flush_buf()
+      cur_hl = hl
     end
+    buf[#buf + 1] = text
   end
 
   for si = 1, #spans do
@@ -345,34 +400,65 @@ function M.slice_spans(spans, start_col, max_cols, width_fn)
     local hl = sp.hl and true or false
     local i = 1
     local len = #text
+    local run_start = nil
     while i <= len do
-      local cp, ni = utf8_next(text, i)
-      local ch = text:sub(i, ni - 1)
-      local w = char_width(ch, cp, width_fn)
-      local next_col = col + w
-      if w == 0 then
-        if col > start_col and col <= end_col then
-          push(ch, hl)
+      local b = text:byte(i)
+      if b < 0x80 then
+        local w = (b < 0x20 or b == 0x7F) and 0 or 1
+        local next_col = col + w
+        if w == 0 then
+          if col > start_col and col <= end_col then
+            if not run_start then run_start = i end
+          elseif run_start then
+            push(text:sub(run_start, i - 1), hl)
+            run_start = nil
+          end
+        elseif next_col > start_col and next_col <= end_col then
+          if not run_start then run_start = i end
+          used = used + 1
+        elseif run_start then
+          push(text:sub(run_start, i - 1), hl)
+          run_start = nil
         end
-      elseif next_col <= start_col then
-        -- skip
-      elseif col < start_col and next_col > start_col then
-        local vis = next_col - start_col
-        if vis > max_cols then vis = max_cols end
-        push(string.rep(" ", vis), hl)
-        used = used + vis
-      elseif next_col <= end_col then
-        push(ch, hl)
-        used = used + w
+        col = next_col
+        i = i + 1
       else
-        col = end_col
-        break
+        if run_start then
+          push(text:sub(run_start, i - 1), hl)
+          run_start = nil
+        end
+        local cp, ni = utf8_next(text, i)
+        local ch = text:sub(i, ni - 1)
+        local w = char_width(ch, cp, width_fn)
+        local next_col = col + w
+        if w == 0 then
+          if col > start_col and col <= end_col then
+            push(ch, hl)
+          end
+        elseif next_col <= start_col then
+          -- skip
+        elseif col < start_col and next_col > start_col then
+          local vis = next_col - start_col
+          if vis > max_cols then vis = max_cols end
+          push(string.rep(" ", vis), hl)
+          used = used + vis
+        elseif next_col <= end_col then
+          push(ch, hl)
+          used = used + w
+        else
+          col = end_col
+          break
+        end
+        col = next_col
+        i = ni
       end
-      col = next_col
       if col >= end_col then break end
-      i = ni
+    end
+    if run_start then
+      push(text:sub(run_start, i - 1), hl)
     end
   end
+  flush_buf()
 
   return out, used
 end
@@ -430,10 +516,25 @@ local function append_span(list, text, hl)
   if text == "" then return end
   local prev = list[#list]
   if prev and prev.hl == hl then
-    prev.text = prev.text .. text
+    if prev._buf then
+      prev._buf[#prev._buf + 1] = text
+    else
+      prev._buf = { prev.text, text }
+    end
   else
     list[#list + 1] = { text = text, hl = hl }
   end
+end
+
+local function finalize_spans(list)
+  for i = 1, #list do
+    local sp = list[i]
+    if sp._buf then
+      sp.text = table.concat(sp._buf)
+      sp._buf = nil
+    end
+  end
+  return list
 end
 
 local function concat_range(toks, lo, hi)
@@ -490,7 +591,7 @@ function M.compute_word_diff(old_line, new_line, opts)
     append_span(ns, prefix, false)
     append_span(ns, concat_range(b, b_lo, b_hi), true)
     append_span(ns, suffix, false)
-    return os, ns, false
+    return finalize_spans(os), finalize_spans(ns), false
   end
 
   -- Guard DP matrix size (prevent watchdog breach on pathological lines)
@@ -502,7 +603,7 @@ function M.compute_word_diff(old_line, new_line, opts)
     append_span(ns, prefix, false)
     append_span(ns, concat_range(b, b_lo, b_hi), true)
     append_span(ns, suffix, false)
-    return os, ns, true
+    return finalize_spans(os), finalize_spans(ns), true
   end
 
   -- Flat 1D DP table for LCS length
@@ -554,7 +655,7 @@ function M.compute_word_diff(old_line, new_line, opts)
   end
   append_span(ns, suffix, false)
 
-  return os, ns, false
+  return finalize_spans(os), finalize_spans(ns), false
 end
 
 --------------------------------------------------------------------------------
@@ -1029,59 +1130,66 @@ function M.load_repo(repo, scope, opts)
   local empty_tree = nil
 
   if scope == "grouped" then
-    local staged_ns_res, staged_ns_err = run_git(repo, {
-      "diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color",
-      "--find-renames", "--ignore-submodules=dirty", "--numstat", "-z", "--",
-    }, opts)
-    if not staged_ns_res then return nil, staged_ns_err end
-    if not staged_ns_res.ok then
-      return nil, (staged_ns_res.stderr and staged_ns_res.stderr ~= "") and staged_ns_res.stderr or "Git staged numstat failed"
-    end
-    local unstaged_ns_res, unstaged_ns_err = run_git(repo, {
-      "diff", "--no-ext-diff", "--no-textconv", "--no-color",
-      "--find-renames", "--ignore-submodules=dirty", "--numstat", "-z", "--",
-    }, opts)
-    if not unstaged_ns_res then return nil, unstaged_ns_err end
-    if not unstaged_ns_res.ok then
-      return nil, (unstaged_ns_res.stderr and unstaged_ns_res.stderr ~= "") and unstaged_ns_res.stderr or "Git unstaged numstat failed"
-    end
-
-    local staged_ns = parse_numstat_z(staged_ns_res.stdout)
-    local unstaged_ns = parse_numstat_z(unstaged_ns_res.stdout)
-
-    -- Determine conflict stages upfront so we fetch exact --ours/--theirs numstat only when needed.
-    local need_ours, need_theirs = false, false
+    local need_staged, need_unstaged, need_ours, need_theirs = false, false, false, false
     for i = 1, #status.records do
       local rec = status.records[i]
       if rec.kind == "u" then
         local stage = conflict_stage_for_xy(rec.x .. rec.y)
         if stage == "ours" then need_ours = true
         elseif stage == "theirs" then need_theirs = true end
+      elseif rec.kind == "1" or rec.kind == "2" then
+        if rec.x ~= "." then need_staged = true end
+        if rec.y ~= "." then need_unstaged = true end
       end
     end
 
-    local ours_ns, theirs_ns = {}, {}
+    local cmds, labels, slots = {}, {}, {}
+    local function queue(slot, label, argv)
+      cmds[#cmds + 1] = argv
+      labels[#labels + 1] = label
+      slots[#slots + 1] = slot
+    end
+    if need_staged then
+      queue("staged", "Git staged numstat failed", {
+        "diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color",
+        "--find-renames", "--ignore-submodules=dirty", "--numstat", "-z", "--",
+      })
+    end
+    if need_unstaged then
+      queue("unstaged", "Git unstaged numstat failed", {
+        "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+        "--find-renames", "--ignore-submodules=dirty", "--numstat", "-z", "--",
+      })
+    end
     if need_ours then
-      local r, err = run_git(repo, {
+      queue("ours", "Git conflict --ours numstat failed", {
         "diff", "--ours", "--no-ext-diff", "--no-textconv", "--no-color",
         "--ignore-submodules=dirty", "--numstat", "-z", "--",
-      }, opts)
-      if not r then return nil, err end
-      if not r.ok then
-        return nil, (r.stderr and r.stderr ~= "") and r.stderr or "Git conflict --ours numstat failed"
-      end
-      ours_ns = parse_numstat_z(r.stdout)
+      })
     end
     if need_theirs then
-      local r, err = run_git(repo, {
+      queue("theirs", "Git conflict --theirs numstat failed", {
         "diff", "--theirs", "--no-ext-diff", "--no-textconv", "--no-color",
         "--ignore-submodules=dirty", "--numstat", "-z", "--",
-      }, opts)
-      if not r then return nil, err end
-      if not r.ok then
-        return nil, (r.stderr and r.stderr ~= "") and r.stderr or "Git conflict --theirs numstat failed"
+      })
+    end
+
+    local staged_ns, unstaged_ns, ours_ns, theirs_ns = {}, {}, {}, {}
+    if #cmds > 0 then
+      local results, berr = run_git_batch(repo, cmds, opts)
+      if not results then return nil, berr end
+      for i = 1, #results do
+        local r = results[i]
+        if not r.ok then
+          return nil, (r.stderr and r.stderr ~= "") and r.stderr or labels[i]
+        end
+        local parsed = parse_numstat_z(r.stdout)
+        local slot = slots[i]
+        if slot == "staged" then staged_ns = parsed
+        elseif slot == "unstaged" then unstaged_ns = parsed
+        elseif slot == "ours" then ours_ns = parsed
+        elseif slot == "theirs" then theirs_ns = parsed end
       end
-      theirs_ns = parse_numstat_z(r.stdout)
     end
 
     local conflicts, staged, changes, untracked = {}, {}, {}, {}
@@ -1227,58 +1335,92 @@ function M.load_repo(repo, scope, opts)
       base_ref = empty_tree
     end
 
-    local raw_res, raw_err = run_git(repo, {
-      "diff", "--no-ext-diff", "--no-textconv", "--no-color",
-      "--find-renames", "--ignore-submodules=dirty", "--raw", "-z", base_ref, "--",
-    }, opts)
-    if not raw_res then return nil, raw_err end
-    if not raw_res.ok then
-      return nil, (raw_res.stderr and raw_res.stderr ~= "") and raw_res.stderr or "Git diff --raw failed"
-    end
-    local ns_res, ns_err = run_git(repo, {
-      "diff", "--no-ext-diff", "--no-textconv", "--no-color",
-      "--find-renames", "--ignore-submodules=dirty", "--numstat", "-z", base_ref, "--",
-    }, opts)
-    if not ns_res then return nil, ns_err end
-    if not ns_res.ok then
-      return nil, (ns_res.stderr and ns_res.stderr ~= "") and ns_res.stderr or "Git diff --numstat failed"
-    end
-
-    local raw_items = parse_raw_z(raw_res.stdout)
-    local ns_map = parse_numstat_z(ns_res.stdout)
-
-    local need_ours, need_theirs = false, false
+    local need_ours, need_theirs, need_tracked = false, false, false
     for i = 1, #status.records do
       local rec = status.records[i]
       if rec.kind == "u" then
         local stage = conflict_stage_for_xy(rec.x .. rec.y)
         if stage == "ours" then need_ours = true
         elseif stage == "theirs" then need_theirs = true end
+      elseif rec.kind == "1" or rec.kind == "2" then
+        need_tracked = true
       end
     end
 
-    local ours_ns, theirs_ns = {}, {}
+    local cmds, labels, slots = {}, {}, {}
+    local function queue(slot, label, argv)
+      cmds[#cmds + 1] = argv
+      labels[#labels + 1] = label
+      slots[#slots + 1] = slot
+    end
+    if need_tracked then
+      -- Combine --raw and --numstat in a single git diff pass.
+      queue("combined", "Git diff --raw --numstat failed", {
+        "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+        "--find-renames", "--ignore-submodules=dirty", "--raw", "--numstat", "-z", base_ref, "--",
+      })
+    end
     if need_ours then
-      local r, err = run_git(repo, {
+      queue("ours", "Git conflict --ours numstat failed", {
         "diff", "--ours", "--no-ext-diff", "--no-textconv", "--no-color",
         "--ignore-submodules=dirty", "--numstat", "-z", "--",
-      }, opts)
-      if not r then return nil, err end
-      if not r.ok then
-        return nil, (r.stderr and r.stderr ~= "") and r.stderr or "Git conflict --ours numstat failed"
-      end
-      ours_ns = parse_numstat_z(r.stdout)
+      })
     end
     if need_theirs then
-      local r, err = run_git(repo, {
+      queue("theirs", "Git conflict --theirs numstat failed", {
         "diff", "--theirs", "--no-ext-diff", "--no-textconv", "--no-color",
         "--ignore-submodules=dirty", "--numstat", "-z", "--",
-      }, opts)
-      if not r then return nil, err end
-      if not r.ok then
-        return nil, (r.stderr and r.stderr ~= "") and r.stderr or "Git conflict --theirs numstat failed"
+      })
+    end
+
+    local raw_items, ns_map, ours_ns, theirs_ns = {}, {}, {}, {}
+    if #cmds > 0 then
+      local results, berr = run_git_batch(repo, cmds, opts)
+      if not results then return nil, berr end
+      for i = 1, #results do
+        local r = results[i]
+        if not r.ok then
+          return nil, (r.stderr and r.stderr ~= "") and r.stderr or labels[i]
+        end
+        local slot = slots[i]
+        if slot == "combined" then
+          -- In --raw --numstat -z, raw records start with ':' and precede numstat records.
+          local out = r.stdout or ""
+          local pos, len = 1, #out
+          local ns_start = nil
+          while pos <= len do
+            if out:byte(pos) == 58 then -- ':'
+              local z1 = out:find("\0", pos, true)
+              if not z1 then break end
+              local hdr = out:sub(pos, z1 - 1)
+              local st_code = hdr:match("^:%S+ %S+ %S+ %S+ (%S+)$")
+              local letter = st_code and st_code:sub(1, 1)
+              local z2 = out:find("\0", z1 + 1, true)
+              if not z2 then break end
+              if letter == "R" or letter == "C" then
+                local z3 = out:find("\0", z2 + 1, true)
+                if not z3 then break end
+                pos = z3 + 1
+              else
+                pos = z2 + 1
+              end
+            else
+              ns_start = pos
+              break
+            end
+          end
+          if ns_start then
+            raw_items = parse_raw_z(out:sub(1, ns_start - 1))
+            ns_map = parse_numstat_z(out:sub(ns_start))
+          else
+            raw_items = parse_raw_z(out)
+          end
+        elseif slot == "ours" then
+          ours_ns = parse_numstat_z(r.stdout)
+        elseif slot == "theirs" then
+          theirs_ns = parse_numstat_z(r.stdout)
+        end
       end
-      theirs_ns = parse_numstat_z(r.stdout)
     end
 
     local conflict_paths = {}
@@ -1580,7 +1722,7 @@ end
 -- Unified diff parser, fold builder, and reference-line loader
 --------------------------------------------------------------------------------
 
-local function make_fold_item(old_start, old_end, new_start, new_end, count, ref_lines, ref_side)
+local function make_fold_item(old_start, old_end, new_start, new_end, count, ref_lines, ref_side, want_expand)
   local fid = tostring(old_start) .. ":" .. tostring(old_end) .. ":" .. tostring(new_start) .. ":" .. tostring(new_end)
   local label = (count == 1) and "⋯ 1 unchanged line ⋯" or ("⋯ " .. tostring(count) .. " unchanged lines ⋯")
   local item = {
@@ -1594,7 +1736,8 @@ local function make_fold_item(old_start, old_end, new_start, new_end, count, ref
     text = label,
     expanded_lines = nil,
   }
-  if ref_lines then
+  -- Materialize expanded_lines lazily unless explicitly requested (e.g. preserved on refresh).
+  if want_expand and ref_lines then
     local base_start = (ref_side == "old") and old_start or new_start
     local expanded = {}
     for offset = 0, count - 1 do
@@ -2270,6 +2413,9 @@ function M.load_file_diff(repo, entry, opts)
   if entry.submodule then
     result.notice = "Submodule change (read-only)"
     table.insert(out, 1, { kind = "notice", text = result.notice })
+    for hi = 1, #result.hunks do
+      result.hunks[hi].start_line = result.hunks[hi].start_line + 1
+    end
   elseif saw_binary then
     result.binary = true
     result.notice = '"' .. entry.path .. '" is a binary file; no diff is shown'
@@ -2364,14 +2510,50 @@ function M.expand_fold(repo, diff_data, fold_id, opts)
   return false
 end
 
--- Populate expanded_lines for all folds in diff_data.
+-- Populate expanded_lines for all folds in diff_data in a single O(L) pass.
 function M.expand_all_folds(repo, diff_data, opts)
   if not diff_data or not diff_data.lines then return 0 end
-  local expanded_count = 0
+  local need_any = false
   for i = 1, #diff_data.lines do
     local item = diff_data.lines[i]
-    if item.kind == "fold" then
-      if M.expand_fold(repo, diff_data, item.fold_id, opts) then
+    if item.kind == "fold" and not item.expanded_lines then
+      need_any = true
+      break
+    end
+  end
+  if not need_any then return 0 end
+
+  local ref_lines = diff_data.ref_lines
+  local ref_side = diff_data.ref_side
+  if not ref_lines and repo and diff_data.entry then
+    ref_lines, ref_side = load_reference_lines(repo, diff_data.entry, opts)
+    diff_data.ref_lines = ref_lines
+    diff_data.ref_side = ref_side
+  end
+  if not ref_lines then return 0 end
+
+  local expanded_count = 0
+  for i = 1, #diff_data.lines do
+    local target = diff_data.lines[i]
+    if target.kind == "fold" and not target.expanded_lines then
+      local expanded = {}
+      local base_start = (ref_side == "old") and target.old_start or target.new_start
+      for offset = 0, target.count - 1 do
+        local txt = ref_lines[base_start + offset]
+        if txt ~= nil then
+          local exp = M.expand_tabs(txt, TABSTOP_DEFAULT)
+          expanded[#expanded + 1] = {
+            kind = "ctx",
+            fold_id = target.fold_id,
+            old_ln = target.old_start + offset,
+            new_ln = target.new_start + offset,
+            old_text = exp,
+            new_text = exp,
+          }
+        end
+      end
+      if #expanded == target.count then
+        target.expanded_lines = expanded
         expanded_count = expanded_count + 1
       end
     end

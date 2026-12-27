@@ -125,6 +125,27 @@ class NotesStore(unittest.TestCase):
         lock.rmdir()
         self.assertTrue(self.lua("return assert(store:delete(a.id))", id=notes[0]["id"]))
 
+    def test_force_list_bypasses_same_size_and_mtime_ns_cache(self):
+        self.assertTrue(self.lua("""
+            local rec = assert(store:save(nil, "old"))
+            assert(assert(store:list())[1].text == "old")
+            local path = a.dir .. "/" .. rec.id .. ".md"
+            local py = [[
+import os, sys
+p = sys.argv[1]
+st = os.stat(p)
+with open(p, "w") as f:
+    f.write("new")
+os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+]]
+            assert(rex.exec({ "python3", "-c", py, path }).ok)
+            -- Cached list sees old; forced list sees new and updates conflict baseline.
+            assert(assert(store:list())[1].text == "old")
+            assert(assert(store:list({ force = true }))[1].text == "new")
+            assert(assert(store:save(rec.id, "new!")).text == "new!")
+            return true
+        """))
+
     def test_stale_after_failed_refresh_and_colliding_id(self):
         self.assertTrue(self.lua("""
             local id = assert(store:save(nil, "original")).id

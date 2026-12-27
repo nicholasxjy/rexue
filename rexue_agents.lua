@@ -2,9 +2,16 @@
 local TERMINAL = "com.superlogical.terminal"
 local FLAVOR = "rexue.agents.view"
 local MAX_EXITED_ERRORS = 20
+local MAX_CLOSED_STATS = 64
+local MAX_SHARED_VIEW_CACHE = 64
+local MAX_SHARED_PROC_CACHE = 256
+local MAX_L3_CACHE = 256
 local DEBOUNCE_SEC = 0.1
 local FALLBACK_SEC = 2.0
+local L3_COOLDOWN_SEC = 1.5
+local PROBE_CACHE_SEC = 0.15
 local ANIM_SEC = 0.5
+local DOUBLE_CLICK_SEC = 0.45
 local FORMAT_MAX_BYTES = 4096
 
 local RANK = {
@@ -180,7 +187,10 @@ local QUEEN_COLORS = {
   e = { light = "#8ba4bf", dark = "#93accb" },
 }
 
-local function draw_queen(frame, x, y)
+local queen_cells
+local function ensure_queen_cells()
+  if queen_cells then return queen_cells end
+  queen_cells = {}
   for row = 1, QUEEN_ROWS do
     local upper, lower = QUEEN[2 * row - 1], QUEEN[2 * row]
     for col = 1, QUEEN_WIDTH do
@@ -188,9 +198,18 @@ local function draw_queen(frame, x, y)
       local b = QUEEN_COLORS[lower:sub(col, col)]
       if a or b then
         local ch = a == b and "█" or (a and "▀" or "▄")
-        frame:print(x + col - 1, y + row - 1, cached_style(a or b, a and b or nil, false, false)(ch))
+        queen_cells[#queen_cells + 1] = { col - 1, row - 1, cached_style(a or b, a and b or nil, false, false)(ch) }
       end
     end
+  end
+  return queen_cells
+end
+
+local function draw_queen(frame, x, y)
+  local cells = ensure_queen_cells()
+  for i = 1, #cells do
+    local c = cells[i]
+    frame:print(x + c[1], y + c[2], c[3])
   end
 end
 
@@ -244,27 +263,37 @@ local function row_bg(is_sel)
   return is_sel and SEL_BG_COLOR or nil
 end
 
+local mark_cache = {}
 local function state_mark(state, anim_frame, unread, is_sel)
+  local key = (state or "unknown") .. (anim_frame == 1 and "1" or "0") .. (unread and "u" or "_") .. (is_sel and "s" or "_")
+  local cached = mark_cache[key]
+  if cached then return cached end
   local bg = row_bg(is_sel)
+  local out
   if state == "working" then
     if anim_frame == 1 then
-      return cached_style(WORKING_SPARK_FG, bg, true, false)("•")
+      out = cached_style(WORKING_SPARK_FG, bg, true, false)("•")
+    else
+      out = cached_style(WORKING_FG, bg, true, false)("●")
     end
-    return cached_style(WORKING_FG, bg, true, false)("●")
   elseif state == "blocked" then
     local fg = (anim_frame == 1) and BLOCKED_FG or BLOCKED_ALERT_FG
-    return cached_style(fg, bg, true, false)("!")
+    out = cached_style(fg, bg, true, false)("!")
   elseif state == "error" then
-    return cached_style(ERROR_FG, bg, true, false)("✕")
+    out = cached_style(ERROR_FG, bg, true, false)("✕")
   elseif state == "done" then
     if unread then
-      return cached_style(UNREAD_COLOR, bg, true, false)("●")
+      out = cached_style(UNREAD_COLOR, bg, true, false)("●")
+    else
+      out = cached_style(DONE_FG, bg, true, false)("✓")
     end
-    return cached_style(DONE_FG, bg, true, false)("✓")
   elseif state == "idle" then
-    return cached_style(MUTED_COLOR, bg, false, false)("○")
+    out = cached_style(MUTED_COLOR, bg, false, false)("○")
+  else
+    out = cached_style(MUTED_COLOR, bg, false, false)("?")
   end
-  return cached_style(MUTED_COLOR, bg, false, false)("?")
+  mark_cache[key] = out
+  return out
 end
 
 local function one_line(s)
@@ -290,6 +319,7 @@ local function trunc(s, maxw)
 end
 
 -- Parse RFC 3339 timestamps (UTC or numeric offset) to Unix epoch seconds.
+local cached_tz_diff = nil
 local function parse_rfc3339(ts)
   if type(ts) ~= "string" then return nil end
   local y, mo, d, h, mi, sec, rest = ts:match("^(%d%d%d%d)-(%d%d)-(%d%d)[Tt](%d%d):(%d%d):(%d%d)(.*)$")
@@ -300,9 +330,11 @@ local function parse_rfc3339(ts)
     isdst = false,
   }
   local local_epoch = os.time(t)
-  local utc_as_local = os.time(os.date("!*t", local_epoch))
-  local tz_diff = local_epoch - utc_as_local
-  local epoch = local_epoch + tz_diff
+  if cached_tz_diff == nil then
+    local utc_as_local = os.time(os.date("!*t", local_epoch))
+    cached_tz_diff = local_epoch - utc_as_local
+  end
+  local epoch = local_epoch + cached_tz_diff
   local off_sign, off_h, off_m = (rest or ""):match("([+-])(%d%d):(%d%d)$")
   if off_sign then
     local offset = (tonumber(off_h) * 3600) + (tonumber(off_m) * 60)
@@ -452,7 +484,7 @@ local function parse_l1_status(sid, bid, tree_pids)
     msg = msg,
     source = "L1",
     updated_at = best.updated_at,
-    updated_at_sec = parse_rfc3339(best.updated_at),
+    updated_at_sec = best_ts > 0 and best_ts or nil,
   }
 end
 
@@ -557,6 +589,47 @@ end
 -- Per-block-instance state (each opened Agents panel tracks its own scope and selection).
 local instances = {}
 local last_closed_stats = {}
+local last_closed_order = {}
+-- Short-lived shared probe caches reduce duplicate RPCs when multiple boards are open.
+local shared_view_cache = {}
+local shared_proc_cache = {}
+local l3_cache = {}
+
+local function table_count(tbl)
+  local n = 0
+  for _ in pairs(tbl) do n = n + 1 end
+  return n
+end
+
+local function prune_cache_table(tbl, now_m, ttl, max_entries)
+  local live = {}
+  for k, entry in pairs(tbl) do
+    if type(entry) ~= "table" or not entry.t or (now_m - entry.t >= ttl) then
+      tbl[k] = nil
+    else
+      live[#live + 1] = { k = k, t = entry.t }
+    end
+  end
+  if max_entries and #live > max_entries then
+    table.sort(live, function(a, b) return a.t < b.t end)
+    for i = 1, #live - max_entries do
+      tbl[live[i].k] = nil
+    end
+  end
+end
+
+local function prune_shared_caches(now_m)
+  prune_cache_table(shared_view_cache, now_m, PROBE_CACHE_SEC, MAX_SHARED_VIEW_CACHE)
+  prune_cache_table(shared_proc_cache, now_m, PROBE_CACHE_SEC, MAX_SHARED_PROC_CACHE)
+  prune_cache_table(l3_cache, now_m, L3_COOLDOWN_SEC, MAX_L3_CACHE)
+end
+
+local function mono_now()
+  if rex.time and type(rex.time.monotonic) == "function" then
+    return rex.time.monotonic()
+  end
+  return os.time()
+end
 
 local attached_all = false
 local function ensure_attached_all()
@@ -567,8 +640,16 @@ local function ensure_attached_all()
   return true
 end
 
-local function session_view(sid)
-  return rex.call("session.view", { session_id = sid })
+local function session_view(sid, force)
+  if not force then
+    local c = shared_view_cache[sid]
+    if c and mono_now() - c.t < PROBE_CACHE_SEC then return c.v end
+  end
+  local v = rex.call("session.view", { session_id = sid })
+  if v then
+    shared_view_cache[sid] = { t = mono_now(), v = v }
+  end
+  return v
 end
 
 local function get_or_init_instance(b)
@@ -595,8 +676,16 @@ local function get_or_init_instance(b)
     height = 24,
     mode = "wide",
     detail_open = false,
+    help_open = false,
     selected_id = nil,
     notice = nil,
+    hit_rows = {},
+    last_click_id = nil,
+    last_click_t = 0,
+    render_seq = 0,
+    draw_seq = -1,
+    last_fp = nil,
+    force_l3 = false,
     items = {},
     counts = count_items({}),
     tracked = {},
@@ -628,7 +717,10 @@ local function sync_anim_timer(inst)
       cancel_timer(inst.anim_timer)
       inst.anim_timer = nil
     end
-    inst.anim_frame = 0
+    if inst.anim_frame ~= 0 then
+      inst.anim_frame = 0
+      inst.render_seq = inst.render_seq + 1
+    end
     return
   end
   if inst.anim_timer then return end
@@ -638,10 +730,14 @@ local function sync_anim_timer(inst)
         cancel_timer(inst.anim_timer)
         inst.anim_timer = nil
       end
-      inst.anim_frame = 0
+      if inst.anim_frame ~= 0 then
+        inst.anim_frame = 0
+        inst.render_seq = inst.render_seq + 1
+      end
       return
     end
     inst.anim_frame = (inst.anim_frame + 1) % 2
+    inst.render_seq = inst.render_seq + 1
     inst.block:redraw()
   end)
 end
@@ -714,19 +810,27 @@ local function resolve_session_id(inst)
   return nil
 end
 
-local function scan_window(inst, target_sid, session_label, w, now_sec, live_items, seen_agents, seen_blocks, exit_by_block)
+local function scan_window(inst, target_sid, session_label, w, now_sec, live_items, seen_agents, seen_blocks, exit_by_block, force_probe)
   local raw_tab = one_line(w.label)
   local window_named = (raw_tab ~= "")
   local tab_label = window_named and raw_tab or w.window_id
+  local now_m = mono_now()
   for _, blk in ipairs(list_window_blocks(w)) do
     local bid = blk.block_id
     if bid ~= inst.block_id and bid ~= inst.image_target and blk.creator_name == TERMINAL then
       seen_blocks[bid] = true
-      local proc_info = rex.call("block.method", {
-        session_id = target_sid,
-        block_id = bid,
-        method = "process",
-      })
+      local proc_info
+      local pc = shared_proc_cache[bid]
+      if not force_probe and pc and now_m - pc.t < PROBE_CACHE_SEC then
+        proc_info = pc.v
+      else
+        proc_info = rex.call("block.method", {
+          session_id = target_sid,
+          block_id = bid,
+          method = "process",
+        })
+        shared_proc_cache[bid] = { t = now_m, v = proc_info }
+      end
       if proc_info and proc_info.last_exit then
         exit_by_block[bid] = proc_info.last_exit
       end
@@ -736,7 +840,15 @@ local function scan_window(inst, target_sid, session_label, w, now_sec, live_ite
         remove_retained_error(inst, bid)
         local sig = parse_l1_status(target_sid, bid, tree_pids)
         if not sig then
-          sig = parse_l3_fallback(target_sid, bid)
+          local cached_l3 = l3_cache[bid]
+          if not force_probe and not inst.force_l3 and cached_l3 and now_m - cached_l3.t < L3_COOLDOWN_SEC then
+            sig = cached_l3.v
+          else
+            sig = parse_l3_fallback(target_sid, bid)
+            l3_cache[bid] = { t = now_m, v = sig }
+          end
+        else
+          l3_cache[bid] = nil
         end
         local prev = inst.tracked[bid]
         local fg = proc_info and proc_info.foreground
@@ -807,10 +919,10 @@ local function find_block_in_view(view, bid)
   return nil
 end
 
-local function locate_host(inst)
+local function locate_host(inst, force)
   local host_bid = inst.image_target or inst.block_id
   if inst.session_id and inst.session_id ~= "" then
-    local v = session_view(inst.session_id)
+    local v = session_view(inst.session_id, force)
     local w = find_block_in_view(v, host_bid)
     if w then return inst.session_id, v, w, "placed" end
   end
@@ -820,9 +932,9 @@ local function locate_host(inst)
   end
   inst.session_id = live_sid
   if not inst.image_target then inst.controller_session_id = live_sid end
-  local v = session_view(live_sid)
+  local v = session_view(live_sid, force)
   if not v and ensure_attached_all() then
-    v = session_view(live_sid)
+    v = session_view(live_sid, force)
   end
   if not v then
     return live_sid, nil, nil, "error"
@@ -859,16 +971,16 @@ local function clear_scope_state(inst)
   inst.notice = nil
 end
 
-local function refresh_instance(inst)
-  if inst.closed then return end
+local function refresh_instance(inst, force_probe)
+  if inst.closed then return false end
   local prev_sid, prev_wid = inst.session_id, inst.window_id
-  local host_sid, host_view, host_w, host_status = locate_host(inst)
+  local host_sid, host_view, host_w, host_status = locate_host(inst, force_probe)
 
   -- A terminal image view has one detached controller. Only close it when
   -- target.resolve confirms its host block no longer exists in any session
   -- (never on temporary session.detach_block, cross-session move, or error).
   if inst.image_target and host_status == "not_found" then
-    if is_controller_detached(inst) then inst.block:close() return end
+    if is_controller_detached(inst) then inst.block:close() return false end
   end
 
   local now_sec = os.time()
@@ -876,6 +988,7 @@ local function refresh_instance(inst)
   local seen_agents = {}
   local seen_blocks = {}
   local exit_by_block = {}
+  local failed_sessions = {}
 
   if inst.scope == "all" then
     local ok, aerr = ensure_attached_all()
@@ -884,7 +997,7 @@ local function refresh_instance(inst)
       inst.counts = count_items(inst.items)
       inst.notice = "Sessions unavailable: " .. tostring(aerr)
       sync_anim_timer(inst)
-      return
+      return true
     end
     local listed, lerr = rex.call("session.list")
     if not listed then
@@ -892,25 +1005,28 @@ local function refresh_instance(inst)
       inst.counts = count_items(inst.items)
       inst.notice = "Sessions unavailable: " .. tostring(lerr)
       sync_anim_timer(inst)
-      return
+      return true
     end
     if inst.notice == "Tab unavailable" or inst.notice == "Session unavailable" then
       inst.notice = nil
     end
     for _, s in ipairs(listed.sessions or {}) do
-      local sview = session_view(s.session_id)
+      -- Reuse host_view from locate_host instead of fetching the same session twice.
+      local sview = (s.session_id == host_sid and host_view and not force_probe) and host_view or session_view(s.session_id, force_probe)
       if sview then
         local slabel = one_line(sview.label or s.label)
         if slabel == "" then slabel = s.session_id end
         for _, w in ipairs(sview.windows or {}) do
-          scan_window(inst, s.session_id, slabel, w, now_sec, live_items, seen_agents, seen_blocks, exit_by_block)
+          scan_window(inst, s.session_id, slabel, w, now_sec, live_items, seen_agents, seen_blocks, exit_by_block, force_probe)
         end
+      else
+        failed_sessions[s.session_id] = true
       end
     end
   elseif inst.scope == "tab" then
     local sid, view, target_w = host_sid, host_view, host_w
-    if not target_w and not inst.image_target and prev_sid and inst.window_id then
-      local fv = session_view(prev_sid)
+    if not target_w and not inst.image_target and prev_sid and prev_sid ~= inst.session_id and inst.window_id then
+      local fv = session_view(prev_sid, force_probe)
       for _, w in ipairs((fv and fv.windows) or {}) do
         if w.window_id == inst.window_id then
           sid, view, target_w = prev_sid, fv, w
@@ -923,7 +1039,7 @@ local function refresh_instance(inst)
       inst.counts = count_items(inst.items)
       inst.notice = (not sid or not view) and "Session unavailable" or "Tab unavailable"
       sync_anim_timer(inst)
-      return
+      return true
     end
     if prev_wid ~= nil and target_w.window_id ~= prev_wid then
       clear_scope_state(inst)
@@ -936,11 +1052,11 @@ local function refresh_instance(inst)
     inst.window_id = target_w.window_id
     inst.window_label = one_line(target_w.label)
     host_view = view
-    scan_window(inst, sid, slabel, target_w, now_sec, live_items, seen_agents, seen_blocks, exit_by_block)
+    scan_window(inst, sid, slabel, target_w, now_sec, live_items, seen_agents, seen_blocks, exit_by_block, force_probe)
   else
     local sid, view = host_sid, host_view
-    if (not sid or not view) and not inst.image_target and prev_sid then
-      local fv = session_view(prev_sid)
+    if (not sid or not view) and not inst.image_target and prev_sid and prev_sid ~= inst.session_id then
+      local fv = session_view(prev_sid, force_probe)
       if fv then sid, view = prev_sid, fv end
     end
     if not sid or not view then
@@ -948,7 +1064,7 @@ local function refresh_instance(inst)
       inst.counts = count_items(inst.items)
       inst.notice = "Session unavailable"
       sync_anim_timer(inst)
-      return
+      return true
     end
     if inst.notice == "Tab unavailable" or inst.notice == "Session unavailable" then
       inst.notice = nil
@@ -976,52 +1092,58 @@ local function refresh_instance(inst)
     inst.session_label = slabel
     host_view = view
     for _, w in ipairs(view.windows or {}) do
-      scan_window(inst, sid, slabel, w, now_sec, live_items, seen_agents, seen_blocks, exit_by_block)
+      scan_window(inst, sid, slabel, w, now_sec, live_items, seen_agents, seen_blocks, exit_by_block, force_probe)
     end
   end
 
   -- Reconcile tracked agents that exited or returned to a shell.
   -- Leaving the current tab/session, being temporarily detached, or query
-  -- failures must not fabricate an exited error.
+  -- failures must not fabricate an exited error or wipe dismissed_done.
   for bid, prev in pairs(inst.tracked) do
     if not seen_agents[bid] then
-      local still_open = (not seen_blocks[bid]) and (block_status(bid, host_view) ~= "not_found")
-      local last_exit = exit_by_block[bid]
-      local exit_code = last_exit and last_exit.exit_code or nil
-      local is_error_exit = (prev.state == "error") or (exit_code ~= nil and exit_code ~= 0)
-      if not still_open and is_error_exit then
-        local err_msg = prev.msg
-        if exit_code and exit_code ~= 0 then
-          err_msg = (last_exit and last_exit.error and one_line(last_exit.error))
-            or ("Exited with code " .. tostring(exit_code))
-        elseif err_msg == "" then
-          err_msg = "Agent exited in error state"
+      if failed_sessions[prev.session_id] then
+        -- Transient session.view failure: preserve tracked item & dismissed_done state.
+        live_items[#live_items + 1] = prev
+      else
+        local still_open = (not seen_blocks[bid]) and (block_status(bid, host_view) ~= "not_found")
+        local last_exit = exit_by_block[bid]
+        local exit_code = last_exit and last_exit.exit_code or nil
+        local is_error_exit = (prev.state == "error") or (exit_code ~= nil and exit_code ~= 0)
+        if not still_open and is_error_exit then
+          local err_msg = prev.msg
+          if exit_code and exit_code ~= 0 then
+            err_msg = (last_exit and last_exit.error and one_line(last_exit.error))
+              or ("Exited with code " .. tostring(exit_code))
+          elseif err_msg == "" then
+            err_msg = "Agent exited in error state"
+          end
+          add_retained_error(inst, {
+            block_id = bid,
+            session_id = prev.session_id,
+            session_label = prev.session_label,
+            window_id = prev.window_id,
+            window_label = prev.window_label,
+            window_named = prev.window_named,
+            agent = prev.agent,
+            state = "error",
+            kind = nil,
+            msg = err_msg,
+            source = prev.source or "L1",
+            cwd = prev.cwd or "",
+            cwd_base = prev.cwd_base or "",
+            pid = prev.pid,
+            updated_at = prev.updated_at,
+            updated_at_sec = now_sec,
+            unread = false,
+            exited = true,
+            exit_code = exit_code,
+            pane_alive = (seen_blocks[bid] == true),
+            confirmed_closed = (not seen_blocks[bid]),
+          })
         end
-        add_retained_error(inst, {
-          block_id = bid,
-          session_id = prev.session_id,
-          session_label = prev.session_label,
-          window_id = prev.window_id,
-          window_label = prev.window_label,
-          window_named = prev.window_named,
-          agent = prev.agent,
-          state = "error",
-          kind = nil,
-          msg = err_msg,
-          source = prev.source or "L1",
-          cwd = prev.cwd or "",
-          cwd_base = prev.cwd_base or "",
-          pid = prev.pid,
-          updated_at = prev.updated_at,
-          updated_at_sec = now_sec,
-          unread = false,
-          exited = true,
-          exit_code = exit_code,
-          pane_alive = (seen_blocks[bid] == true),
-        })
+        inst.tracked[bid] = nil
+        inst.dismissed_done[bid] = nil
       end
-      inst.tracked[bid] = nil
-      inst.dismissed_done[bid] = nil
     end
   end
 
@@ -1029,9 +1151,17 @@ local function refresh_instance(inst)
     local bid = inst.retained_order[i]
     local err_item = inst.retained_errors[bid]
     if err_item then
-      if not seen_blocks[bid] and inst.scope ~= "all" and block_status(bid, host_view) == "resolved" then
-        remove_retained_error(inst, bid)
-      else
+      if not seen_blocks[bid] and not err_item.confirmed_closed and inst.scope ~= "all" then
+        local st = block_status(bid, host_view)
+        if st == "resolved" then
+          remove_retained_error(inst, bid)
+          err_item = nil
+        elseif st == "not_found" then
+          -- Stop polling target.resolve forever once confirmed closed.
+          err_item.confirmed_closed = true
+        end
+      end
+      if err_item then
         err_item.pane_alive = (seen_blocks[bid] == true)
         live_items[#live_items + 1] = err_item
       end
@@ -1042,8 +1172,46 @@ local function refresh_instance(inst)
   inst.items = live_items
   inst.counts = count_items(live_items)
   inst.last_refresh_ok = true
+  inst.force_l3 = false
   sync_selection(inst)
   sync_anim_timer(inst)
+  prune_shared_caches(mono_now())
+
+  -- Lightweight fingerprint covering all display-affecting fields to skip redundant redraws on idle ticks.
+  local parts = {
+    inst.scope,
+    tostring(inst.selected_id or ""),
+    tostring(inst.notice or ""),
+    tostring(inst.window_label or ""),
+    tostring(inst.session_label or ""),
+  }
+  for _, it in ipairs(live_items) do
+    parts[#parts + 1] = table.concat({
+      it.block_id or "",
+      it.session_id or "",
+      it.session_label or "",
+      it.window_id or "",
+      it.window_label or "",
+      it.window_named and "1" or "0",
+      it.agent or "",
+      it.state or "",
+      tostring(it.kind or ""),
+      it.msg or "",
+      it.source or "",
+      it.cwd or "",
+      tostring(it.pid or ""),
+      it.unread and "1" or "0",
+      it.exited and "1" or "0",
+      tostring(it.exit_code or ""),
+      format_age(now_sec, it.updated_at_sec),
+      it.updated_at_sec and os.date("%H:%M", it.updated_at_sec) or "",
+    }, "\31")
+  end
+  local fp = table.concat(parts, "\30")
+  local changed = (fp ~= inst.last_fp)
+  inst.last_fp = fp
+  if changed then inst.render_seq = inst.render_seq + 1 end
+  return changed
 end
 
 local function make_snapshot(inst)
@@ -1079,6 +1247,7 @@ local function make_snapshot(inst)
     height = inst.height,
     mode = inst.mode,
     detail_open = inst.detail_open,
+    help_open = inst.help_open == true,
     selected_id = inst.selected_id,
     anim_frame = inst.anim_frame,
     animating = (inst.anim_timer ~= nil),
@@ -1089,6 +1258,11 @@ local function make_snapshot(inst)
       events = inst.stats.events,
       ticks = inst.stats.ticks,
       closed = inst.stats.closed,
+      cache_sizes = {
+        view = table_count(shared_view_cache),
+        proc = table_count(shared_proc_cache),
+        l3 = table_count(l3_cache),
+      },
     },
   }
 end
@@ -1104,8 +1278,9 @@ local function schedule_refresh(inst)
     if inst.closed then return end
     if inst.dirty then
       inst.dirty = false
-      refresh_instance(inst)
-      inst.block:redraw()
+      if refresh_instance(inst) then
+        inst.block:redraw()
+      end
     end
   end)
 end
@@ -1115,8 +1290,9 @@ local function ensure_timers(inst)
   inst.fallback_timer = inst.block:every(FALLBACK_SEC, function()
     if inst.closed then return end
     inst.stats.ticks = inst.stats.ticks + 1
-    refresh_instance(inst)
-    inst.block:redraw()
+    if refresh_instance(inst) then
+      inst.block:redraw()
+    end
   end)
 end
 
@@ -1124,15 +1300,24 @@ local function board_columns(width)
   return math.max(1, math.floor(width / MIN_CARD_WIDTH))
 end
 
+local function is_compact_board(inst)
+  local h = math.max(0, (inst.height or 24) - 1)
+  local y = h >= 5 and 3 or 1
+  local available = h - y + 1
+  return (inst.width or 80) < MIN_CARD_WIDTH or available < CARD_ROWS
+end
+
 local function move_selection(inst, delta, by_row)
   if #inst.items == 0 then return end
   local cur = sync_selection(inst)
-  local columns = by_row and board_columns(inst.width) or 1
+  local compact = is_compact_board(inst)
+  local columns = (by_row and not compact) and board_columns(inst.width) or 1
   local row = math.floor((cur - 1) / columns) + delta
   if row < 0 or row * columns >= #inst.items then return end
   local next_i = math.min(#inst.items, cur + delta * columns)
   inst.selected_id = inst.items[next_i].block_id
   inst.notice = nil
+  inst.render_seq = inst.render_seq + 1
   inst.block:redraw()
 end
 
@@ -1142,6 +1327,7 @@ local function dismiss_item(inst, bid)
   if remove_retained_error(inst, target_id) then
     refresh_instance(inst)
     inst.notice = nil
+    inst.render_seq = inst.render_seq + 1
     inst.block:redraw()
     return { ok = true }
   end
@@ -1151,6 +1337,7 @@ local function dismiss_item(inst, bid)
     if item.done_key then inst.dismissed_done[target_id] = item.done_key end
     inst.counts = count_items(inst.items)
     inst.notice = nil
+    inst.render_seq = inst.render_seq + 1
     inst.block:redraw()
     return { ok = true }
   end
@@ -1225,12 +1412,12 @@ local function verified_board_layer(inst, host_view, jump)
   if not layer or layer.kind ~= "floating" or board_id == jump.block_id then return end
   if not layer.layer_id or layer.layer_id == "" then return end
 
-  -- Focus can race with a move. Recheck the target and the board's original float.
-  local view = session_view(jump.session_id)
+  -- Focus can race with a move. Recheck live target and the board's original float (never cached).
+  local view = session_view(jump.session_id, true)
   if not view or view.session_id ~= jump.session_id or view.active_window_id ~= jump.window_id then return end
   local dest = find_block_in_view(view, jump.block_id)
   if not dest or dest.window_id ~= jump.window_id or dest.focused_block_id ~= jump.block_id then return end
-  if host_view.session_id ~= jump.session_id then view = session_view(host_view.session_id) end
+  if host_view.session_id ~= jump.session_id then view = session_view(host_view.session_id, true) end
   if not view or view.session_id ~= host_view.session_id then return end
   local source, current = find_block_in_view(view, board_id)
   if source and source.window_id == host.window_id and current.kind == "floating" and current.layer_id == layer.layer_id then
@@ -1241,7 +1428,7 @@ end
 local function jump_to_item(inst, bid)
   local target_id = bid or inst.selected_id
   if not target_id then return { ok = false, reason = "no_selection" } end
-  local host_sid, host_view, host_w = locate_host(inst)
+  local host_sid, host_view, host_w = locate_host(inst, true)
   local target_sid, target_window
 
   if inst.scope == "tab" then
@@ -1301,7 +1488,7 @@ local function jump_to_item(inst, bid)
   else
     local cached_sid = resolve_target_session(inst, target_id)
     if cached_sid then
-      local view = session_view(cached_sid)
+      local view = session_view(cached_sid, true)
       local found_w = find_block_in_view(view, target_id)
       if found_w then
         target_sid, target_window = cached_sid, found_w.window_id
@@ -1311,7 +1498,7 @@ local function jump_to_item(inst, bid)
       local st, live_sid = resolve_block_session(target_id)
       if st == "resolved" and live_sid then
         ensure_attached_all()
-        local found_w = find_block_in_view(session_view(live_sid), target_id)
+        local found_w = find_block_in_view(session_view(live_sid, true), target_id)
         if found_w then
           target_sid, target_window = live_sid, found_w.window_id
         else
@@ -1355,6 +1542,7 @@ local function jump_to_item(inst, bid)
   end
 
   inst.notice = nil
+  inst.render_seq = inst.render_seq + 1
   inst.block:redraw()
   local result = { ok = true, session_id = target_sid, window_id = target_window, block_id = target_id }
   result.board_layer_id = verified_board_layer(inst, host_view, result)
@@ -1377,7 +1565,8 @@ local function render_compact_row(r, w, it, loc, sprite_state, anim_frame, is_se
   local col = r:print(1, 1, state_mark(sprite_state, anim_frame, it.unread, is_sel))
   local age = format_age(now_sec, it.updated_at_sec)
   local age_w = rex.text.width(age)
-  local right_x = math.max(col + 2, w - age_w + 1)
+  -- Always preserve at least 1 column gap before age.
+  local right_x = math.max(col + 3, w - age_w + 1)
 
   local s_plain = cached_style(nil, bg, false, false)
   local s_dim = cached_style(nil, bg, false, true)
@@ -1387,13 +1576,14 @@ local function render_compact_row(r, w, it, loc, sprite_state, anim_frame, is_se
   local agent_w = (w < 42) and 5 or 7
   local loc_w = (w < 42) and 7 or 9
   col = r:print(col, 1, s_plain(" "))
-  if col < right_x then
-    col = r:print(col, 1, s_bold(trunc(it.agent, math.min(agent_w, right_x - col))))
+  local max_text_x = (age ~= "" and right_x <= w) and (right_x - 1) or (w + 1)
+  if col < max_text_x then
+    col = r:print(col, 1, s_bold(trunc(it.agent, math.min(agent_w, max_text_x - col))))
   end
-  if loc and loc ~= "" and col + 2 < right_x then
-    col = r:print(col, 1, s_plain(" "), s_dim(trunc(loc, math.min(loc_w, right_x - col - 1))))
+  if loc and loc ~= "" and col + 2 < max_text_x then
+    col = r:print(col, 1, s_plain(" "), s_dim(trunc(loc, math.min(loc_w, max_text_x - col - 1))))
   end
-  local avail = right_x - col - 2
+  local avail = max_text_x - col - 1
   if avail > 1 then
     local summary = it.msg ~= "" and it.msg or (it.kind or it.state)
     if it.exited then summary = "exit: " .. summary end
@@ -1459,10 +1649,15 @@ local function render_header(inst, ui)
   if not empty and not inst.notice and rex.text.width(message) > w - x + 1 then
     local c = inst.counts
     message = string.format("%d! · %d● · %d✓ · %d○", c.needs_action, c.working, c.done, c.idle)
+    if c.unknown and c.unknown > 0 then
+      message = message .. " · " .. c.unknown .. "?"
+    end
   end
   if y < h then
     local style = inst.notice and cached_style(ERROR_FG, nil, true, false) or muted
     ui:print(x, y + 1, style(trunc(message, w - x + 1)))
+  elseif inst.notice then
+    ui:print(x, y, cached_style(ERROR_FG, nil, true, false)(trunc(inst.notice, w - x + 1)))
   end
   if empty and queen then
     ui:print(x, y + 2, dim(trunc("pi · agy · codex · claude · opencode · grok", w - x + 1)))
@@ -1470,9 +1665,17 @@ local function render_header(inst, ui)
   return queen and QUEEN_ROWS or math.min(h, 2)
 end
 
-local function name_style(agent, bg, images)
-  local hue = images and FALLBACK_HUES[(hash_name(agent) % #FALLBACK_HUES) + 1] or hue_for_agent(agent)
-  return cached_style(agent_color(hue, 69, 35, 70), bg, true, false)
+-- Memoized CLI name styles keep consistent hues across text and Kitty PNG modes.
+local name_style_cache = {}
+local function name_style(agent, bg)
+  local key = tostring(agent or "") .. "|" .. color_key(bg)
+  local st = name_style_cache[key]
+  if not st then
+    local hue = hue_for_agent(agent)
+    st = cached_style(agent_color(hue, 69, 35, 70), bg, true, false)
+    name_style_cache[key] = st
+  end
+  return st
 end
 
 local function render_card(inst, ui, x, y, width, it, selected, now)
@@ -1543,7 +1746,9 @@ local function render_roster(inst, ui, y, height, sel_idx, now)
       local i = (first + row) * cols + column + 1
       local it = inst.items[i]
       if not it then break end
-      render_card(inst, ui, 1 + column * width, y + row * (CARD_ROWS + gap), width, it, i == sel_idx, now)
+      local cx, cy = 1 + column * width, y + row * (CARD_ROWS + gap)
+      render_card(inst, ui, cx, cy, width, it, i == sel_idx, now)
+      inst.hit_rows[#inst.hit_rows + 1] = { x1 = cx, x2 = cx + width - 1, y1 = cy, y2 = cy + CARD_ROWS - 1, block_id = it.block_id }
     end
   end
   return y + visible * CARD_ROWS + (visible - 1) * gap
@@ -1574,15 +1779,18 @@ local function render_activity(inst, ui, y, rows, sel_idx)
       x = ui:print(x, line, muted(time .. "  "))
     end
     local name = trunc(it.agent, 8)
-    x = ui:print(x, line, name_style(it.agent, nil, inst.images)(name))
+    x = ui:print(x, line, name_style(it.agent, nil)(name))
     x = x + 10 - rex.text.width(name)
     if x <= w then ui:print(x, line, (selected and bold or muted)(trunc(activity_text(inst, it), w - x + 1))) end
+    inst.hit_rows[#inst.hit_rows + 1] = { x1 = 1, x2 = w, y1 = line, y2 = line, block_id = it.block_id }
   end
   return y + rows + 2
 end
 
 local HOME = rex.fs.home_dir()
 local function display_directory(path)
+  if type(path) ~= "string" or path == "" then return "" end
+  if type(HOME) ~= "string" or HOME == "" then return path end
   if path == HOME then return "~" end
   if path:sub(1, #HOME + 1) == HOME .. "/" then return "~" .. path:sub(#HOME + 1) end
   return path
@@ -1623,21 +1831,59 @@ local function render_message(inst, ui, y, index)
   end
 end
 
+local function render_help(ui)
+  local items = {
+    { "←→ / h l / j k", "Select previous / next agent" },
+    { "↑ / ↓", "Move between card rows" },
+    { "Enter / Dbl-click", "Jump to target pane" },
+    { "Click / Wheel", "Select agent / move selection" },
+    { "d", "Toggle extra details" },
+    { "x", "Dismiss unread done or exited error" },
+    { "r", "Refresh agent status" },
+    { "?", "Toggle this help overlay" },
+    { "Esc", "Close help, details, or Agents (All)" },
+    { "q", "Close Agents pane" },
+  }
+  ui:print(1, 1, accent("Agents — Shortcuts"))
+  divider(ui, 2)
+  local y = 3
+  for _, it in ipairs(items) do
+    if y > ui.height then break end
+    local k_str = rex.text.pad(it[1], 19)
+    ui:print(2, y, bold(trunc(k_str, math.max(1, ui.width - 2))))
+    if ui.width > 22 then
+      ui:print(22, y, muted(trunc(it[2], ui.width - 22)))
+    end
+    y = y + 1
+  end
+end
+
 local function render_board(inst, ui, sel_idx)
   local h, w = ui.height, ui.width
+  inst.hit_rows = {}
   if h <= 0 or w <= 0 then return end
+  if inst.help_open then
+    render_help(ui)
+    return
+  end
   local total = #inst.items
   if total == 0 then render_header(inst, ui) return end
   local now = os.time()
   local y = h >= 5 and render_header(inst, ui) + 1 or 1
+  if h < 5 and inst.notice then
+    ui:print(1, 1, cached_style(ERROR_FG, nil, true, false)(trunc(inst.notice, w)))
+    y = 2
+  end
   local available = h - y + 1
-  if w < 18 or available < CARD_ROWS then
+  if w < MIN_CARD_WIDTH or available < CARD_ROWS then
     local first = math.max(1, sel_idx - available + 1)
     for i = first, math.min(total, first + available - 1) do
       local item = inst.items[i]
-      local row = ui:row(y + i - first)
+      local ry = y + i - first
+      local row = ui:row(ry)
       if i == sel_idx then row:fill(sel_bg) end
       render_compact_row(row, w, item, item_location(inst, item), item.exited and "error" or item.state, inst.anim_frame, i == sel_idx, now)
+      inst.hit_rows[#inst.hit_rows + 1] = { x1 = 1, x2 = w, y1 = ry, y2 = ry, block_id = item.block_id }
     end
     return
   end
@@ -1663,11 +1909,28 @@ local function render_footer(inst, ftr, w)
   }
   if w >= 54 then hints[#hints + 1] = { key = "x", label = "clear" } end
   if w >= 70 then hints[#hints + 1] = { key = "r", label = "refresh" } end
+  if w >= 62 then hints[#hints + 1] = { key = "?", label = "help" } end
   hints[#hints + 1] = { key = "q", label = "quit" }
   ftr:hints(hints)
 end
 
 -- Subscribe once globally to Rex invalidation events.
+local STRUCTURAL_EVENTS = {
+  block_created = true,
+  block_closed = true,
+  window_created = true,
+  window_closed = true,
+  window_label_changed = true,
+  session_created = true,
+  session_closed = true,
+  session_destroyed = true,
+  session_label_changed = true,
+}
+local NOISE_EVENTS = {
+  ["terminal.title_changed"] = true,
+  ["terminal.pwd_changed"] = true,
+  ["terminal.bell"] = true,
+}
 local WATCHED_EVENTS = {
   "terminal.program_status_changed",
   "terminal.program_status_removed",
@@ -1689,11 +1952,32 @@ local WATCHED_EVENTS = {
 
 for _, ev_name in ipairs(WATCHED_EVENTS) do
   rex.on(ev_name, function(payload)
+    local ev_sid = payload and payload.session_id
+    local ev_bid = payload and payload.block_id
+    local is_structural = STRUCTURAL_EVENTS[ev_name] == true
+    local is_noise = NOISE_EVENTS[ev_name] == true
+    local is_proc_or_exit = (ev_name == "terminal.process_changed" or ev_name == "terminal.child_exited")
+    if ev_bid and (is_proc_or_exit or ev_name == "block_closed" or ev_name == "terminal.program_status_changed" or ev_name == "terminal.program_status_removed") then
+      shared_proc_cache[ev_bid] = nil
+      l3_cache[ev_bid] = nil
+    end
+    if is_structural and ev_sid then
+      shared_view_cache[ev_sid] = nil
+    end
+    if ev_name == "window_closed" or ev_name == "session_closed" or ev_name == "session_destroyed" then
+      prune_shared_caches(mono_now())
+    end
     for _, inst in pairs(instances) do
       if not inst.closed then
-        if inst.scope == "all" or not payload or not payload.session_id or payload.session_id == inst.session_id then
-          inst.stats.events = inst.stats.events + 1
-          schedule_refresh(inst)
+        local scope_match = (inst.scope == "all") or not ev_sid or ev_sid == inst.session_id
+        if scope_match then
+          -- Skip unrelated shell title/pwd/bell churn unless this pane is a tracked agent.
+          local relevant = is_structural or not is_noise or not ev_bid or (inst.tracked[ev_bid] ~= nil) or (inst.retained_errors[ev_bid] ~= nil)
+          if relevant then
+            if is_proc_or_exit then inst.force_l3 = true end
+            inst.stats.events = inst.stats.events + 1
+            schedule_refresh(inst)
+          end
         end
       end
     end
@@ -1706,6 +1990,10 @@ local bt = rex.block_type{
   description = "Live status of coding agents across a tab, session, or all Rex sessions",
   draw = function(b, ui)
     local inst = get_or_init_instance(b)
+    if inst.width ~= ui.width or inst.height ~= ui.height then
+      inst.render_seq = inst.render_seq + 1
+    end
+    local drawn_seq = inst.render_seq
     inst.width = ui.width
     inst.height = ui.height
     inst.mode = (ui.width < 60) and "narrow" or "wide"
@@ -1725,6 +2013,7 @@ local bt = rex.block_type{
     local sel_idx = sync_selection(inst)
     render_board(inst, board, sel_idx)
     render_footer(inst, ftr, ui.width)
+    inst.draw_seq = drawn_seq
   end,
   close = function(b)
     local inst = instances[b.id]
@@ -1739,7 +2028,17 @@ local bt = rex.block_type{
     inst.anim_timer = nil
     inst.debounce_armed = false
     last_closed_stats[b.id] = inst.stats
+    last_closed_order[#last_closed_order + 1] = b.id
+    if #last_closed_order > MAX_CLOSED_STATS then
+      local old_id = table.remove(last_closed_order, 1)
+      if old_id then last_closed_stats[old_id] = nil end
+    end
     instances[b.id] = nil
+    if next(instances) == nil then
+      shared_view_cache = {}
+      shared_proc_cache = {}
+      l3_cache = {}
+    end
   end,
 }
 
@@ -1750,7 +2049,52 @@ bt.on.resize = function(b, ev)
     if ev.height then inst.height = ev.height end
     inst.mode = (inst.width < 60) and "narrow" or "wide"
   end
+  inst.render_seq = inst.render_seq + 1
   b:redraw()
+end
+
+bt.on.mouse = function(b, ev)
+  if type(ev) ~= "table" then return false end
+  local inst = get_or_init_instance(b)
+  local kind, x, y = ev.kind, tonumber(ev.x), tonumber(ev.y)
+  if inst.help_open then
+    if kind == "press" and ev.button == "left" then
+      inst.help_open = false
+      inst.render_seq = inst.render_seq + 1
+      b:redraw()
+      return true
+    end
+    return false
+  end
+  if kind == "wheel" then
+    local dy = tonumber(ev.dy)
+    if dy and dy ~= 0 then
+      move_selection(inst, dy > 0 and 1 or -1)
+      return true
+    end
+    return false
+  end
+  if kind == "press" and ev.button == "left" and x and y then
+    for _, h in ipairs(inst.hit_rows or {}) do
+      if x >= h.x1 and x <= h.x2 and y >= h.y1 and y <= h.y2 then
+        local now_m = mono_now()
+        local is_double = (inst.last_click_id == h.block_id) and (now_m - inst.last_click_t <= DOUBLE_CLICK_SEC)
+        inst.selected_id = h.block_id
+        inst.last_click_id = h.block_id
+        inst.last_click_t = now_m
+        inst.notice = nil
+        inst.render_seq = inst.render_seq + 1
+        if is_double then
+          local result = jump_to_item(inst, h.block_id)
+          if result.ok and result.board_layer_id and not inst.image_target then b:close() end
+        else
+          b:redraw()
+        end
+        return true
+      end
+    end
+  end
+  return false
 end
 
 bt.keys["j"] = function(b) move_selection(get_or_init_instance(b), 1) end
@@ -1769,13 +2113,35 @@ end
 bt.keys["d"] = function(b)
   local inst = get_or_init_instance(b)
   inst.detail_open = not inst.detail_open
+  inst.render_seq = inst.render_seq + 1
   b:redraw()
+end
+bt.keys["?"] = function(b)
+  local inst = get_or_init_instance(b)
+  inst.help_open = not inst.help_open
+  inst.render_seq = inst.render_seq + 1
+  b:redraw()
+end
+bt.keys["escape"] = function(b)
+  local inst = get_or_init_instance(b)
+  if inst.help_open then
+    inst.help_open = false
+    inst.render_seq = inst.render_seq + 1
+    b:redraw()
+  elseif inst.detail_open then
+    inst.detail_open = false
+    inst.render_seq = inst.render_seq + 1
+    b:redraw()
+  elseif inst.scope == "all" and not inst.image_target then
+    b:close()
+  end
 end
 bt.keys["x"] = function(b) dismiss_item(get_or_init_instance(b)) end
 bt.keys["r"] = function(b)
   local inst = get_or_init_instance(b)
   inst.notice = nil
-  refresh_instance(inst)
+  refresh_instance(inst, true)
+  inst.render_seq = inst.render_seq + 1
   b:redraw()
 end
 bt.keys["q"] = function(b) b:close() end
@@ -1787,6 +2153,8 @@ bt.methods["image_frame"] = {
     local inst = get_or_init_instance(b)
     return {
       target = inst.image_target,
+      seq = inst.render_seq,
+      draw_seq = inst.draw_seq,
       images = rex.json.array(inst.images or {}),
     }
   end,
@@ -1804,7 +2172,8 @@ bt.methods["refresh"] = {
   run = function(b)
     local inst = get_or_init_instance(b)
     inst.notice = nil
-    refresh_instance(inst)
+    refresh_instance(inst, true)
+    inst.render_seq = inst.render_seq + 1
     b:redraw()
     return make_snapshot(inst)
   end,
@@ -1819,6 +2188,7 @@ bt.methods["select"] = {
       for _, it in ipairs(inst.items) do
         if it.block_id == args.block_id then
           inst.selected_id = it.block_id
+          inst.render_seq = inst.render_seq + 1
           b:redraw()
           return { ok = true, selected_id = inst.selected_id }
         end
@@ -1829,6 +2199,7 @@ bt.methods["select"] = {
       local idx = math.floor(args.index)
       if idx >= 1 and idx <= #inst.items then
         inst.selected_id = inst.items[idx].block_id
+        inst.render_seq = inst.render_seq + 1
         b:redraw()
         return { ok = true, selected_id = inst.selected_id }
       end
@@ -1843,6 +2214,7 @@ bt.methods["toggle_detail"] = {
   run = function(b)
     local inst = get_or_init_instance(b)
     inst.detail_open = not inst.detail_open
+    inst.render_seq = inst.render_seq + 1
     b:redraw()
     return { detail_open = inst.detail_open }
   end,

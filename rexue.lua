@@ -78,7 +78,7 @@ local function projects(config)
             path = path, title = (basename(root) or "") .. "/" .. entry.name,
             job = check(rex.exec.start(git_args(path, "rev-parse", "--show-toplevel"))),
           }
-          if #pending == 6 then collect() end
+          if #pending == 12 then collect() end
         end
       end
     end
@@ -213,8 +213,12 @@ end
 
 -- Recompute association from live directories, including subdirectories. A renamed
 -- tab still matches. A terminal that has left the checkout no longer belongs to it.
-local function matches(repo, sid, path)
+local function matches(repo, sid, path, top_cache)
+  top_cache = top_cache or {}
   local found, snapshot = {}, view(sid)
+  local candidates = {}
+  local to_resolve = {}
+  local queued = {}
   for _, window in ipairs(snapshot.windows or {}) do
     local panes = blocks(window)
     for _, b in ipairs(panes) do
@@ -222,12 +226,43 @@ local function matches(repo, sid, path)
         local p = process(sid, b.block_id)
         local fg = p.foreground
         local cwd = fg and fg.cwd and fs.realpath(fg.cwd)
-        if cwd and inside(cwd, path) and top(cwd) == path then
-          found[#found + 1] = { session = sid, window = window.window_id, block = b.block_id,
-            pid = fg.pid, name = fg.name, panes = #panes, windows = #snapshot.windows }
-          break
+        if cwd and inside(cwd, path) then
+          candidates[#candidates + 1] = {
+            session = sid, window = window.window_id, block = b.block_id,
+            cwd = cwd, pid = fg.pid, name = fg.name, panes = #panes, windows = #snapshot.windows,
+          }
+          if top_cache[cwd] == nil and not queued[cwd] then
+            queued[cwd] = true
+            to_resolve[#to_resolve + 1] = cwd
+          end
         end
       end
+    end
+  end
+  -- Resolve distinct candidate cwds concurrently via rex.exec.start when available.
+  if #to_resolve > 1 and type(rex.exec) == "table" and type(rex.exec.start) == "function" then
+    local pending = {}
+    for _, cwd in ipairs(to_resolve) do
+      pending[#pending + 1] = { cwd = cwd, job = check(rex.exec.start(git_args(cwd, "rev-parse", "--show-toplevel"))) }
+    end
+    for _, item in ipairs(pending) do
+      local r = check(item.job:wait())
+      check(r.ok, r.stderr ~= "" and r.stderr or "Git failed in " .. item.cwd)
+      top_cache[item.cwd] = (r.stdout:gsub("\n$", ""))
+    end
+  else
+    for _, cwd in ipairs(to_resolve) do
+      top_cache[cwd] = top(cwd)
+    end
+  end
+  local matched_win = {}
+  for _, c in ipairs(candidates) do
+    if not matched_win[c.window] and top_cache[c.cwd] == path then
+      matched_win[c.window] = true
+      found[#found + 1] = {
+        session = c.session, window = c.window, block = c.block,
+        pid = c.pid, name = c.name, panes = c.panes, windows = c.windows,
+      }
     end
   end
   return found
@@ -295,9 +330,10 @@ local shells = { bash = true, zsh = true, sh = true, fish = true, nu = true, das
 
 local function close_target(repo, sid, path)
   local target
+  local top_cache = {}
   local sessions = check(rex.call("session.list"))
   for _, session in ipairs(sessions.sessions or {}) do
-    for _, tab in ipairs(matches(repo, session.session_id, path)) do
+    for _, tab in ipairs(matches(repo, session.session_id, path, top_cache)) do
       check(not target, "Multiple tabs use this worktree. Close the extra tabs first.")
       target = tab
     end

@@ -16,7 +16,7 @@ end
 function M.open(directory)
   if directory == nil then directory = M.default_dir() end
   if type(directory) == "string" then directory = directory:gsub("/+$", "") end
-  return setmetatable({ directory = directory, seen = {} }, Store)
+  return setmetatable({ directory = directory, seen = {}, file_cache = {} }, Store)
 end
 
 local function valid_id(id)
@@ -49,13 +49,28 @@ local function read_note(path, id)
   return { id = id, text = text, updated = stat.mtime }
 end
 
-local function list(self)
-  local notes, seen = {}, {}
+local function list(self, cleanup, opts)
+  local force = type(opts) == "table" and opts.force == true
+  local notes, seen, next_cache = {}, {}, {}
+  local prev_cache = self.file_cache or {}
   for _, entry in ipairs(check(fs.list(self.directory))) do
     local id = entry.name:match("^(.+)%.md$")
     if valid_id(id) then
-      local note = read_note(self.directory .. "/" .. entry.name, id)
+      local path = self.directory .. "/" .. entry.name
+      check(fs.realpath(path) == path, "Note missing or unsafe: " .. path)
+      local stat = check(fs.stat(path))
+      check(stat.kind == "file", "Unsafe note file: " .. path)
+      local cached = prev_cache[id]
+      local note
+      if not force and cached and cached.mtime == stat.mtime and cached.size == stat.size then
+        note = cached.note
+      else
+        local text = check(fs.read(path))
+        check(#text == stat.size and valid_text(text), "Cannot read complete UTF-8 note: " .. path)
+        note = { id = id, text = text, updated = stat.mtime }
+      end
       notes[#notes + 1], seen[id] = note, note.text
+      next_cache[id] = { mtime = stat.mtime, size = stat.size, note = note }
     end
   end
   table.sort(notes, function(a, b)
@@ -63,6 +78,7 @@ local function list(self)
     return a.updated > b.updated
   end)
   self.seen = seen
+  self.file_cache = next_cache
   return notes
 end
 
@@ -107,7 +123,11 @@ local function save(self, cleanup, id, text)
   cleanup.draft = nil
   id = id or generated
   self.seen[id] = text
-  return { id = id, text = text, updated = stat.mtime }
+  local record = { id = id, text = text, updated = stat.mtime }
+  if self.file_cache then
+    self.file_cache[id] = { mtime = stat.mtime, size = stat.size, note = record }
+  end
+  return record
 end
 
 local function delete(self, cleanup, id)
@@ -115,6 +135,7 @@ local function delete(self, cleanup, id)
   local path = lock_note(self, cleanup, id, false)
   check(os.remove(path))
   self.seen[id] = nil
+  if self.file_cache then self.file_cache[id] = nil end
   return true
 end
 
@@ -132,8 +153,8 @@ local function run(self, operation, ...)
   return result
 end
 
-function Store:list()
-  return run(self, list)
+function Store:list(opts)
+  return run(self, list, opts)
 end
 
 function Store:save(id, text)

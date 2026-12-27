@@ -8,6 +8,8 @@ local syntax = dofile(plugin_dir .. "/rexue_diff_syntax.lua")
 -- rex.exec is a callable table in Rex's luablock VM, and rex.time_left() returns seconds.
 git_mod.configure{
   exec = function(argv, opts) return rex.exec(argv, opts) end,
+  exec_start = (type(rex.exec) == "table" and type(rex.exec.start) == "function")
+    and function(argv, opts) return rex.exec.start(argv, opts) end or nil,
   fs = rex.fs,
   time_left = function()
     local sec = rex.time_left()
@@ -24,6 +26,7 @@ local HSCROLL_STEP = 4
 local HSCROLL_FAST = 16
 local DEBOUNCE_SEC = 0.08
 local PAINT_CACHE_MAX = 512
+local DIFF_CACHE_MAX = 32
 local WHEEL_SCROLL_LINES = 3
 local MAX_FILES = (git_mod.constants and git_mod.constants.MAX_STATUS_ENTRIES) or 2000
 
@@ -122,31 +125,34 @@ local function build_code_palette(mode)
   local S = rex.tui.style
   local d, l = TOKENS.dark, TOKENS.light
   local roles = { "plain", "keyword", "constant", "type", "func", "number", "string", "comment" }
-  local function tokens_for(surf_key)
+  local function tokens_for(tbl, surf_key)
     local out = {}
     for _, role in ipairs(roles) do
       out[role] = S{
         fg = pick(mode, d.syntax[role], l.syntax[role]),
-        bg = pick(mode, d.surfaces[surf_key], l.surfaces[surf_key]),
+        bg = pick(mode, d[tbl][surf_key], l[tbl][surf_key]),
         italic = (role == "comment"),
       }
     end
     return out
   end
   local word_tokens = {
-    ctx = tokens_for("ctx"),
-    change = tokens_for("change_word"),
-    add = tokens_for("add_word"),
-    del = tokens_for("del_word"),
+    ctx = tokens_for("surfaces", "ctx"),
+    change = tokens_for("surfaces", "change_word"),
+    add = tokens_for("surfaces", "add_word"),
+    del = tokens_for("surfaces", "del_word"),
   }
   local p = {}
   for _, kind in ipairs({ "ctx", "change", "add", "del" }) do
-    local base = tokens_for(kind)
+    local base = tokens_for("surfaces", kind)
     local wbase = word_tokens[kind]
+    local cbase = tokens_for("cursor_bg", kind)
     local d_edge, l_edge = d.edge[kind], l.edge[kind]
     p[kind] = {
       text = base.plain,
       style = function(role, hl) return hl and wbase[role] or base[role] end,
+      -- Uniform cursor_bg across the active cursor row while preserving syntax fg colors.
+      cursor_style = function(role, hl) return hl and wbase[role] or cbase[role] end,
       number = S{ fg = pick(mode, d.gutter[kind], l.gutter[kind]), bg = pick(mode, d.surfaces[kind], l.surfaces[kind]) },
       cursor = S{ fg = pick(mode, d.cursor[kind], l.cursor[kind]), bg = pick(mode, d.cursor_bg[kind], l.cursor_bg[kind]), bold = true },
       cursor_bg = S{ fg = pick(mode, d.syntax.plain, l.syntax.plain), bg = pick(mode, d.cursor_bg[kind], l.cursor_bg[kind]) },
@@ -304,9 +310,14 @@ local function repeat_spacer(w)
   return string.rep("· ", pairs) .. ((w % 2 == 1) and "·" or "")
 end
 
--- Early-exit display-width check: O(limit) even on pathological multi-KB lines.
+-- Fast ASCII path + early-exit display-width check: O(limit) even on multi-KB lines.
 local function exceeds_cols(text, limit)
   if not text or text == "" or limit < 0 then return false end
+  if not text:find("[\t\128-\255]") then
+    -- Check control chars only when length could exceed limit.
+    if #text <= limit then return false end
+    if not text:find("%c") then return true end
+  end
   local tabstop = (git_mod.constants and git_mod.constants.TABSTOP) or 4
   local col = 0
   local i = 1
@@ -378,8 +389,11 @@ end
 
 local function sidebar_visible(self)
   if self.state.show_sidebar == false or not file_list_fits(self) then return false end
-  if auto_collapsed_band(self) and not self.cache.sidebar_forced and not filter_visible(self) then
-    return false
+  if auto_collapsed_band(self) then
+    if self.cache.sidebar_band_override ~= nil then
+      return self.cache.sidebar_band_override
+    end
+    return filter_visible(self)
   end
   return true
 end
@@ -495,8 +509,18 @@ local function rebuild_tree(self, prefer_key)
     return
   end
   local q = self.cache.filter_query or ""
-  local collapsed = (q ~= "") and {} or (self.cache.collapsed_groups or {})
-  local all_rows = git_mod.build_tree_rows(data.groups or {}, collapsed, self.state.flat == true)
+  local all_rows
+  if q ~= "" then
+    -- Reuse cached uncollapsed row list while filtering so typing never re-sorts the trie.
+    local sig = tostring(self.cache.refresh_count or 0) .. ":" .. tostring(self.state.flat == true)
+    if self.cache.filter_base_sig ~= sig or not self.cache.filter_base_rows then
+      self.cache.filter_base_sig = sig
+      self.cache.filter_base_rows = git_mod.build_tree_rows(data.groups or {}, {}, self.state.flat == true)
+    end
+    all_rows = self.cache.filter_base_rows
+  else
+    all_rows = git_mod.build_tree_rows(data.groups or {}, self.cache.collapsed_groups or {}, self.state.flat == true)
+  end
   self.cache.tree_rows_all = all_rows
   local rows, matched
   if q ~= "" then
@@ -537,6 +561,7 @@ end
 
 local function clear_paint_cache(self)
   self.cache.paint_cache = {}
+  self.cache.paint_cache_prev = {}
   self.cache.paint_cache_count = 0
 end
 
@@ -657,6 +682,23 @@ local function ensure_cursor_visible(self)
   self.cache.diff_scroll = scr
 end
 
+local function put_diff_cache(self, key, data)
+  local cache = self.cache.diff_cache
+  local order = self.cache.diff_cache_order
+  if not order then
+    order = {}
+    self.cache.diff_cache_order = order
+  end
+  if not cache[key] then
+    order[#order + 1] = key
+    if #order > DIFF_CACHE_MAX then
+      local evict = table.remove(order, 1)
+      if evict then cache[evict] = nil end
+    end
+  end
+  cache[key] = data
+end
+
 local function load_entry_diff(self, entry, force, preserve_scroll)
   cancel_pending_load(self)
   if not entry then
@@ -685,12 +727,30 @@ local function load_entry_diff(self, entry, force, preserve_scroll)
       }
     else
       cached = data
-      self.cache.diff_cache[entry.key] = data
+      local saved_folds = self.cache.expanded_folds[entry.key]
+      if saved_folds and next(saved_folds) and git_mod.expand_fold then
+        for fid, on in pairs(saved_folds) do
+          if on then pcall(git_mod.expand_fold, self.state.repo, data, fid) end
+        end
+      end
+      put_diff_cache(self, entry.key, data)
     end
   end
   self.cache.active_diff = cached
   local rw = self.cache.last_right_w or 100
   rebuild_view(self, effective_layout(self, rw), preserve_scroll)
+end
+
+local function flush_pending_load(self)
+  local pending_key = self.cache.pending_key
+  if not pending_key then return end
+  cancel_pending_load(self)
+  for _, r in ipairs(self.cache.tree_rows or {}) do
+    if r.kind == "file" and r.entry and r.entry.key == pending_key then
+      load_entry_diff(self, r.entry, false, false)
+      return
+    end
+  end
 end
 
 -- Schedule a cold diff load with 80ms debounce; warm cache hits load immediately.
@@ -777,6 +837,9 @@ local function refresh_repo(self, keep_msg)
   end
   self.cache.repo_data = data
   self.cache.diff_cache = {}
+  self.cache.diff_cache_order = {}
+  self.cache.filter_base_sig = nil
+  self.cache.filter_base_rows = nil
   syntax.clear_cache()
   self.cache.refresh_count = (self.cache.refresh_count or 0) + 1
   rebuild_tree(self, prev_key)
@@ -821,27 +884,30 @@ local function step_file(self, delta)
   end
 end
 
+local function upper_bound_idx(list, cur, get_val)
+  local lo, hi, ans = 1, #list, 1
+  while lo <= hi do
+    local mid = math.floor((lo + hi) / 2)
+    if get_val(list[mid]) <= cur then
+      ans = mid
+      lo = mid + 1
+    else
+      hi = mid - 1
+    end
+  end
+  return ans
+end
+
 local function current_hunk_index(self)
   local hunks = self.cache.view_hunks or {}
   if #hunks == 0 then return 0, 0 end
-  local cur = self.cache.diff_cursor or 1
-  local active = 1
-  for i, pos in ipairs(hunks) do
-    if cur >= pos then active = i end
-  end
-  return active, #hunks
+  return upper_bound_idx(hunks, self.cache.diff_cursor or 1, function(v) return v end), #hunks
 end
 
 local function current_change(self)
   local blocks = self.cache.sbs and self.cache.sbs.blocks or {}
   if #blocks == 0 then return 0, 0 end
-  local cur = self.cache.diff_cursor or 1
-  local index = 1
-  for i, block in ipairs(blocks) do
-    if block.first > cur then break end
-    index = i
-  end
-  return index, #blocks
+  return upper_bound_idx(blocks, self.cache.diff_cursor or 1, function(b) return b.first end), #blocks
 end
 
 local function jump_hunk(self, delta)
@@ -886,23 +952,32 @@ end
 local function toggle_fold_at_cursor(self)
   local diff_data = self.cache.active_diff
   local rows = self.cache.view_rows or {}
-  local r = rows[self.cache.diff_cursor or 1]
+  local cur = self.cache.diff_cursor or 1
+  local r = rows[cur]
   if not diff_data or not r or not r.fold_id then return false end
   local fold_id = r.fold_id
   local key = diff_data.entry.key
   local folds = self.cache.expanded_folds[key] or {}
   local expanding = not folds[fold_id]
+  if expanding and git_mod.expand_fold then
+    local ok, expanded = pcall(git_mod.expand_fold, self.state.repo, diff_data, fold_id)
+    if not ok or not expanded then
+      self.cache.status_msg = "Cannot expand unchanged lines"
+      return false
+    end
+  end
+  local rel_y = cur - (self.cache.diff_scroll or 1)
   folds[fold_id] = expanding or nil
   self.cache.expanded_folds[key] = folds
-  if git_mod.expand_fold and expanding then
-    pcall(git_mod.expand_fold, self.state.repo, diff_data, fold_id)
-  end
   local layout = effective_layout(self, self.cache.last_right_w or 100)
   rebuild_view(self, layout, true)
   if not expanding then
     for i, vr in ipairs(self.cache.view_rows or {}) do
       if vr.kind == "fold" and vr.fold_id == fold_id then
         self.cache.diff_cursor = i
+        local h = math.max(1, self.cache.last_diff_h or 10)
+        local max_scr = math.max(1, #(self.cache.view_rows or {}) - h + 1)
+        self.cache.diff_scroll = math.max(1, math.min(max_scr, i - rel_y))
         break
       end
     end
@@ -926,9 +1001,24 @@ local function toggle_all_folds(self)
   end
   if #fold_ids == 0 then return end
   if any_collapsed then
-    for _, fid in ipairs(fold_ids) do folds[fid] = true end
     if git_mod.expand_all_folds then
-      pcall(git_mod.expand_all_folds, self.state.repo, diff_data)
+      local ok, cnt = pcall(git_mod.expand_all_folds, self.state.repo, diff_data)
+      if not ok or (cnt or 0) == 0 then
+        -- Check whether any fold already had expanded_lines before reporting failure.
+        local any_ready = false
+        for _, ln in ipairs(diff_data.lines) do
+          if ln.kind == "fold" and ln.expanded_lines then any_ready = true; break end
+        end
+        if not any_ready then
+          self.cache.status_msg = "Cannot expand unchanged lines"
+          return
+        end
+      end
+    end
+    for _, ln in ipairs(diff_data.lines) do
+      if ln.kind == "fold" and ln.fold_id and ln.expanded_lines then
+        folds[ln.fold_id] = true
+      end
     end
     self.cache.status_msg = "Expanded all unchanged regions"
   else
@@ -961,21 +1051,33 @@ end
 --------------------------------------------------------------------------------
 -- Bounded Shared Syntax Paint Cache (sbs + unified)
 --------------------------------------------------------------------------------
-local function cached_paint(self, cache_key, path, text, spans, start_col, code_w, style_fn)
+local function cached_paint(self, cache_key, path, text, spans, start_col, code_w, style_fn, is_cur)
   local sig = (self.cache.scheme or "auto") .. ":" .. tostring(self.cache.hscroll or 0)
   if self.cache.paint_sig ~= sig then
     self.cache.paint_sig = sig
     clear_paint_cache(self)
   end
-  local full_key = tostring(start_col) .. ":" .. tostring(code_w) .. ":" .. tostring(cache_key)
+  local full_key = (is_cur and "c:" or "") .. tostring(start_col) .. ":" .. tostring(code_w) .. ":" .. tostring(cache_key)
   local cache = self.cache.paint_cache
   local hit = cache and cache[full_key]
   if hit then return hit end
-  local parts = syntax.paint(path, text, spans, start_col, code_w, git_mod, style_fn)
+  local prev = self.cache.paint_cache_prev
+  if prev then
+    hit = prev[full_key]
+    if hit then
+      cache[full_key] = hit
+      self.cache.paint_cache_count = (self.cache.paint_cache_count or 0) + 1
+      return hit
+    end
+  end
+  local parts = syntax.paint(path, text, spans, start_col, code_w, git_mod, style_fn, true)
   if cache then
     if (self.cache.paint_cache_count or 0) >= PAINT_CACHE_MAX then
-      clear_paint_cache(self)
-      cache = self.cache.paint_cache
+      -- Two-generation swap cache prevents full-wipe cliff spikes while scrolling.
+      self.cache.paint_cache_prev = cache
+      cache = {}
+      self.cache.paint_cache = cache
+      self.cache.paint_cache_count = 0
     end
     cache[full_key] = parts
     self.cache.paint_cache_count = (self.cache.paint_cache_count or 0) + 1
@@ -1219,9 +1321,13 @@ local function draw_file_list(self, pane, p, hit)
   end
 
   local q = self.cache.filter_query or ""
-  if filter_visible(self) and pane.height >= 2 then
+  if filter_visible(self) and (pane.height >= 2 or self.cache.filter_mode) then
     local fbar
-    fbar, pane = pane:cut_top(1)
+    if pane.height >= 2 then
+      fbar, pane = pane:cut_top(1)
+    else
+      fbar = pane
+    end
     fbar:fill(p.filter_bg)
     local count_str = self.cache.filter_match_count ~= nil and (" " .. tostring(self.cache.filter_match_count) .. " ") or ""
     local max_q = math.max(0, fbar.width - 3 - #count_str - (self.cache.filter_mode and 1 or 0))
@@ -1235,6 +1341,12 @@ local function draw_file_list(self, pane, p, hit)
     end
     if count_str ~= "" and #count_str < fbar.width - 4 then
       fbar:print_right(1, p.filter_dim(count_str))
+    end
+    if pane == fbar then
+      hit.side_row0 = 2 + pane_h
+      hit.side_w = pane.width
+      hit.side_h = 0
+      return
     end
   end
 
@@ -1447,11 +1559,12 @@ local function draw_unified_row(self, line_frame, p, r, idx, gw, is_cur, hscroll
   local num_st = is_cur and code_st.cursor or code_st.number
   local sign_ch = kind == "add" and "+" or kind == "del" and "-" or " "
   local sign_st = is_conflict and p.conflict_sign or code_st.sign
+  -- Exact column accounting: mark(1) + old(gw) + │(1) + new(gw) + " "(1) + sign(2) = 2*gw + 5.
   local prefix_w = compact and (gw + 4) or (2 * gw + 5)
   local code_w = math.max(0, w - prefix_w)
 
   local raw_txt = r.text or ""
-  local clip_l = hscroll > 0 and code_w >= 4
+  local clip_l = hscroll > 0 and code_w >= 4 and raw_txt ~= ""
   local clip_r = code_w >= 4 and exceeds_cols(raw_txt, hscroll + code_w)
   local inner_w = code_w - (clip_l and 1 or 0) - (clip_r and 1 or 0)
   local start_col = hscroll + (clip_l and 1 or 0)
@@ -1461,7 +1574,8 @@ local function draw_unified_row(self, line_frame, p, r, idx, gw, is_cur, hscroll
     local txt = git_mod.slice_cols(raw_txt, start_col, inner_w, rex.text.width, rex.text.truncate)
     parts[#parts + 1] = (is_cur and p.conflict_cur or p.conflict)(txt)
   else
-    local painted = cached_paint(self, idx, path, raw_txt, r.spans, start_col, inner_w, code_st.style)
+    local style_fn = is_cur and code_st.cursor_style or code_st.style
+    local painted = cached_paint(self, idx, path, raw_txt, r.spans, start_col, inner_w, style_fn, is_cur)
     for i = 1, #painted do parts[#parts + 1] = painted[i] end
   end
   if compact then
@@ -1550,7 +1664,7 @@ local function draw_sbs_aligned_row(self, line_frame, p, r, idx, gw, is_cur, hsc
     local prefix_w = gw + 4
     local code_w = math.max(0, w - prefix_w)
     local raw_txt = text or ""
-    local clip_l = hscroll > 0 and code_w >= 4
+    local clip_l = hscroll > 0 and code_w >= 4 and raw_txt ~= ""
     local clip_r = code_w >= 4 and exceeds_cols(raw_txt, hscroll + code_w)
     local inner_w = code_w - (clip_l and 1 or 0) - (clip_r and 1 or 0)
     local start_col = hscroll + (clip_l and 1 or 0)
@@ -1562,7 +1676,8 @@ local function draw_sbs_aligned_row(self, line_frame, p, r, idx, gw, is_cur, hsc
         parts[#parts + 1] = (is_cur and p.conflict_cur or p.conflict)(txt)
       else
         local side_path = is_old and (current_entry(self).orig_path or path) or path
-        local painted = cached_paint(self, is_old and -idx or idx, side_path, raw_txt, spans, start_col, inner_w, st.style)
+        local style_fn = is_cur and st.cursor_style or st.style
+        local painted = cached_paint(self, is_old and -idx or idx, side_path, raw_txt, spans, start_col, inner_w, style_fn, is_cur)
         for i = 1, #painted do parts[#parts + 1] = painted[i] end
       end
     end
@@ -1593,12 +1708,12 @@ local function draw_diff_body(self, body, p, layout, hit, show_rail)
 
   if not diff_data then
     local msg = self.cache.error_msg or "Select a file to inspect its diff"
-    body:print(2, 2, p.stat_dim(msg))
+    body:print(2, math.min(2, body.height), p.stat_dim(rex.text.truncate(msg, math.max(1, body.width - 2))))
     return
   end
   if #rows == 0 then
     local msg = diff_data.notice or "No differences"
-    body:print(2, 2, p.stat_dim(msg))
+    body:print(2, math.min(2, body.height), p.stat_dim(rex.text.truncate(msg, math.max(1, body.width - 2))))
     return
   end
   if is_notice_only then
@@ -1643,34 +1758,46 @@ local function draw_diff_body(self, body, p, layout, hit, show_rail)
   end
 end
 
-local function draw_help(body, p)
-  local items = {
-    { "Tab", "Switch focus between file list and diff" },
-    { "j / k / ↑ / ↓", "Move selection or scroll diff" },
-    { "] / [", "Next / previous change (unified: hunk)" },
-    { "n / p  (} / {)", "Next / previous file" },
-    { "Enter / Space", "Open file or toggle group / dir / fold" },
-    { "/", "Live file filter in sidebar" },
-    { "z / f", "Expand / collapse all unchanged regions" },
-    { "m", "Toggle Grouped / Combined (HEAD vs WT)" },
-    { "t", "Toggle Tree / Flat file list" },
-    { "b", "Show / hide file list" },
-    { "v", "Cycle layout: auto → sbs → unified" },
-    { "c", "Switch dark / light colors" },
-    { "h / l  (H / L)", "Horizontal scroll 4 cols (16 cols)" },
-    { "0", "Reset horizontal scroll" },
-    { "Mouse", "Wheel scroll; click file, line, fold, rail" },
-    { "r", "Refresh repository status and diff" },
-    { "? / Esc / q", "Toggle help / clear filter or msg / close" },
-  }
+local HELP_ITEMS = {
+  { "Tab", "Switch focus between file list and diff" },
+  { "j / k / ↑ / ↓", "Move selection or scroll diff" },
+  { "d / u / PgDn/Up", "Scroll half-page down / up" },
+  { "g / G", "Jump to top / bottom" },
+  { "] / [", "Next / previous change (unified: hunk)" },
+  { "n / p  (} / {)", "Next / previous file" },
+  { "Enter / Space", "Open file or toggle group / dir / fold" },
+  { "/", "Live file filter in sidebar" },
+  { "z / f", "Expand / collapse all unchanged regions" },
+  { "m", "Toggle Grouped / Combined (HEAD vs WT)" },
+  { "t", "Toggle Tree / Flat file list" },
+  { "b", "Show / hide file list" },
+  { "v", "Cycle layout: auto → sbs → unified" },
+  { "c", "Cycle theme: auto → dark → light" },
+  { "h / l  (H / L)", "Horizontal scroll 4 cols (16 cols)" },
+  { "0", "Reset horizontal scroll" },
+  { "Mouse", "Wheel scroll; click file, line, fold, rail" },
+  { "r", "Refresh repository status and diff" },
+  { "? / Esc / q", "Toggle help / clear filter or msg / close" },
+}
+
+local function draw_help(self, body, p)
   body:fill(p.help_bg)
   local hdr, rest = body:cut_top(1)
   hdr:fill(p.help_title)
   hdr:print(2, 1, p.help_title("Rexue Diff — Keyboard Shortcuts (read-only)"))
+  local avail = math.max(1, rest.height - 1)
+  local max_scroll = math.max(1, #HELP_ITEMS - avail + 1)
+  local scr = math.max(1, math.min(max_scroll, self.cache.help_scroll or 1))
+  self.cache.help_scroll = scr
+  self.cache.help_max_scroll = max_scroll
+  if max_scroll > 1 then
+    hdr:print_right(1, p.help_title(string.format(" %d-%d/%d ", scr, math.min(#HELP_ITEMS, scr + avail - 1), #HELP_ITEMS)))
+  end
   local y = 2
-  for _, it in ipairs(items) do
+  for idx = scr, #HELP_ITEMS do
     if y > rest.height then break end
-    rest:print(3, y, p.help_key(rex.text.pad(it[1], 18)), p.help_bg(it[2]))
+    local it = HELP_ITEMS[idx]
+    rest:print(3, y, p.help_key(rex.text.pad(it[1], 18)), p.help_bg(rex.text.truncate(it[2], math.max(1, rest.width - 22))))
     y = y + 1
   end
 end
@@ -1746,11 +1873,12 @@ local function draw_footer(self, foot, p)
         }
       end
     else
+      local nav_key = side_ok and "Tab" or (file_list_fits(self) and "b" or "n/p")
       local jump_lbl = self.cache.sbs and "change" or "hunk"
       local jump_short = self.cache.sbs and "chg" or "hunk"
       if w < 64 then
         items = {
-          { key = side_ok and "Tab" or (file_list_fits(self) and "b" or "n/p"), label = "files" },
+          { key = nav_key, label = "files" },
           { key = "]/[", label = jump_short },
           { key = "v", label = "mode" },
           { key = "?", label = "help" },
@@ -1758,7 +1886,7 @@ local function draw_footer(self, foot, p)
         }
       elseif w < 90 then
         items = {
-          { key = "Tab", label = "files" },
+          { key = nav_key, label = "files" },
           { key = "j/k", label = "scroll" },
           { key = "]/[", label = jump_short },
           { key = "n/p", label = "file" },
@@ -1768,7 +1896,7 @@ local function draw_footer(self, foot, p)
         }
       elseif w < 114 then
         items = {
-          { key = "Tab", label = "files" },
+          { key = nav_key, label = "files" },
           { key = "j/k", label = "scroll" },
           { key = "]/[", label = jump_short },
           { key = "n/p", label = "file" },
@@ -1780,7 +1908,7 @@ local function draw_footer(self, foot, p)
         }
       else
         items = {
-          { key = "Tab", label = "files" },
+          { key = nav_key, label = "files" },
           { key = "j/k", label = "scroll" },
           { key = "]/[", label = jump_lbl },
           { key = "n/p", label = "file" },
@@ -1836,8 +1964,13 @@ local function handle_filter_key(self, ev)
   if k == "backspace" then
     local q = self.cache.filter_query or ""
     if #q > 0 then
+      local prev_key = self.state.selected_key
       self.cache.filter_query = drop_last_utf8(q)
       rebuild_tree(self, self.state.selected_key)
+      local r = current_tree_row(self)
+      if r and r.kind == "file" and r.entry and r.entry.key ~= prev_key then
+        schedule_entry_diff(self, r.entry)
+      end
     end
     return true
   end
@@ -1859,22 +1992,37 @@ end
 
 local function handle_key(self, ev)
   local k = ev.key or ""
-  local ch = (ev.text and #ev.text > 0) and ev.text or k
+  local has_mod = (ev.ctrl == true) or (ev.alt == true) or (ev.super == true)
+  local ch = (not has_mod and ev.text and #ev.text > 0) and ev.text or k
 
   if self.cache.help then
-    if ch == "?" or k == "esc" or ch == "q" then
+    if (not has_mod and ch == "?") or k == "esc" or (not has_mod and ch == "q") then
       self.cache.help = false
+      self.cache.help_scroll = 1
       return true
     end
-    return false
+    local max_scr = self.cache.help_max_scroll or 1
+    if k == "down" or (not has_mod and ch == "j") then
+      self.cache.help_scroll = math.min(max_scr, (self.cache.help_scroll or 1) + 1)
+      return true
+    elseif k == "up" or (not has_mod and ch == "k") then
+      self.cache.help_scroll = math.max(1, (self.cache.help_scroll or 1) - 1)
+      return true
+    end
+    return true
   end
 
   if self.cache.filter_mode then
     return handle_filter_key(self, ev)
   end
 
+  if has_mod then
+    return false
+  end
+
   if ch == "?" then
     self.cache.help = true
+    self.cache.help_scroll = 1
     return true
   end
   if k == "esc" then
@@ -1894,7 +2042,7 @@ local function handle_key(self, ev)
   if ch == "/" then
     if not file_list_fits(self) then return false end
     self.state.show_sidebar = true
-    if auto_collapsed_band(self) then self.cache.sidebar_forced = true end
+    if auto_collapsed_band(self) then self.cache.sidebar_band_override = true end
     self.state.focus = "files"
     self.cache.filter_mode = true
     return true
@@ -1902,8 +2050,14 @@ local function handle_key(self, ev)
   if k == "tab" then
     local side_ok = sidebar_visible(self)
     if side_ok then
-      self.state.focus = (self.state.focus == "files") and "diff" or "files"
+      if self.state.focus == "files" then
+        flush_pending_load(self)
+        self.state.focus = "diff"
+      else
+        self.state.focus = "files"
+      end
     else
+      flush_pending_load(self)
       self.state.focus = "diff"
     end
     return true
@@ -1938,11 +2092,16 @@ local function handle_key(self, ev)
     return true
   end
   if ch == "b" then
-    if auto_collapsed_band(self) and self.state.show_sidebar ~= false and not self.cache.sidebar_forced then
-      self.cache.sidebar_forced = true
+    if auto_collapsed_band(self) and self.state.show_sidebar ~= false then
+      local now_visible = sidebar_visible(self)
+      self.cache.sidebar_band_override = not now_visible
+      if now_visible then
+        self.state.focus = "diff"
+        self.cache.filter_mode = false
+      end
     else
       self.state.show_sidebar = not self.state.show_sidebar
-      self.cache.sidebar_forced = false
+      self.cache.sidebar_band_override = nil
       if not self.state.show_sidebar then
         self.state.focus = "diff"
         self.cache.filter_mode = false
@@ -1951,14 +2110,13 @@ local function handle_key(self, ev)
     return true
   end
   if ch == "c" then
-    local cur = self.cache.scheme
-    if cur == "light" then
-      self.state.scheme = "dark"
-    elseif cur == "dark" then
-      self.state.scheme = "light"
-    else
-      self.state.scheme = (self.cache.last_frame_dark == false) and "dark" or "light"
-    end
+    local cur = self.state.scheme or "auto"
+    local nxt
+    if cur == "auto" then nxt = "dark"
+    elseif cur == "dark" then nxt = "light"
+    else nxt = "auto" end
+    self.state.scheme = nxt
+    self.cache.status_msg = "Theme: " .. nxt
     return true
   end
   if ch == "v" then
@@ -2038,6 +2196,7 @@ local function handle_key(self, ev)
       if r and (r.kind == "group" or r.kind == "dir") then
         toggle_tree_row(self, r, false)
       elseif r and r.kind == "file" then
+        flush_pending_load(self)
         self.state.focus = "diff"
       end
       return true
@@ -2101,8 +2260,22 @@ end
 
 local function handle_mouse(self, ev)
   if type(ev) ~= "table" then return false end
-  if self.cache.help then return false end
   local kind, x, y = ev.kind, tonumber(ev.x), tonumber(ev.y)
+  if self.cache.help then
+    if kind == "wheel" then
+      local dy = tonumber(ev.dy)
+      if dy and dy ~= 0 then
+        local max_scr = self.cache.help_max_scroll or 1
+        self.cache.help_scroll = math.max(1, math.min(max_scr, (self.cache.help_scroll or 1) + (dy > 0 and 2 or -2)))
+        return true
+      end
+    elseif kind == "press" and ev.button == "left" then
+      self.cache.help = false
+      self.cache.help_scroll = 1
+      return true
+    end
+    return false
+  end
   if not x or not y then return false end
   local hit = self.cache.hit
   if not hit then return false end
@@ -2119,7 +2292,7 @@ local function handle_mouse(self, ev)
     and x >= (hit.diff_x_base or 0) + 1 and x <= (hit.diff_x_base or 0) + hit.diff_w
     and y >= (hit.diff_row0 or 3) and y <= (hit.diff_row0 or 3) + (hit.diff_h or 0) - 1
 
-  if kind == "move" and hit.stacked and in_side and ev.button ~= "right" and ev.button ~= "middle" then
+  if kind == "move" and hit.stacked and in_side and not self.cache.filter_mode and ev.button ~= "right" and ev.button ~= "middle" then
     local idx = self.cache.file_scroll + y - hit.side_row0
     local row = self.cache.tree_rows[idx]
     if not row or row.kind ~= "file" or idx == self.cache.file_sel then return false end
@@ -2184,6 +2357,7 @@ local function handle_mouse(self, ev)
       local max_scr = math.max(1, total - h + 1)
       self.cache.diff_scroll = math.max(1, math.min(max_scr, target - math.floor(h / 2)))
       self.state.focus = "diff"
+      self.cache.filter_mode = false
       return true
     elseif in_diff then
       local rows = self.cache.view_rows or {}
@@ -2321,7 +2495,7 @@ rex.block_type{
   },
   key = function(self, ev)
     if not self.cache.filter_mode then
-      if ev.key ~= "r" and ev.text ~= "m" and ev.text ~= "t" and ev.text ~= "v" and ev.text ~= "z" and ev.text ~= "f" then
+      if ev.key ~= "r" and ev.text ~= "m" and ev.text ~= "t" and ev.text ~= "v" and ev.text ~= "c" then
         self.cache.status_msg = nil
       end
     end
@@ -2337,7 +2511,7 @@ rex.block_type{
     self.cache.last_width = fw
     self.cache.last_height = fh
     if not auto_collapsed_band(self) then
-      self.cache.sidebar_forced = false
+      self.cache.sidebar_band_override = nil
     end
     local show_side = sidebar_visible(self)
     local stacked = show_side and narrow_frame(self)
@@ -2363,7 +2537,7 @@ rex.block_type{
 
     if self.cache.help then
       self.cache.hit = nil
-      draw_help(body, p)
+      draw_help(self, body, p)
       return
     end
 
