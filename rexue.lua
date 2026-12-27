@@ -555,10 +555,27 @@ end
 
 local function open_agents(ctx, scope)
   scope = scope or "tab"
-  check(ctx.client_id and ctx.session_id and not ctx.server, "Open Agents from a local Rex session")
+  check(ctx.session_id and not ctx.server and (ctx.client_id or scope == "all"),
+    "Open Agents from a local Rex session")
   local sid = ctx.session_id
   local anchor_window = find_block_window(sid, ctx.block_id)
   local layout = agents_layout(sid, scope, anchor_window)
+  if scope == "all" then
+    local wid = check(anchor_window or (not ctx.block_id and view(sid).active_window_id),
+      "Open Agents (All) from a window in this session")
+    local layer, err = rex.session.new_layer{
+      session_id = sid, window_id = wid,
+      bounds = { 0.1, 0.1, 0.8, 0.8 },
+      layout = layout, focus = true,
+    }
+    if not layer then error("Agents floating pane could not be opened. " .. tostring(err), 0) end
+    -- The layer already has focus in the invoking tab, including for CLI calls.
+    return {
+      reused = false, scope = scope, session_id = sid, window_id = wid, layer_id = layer.layer_id,
+      block_id = check(layer.block_ids and layer.block_ids[1], "Missing block ID for Agents floating pane"),
+    }
+  end
+
   local bid, wid
   if anchor_window and rex.session.new_split then
     local split = rex.session.new_split{

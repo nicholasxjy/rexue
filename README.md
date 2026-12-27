@@ -32,6 +32,9 @@ do
   local dir = rex.fs.script_dir()
   dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml", { diff = true, agents = true, notes = true })
 end
+
+-- Optional shortcut for Agents (All)
+-- rex.bind("alt+a", "rexue_agents_all")
 ```
 
 Run `rex config check && rex config reload`, then open the Command Palette (check `client.palette.toggle` in `rex keymap`).
@@ -146,7 +149,9 @@ Run **Diff** from a local terminal in a Git repository, worktree, or subdirector
 
 ## Agents
 
-Live right-split dashboard (`rexue.agents.view`) in three scopes: **Tab** (**Agents**), **Session** (**Agents (Session)**), and **All sessions** (**Agents (All)**). Every invocation opens a new split pane (falling back to a new tab if unsplittable).
+**Agents** (current tab) and **Agents (Session)** (current session) open the live dashboard (`rexue.agents.view`) in a new right split each time, falling back to a new tab if splitting is unavailable.
+
+**Agents (All)** opens a new floating pane over the current tab and lists agents across all sessions. You can also run `rex do rexue_agents_all` in a Rex terminal. Press `Enter` to jump to the selected agent. A successful jump closes the floating dashboard, even when the agent is in another tab or session. If the jump fails, the dashboard stays open.
 
 - **Board**: Responsive card grid with animated bees, Activity feed, and Message panel; switches to a compact text list in narrow panes. The header displays the scope; session- and all-session panes label each card with its `tab` or `session · tab`.
 - **Urgency and lifecycle**: Sorted `blocked > error > working > done > idle > unknown` (ties by latest update, then block ID). Unread `done` and exited `error` entries stay visible until jumped to (`Enter`) or dismissed (`x`); normal exits clear automatically.
@@ -172,5 +177,5 @@ On macOS or Linux with a local Unix socket, place `rexue_agents_kitty.lua` and a
 - **Native client checklist:** Use a disposable repository containing staged, modified, deleted, renamed, untracked, binary, CJK-named, and multi-hunk files:
   1. **Projects & Worktrees:** Open a project, run **Worktrees → New Worktree**, verify **← Back** creates nothing, then create a checkout and confirm the tab's cwd and `git worktree list --porcelain`. Reopen it to verify tab reuse. Delete it and verify the original tab and branch remain.
   2. **Diff:** Open the right split and verify grouped sections, `→ new_name` renames, layout across `m`, `t`, `/`, `b`, `v`, and `z`, auto-unified (`< 100` diff cols), and reuse and refresh on re-invocation. Resize from 56 to 55 columns and check that the list moves above the preview. Drag across file rows, scroll each region, click a changed line, and widen the pane again to verify the selection stays put. In wide side-by-side mode, check sloped bands, word highlights, amber conflict markers, overview rail, `[`/`]`, `c` light/dark toggle, and CJK/tab alignment.
-  3. **Agents:** Open **Agents** (confirm tab scoping and that repeated opens create new panes), **Agents (Session)** (tab labels), and **Agents (All)** (session labels and cross-session `Enter` jump). Test responsive columns across widths (e.g., 55, 56, 84, and 112 cols), light/dark themes, row/item navigation, `d` details, jumping after renaming a target tab, `x` dismiss, and `q` close.
+  3. **Agents:** Open **Agents** (confirm tab scoping and that repeated opens create new panes), **Agents (Session)** (tab labels), and **Agents (All)** (floating pane in the invoking window, session labels, and automatic closure after same-tab and cross-session `Enter` jumps). Test responsive columns across widths (e.g., 55, 56, 84, and 112 cols), light/dark themes, row/item navigation, `d` details, jumping after renaming a target tab, `x` dismiss, and `q` close.
   4. Open **Notes** from the palette and confirm it opens on the **Notes list** (Page 1). Create a short note with mixed Chinese and English, a list, and a fenced code block, then press `Esc` to verify it lands on the **Preview** (Page 2). Test **← Back / Notes**, **Edit**, and **Del** (plus clickable **y Delete** / **Esc Cancel** and `u` undo) on both Page 1 and Page 2 across normal and narrow panes (e.g., 24, 32, and 40 columns), checking wrapping and CJK alignment. Run `rex notes` from the original terminal to confirm reuse, delete the test note, and verify the original terminal regains focus on close.

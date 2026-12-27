@@ -798,8 +798,10 @@ end
 local function find_block_in_view(view, bid)
   if not view or not bid then return nil end
   for _, w in ipairs(view.windows or {}) do
-    for _, blk in ipairs(list_window_blocks(w)) do
-      if blk.block_id == bid then return w end
+    for _, layer in ipairs(w.layers or {}) do
+      for _, blk in ipairs(layer.blocks or {}) do
+        if blk.block_id == bid then return w, layer end
+      end
     end
   end
   return nil
@@ -1216,6 +1218,26 @@ local function select_app_target(inst, target_sid, target_window, host_sid)
   return true
 end
 
+local function verified_board_layer(inst, host_view, jump)
+  if inst.scope ~= "all" then return end
+  local board_id = inst.image_target or inst.block_id
+  local host, layer = find_block_in_view(host_view, board_id)
+  if not layer or layer.kind ~= "floating" or board_id == jump.block_id then return end
+  if not layer.layer_id or layer.layer_id == "" then return end
+
+  -- Focus can race with a move. Recheck the target and the board's original float.
+  local view = session_view(jump.session_id)
+  if not view or view.session_id ~= jump.session_id or view.active_window_id ~= jump.window_id then return end
+  local dest = find_block_in_view(view, jump.block_id)
+  if not dest or dest.window_id ~= jump.window_id or dest.focused_block_id ~= jump.block_id then return end
+  if host_view.session_id ~= jump.session_id then view = session_view(host_view.session_id) end
+  if not view or view.session_id ~= host_view.session_id then return end
+  local source, current = find_block_in_view(view, board_id)
+  if source and source.window_id == host.window_id and current.kind == "floating" and current.layer_id == layer.layer_id then
+    return layer.layer_id
+  end
+end
+
 local function jump_to_item(inst, bid)
   local target_id = bid or inst.selected_id
   if not target_id then return { ok = false, reason = "no_selection" } end
@@ -1334,7 +1356,9 @@ local function jump_to_item(inst, bid)
 
   inst.notice = nil
   inst.block:redraw()
-  return { ok = true, session_id = target_sid, window_id = target_window, block_id = target_id }
+  local result = { ok = true, session_id = target_sid, window_id = target_window, block_id = target_id }
+  result.board_layer_id = verified_board_layer(inst, host_view, result)
+  return result
 end
 
 local function item_location(inst, it)
@@ -1737,7 +1761,11 @@ bt.keys["l"] = bt.keys["right"]
 bt.keys["h"] = bt.keys["left"]
 bt.keys["down"] = function(b) move_selection(get_or_init_instance(b), 1, true) end
 bt.keys["up"] = function(b) move_selection(get_or_init_instance(b), -1, true) end
-bt.keys["enter"] = function(b) jump_to_item(get_or_init_instance(b)) end
+bt.keys["enter"] = function(b)
+  local inst = get_or_init_instance(b)
+  local result = jump_to_item(inst)
+  if result.ok and result.board_layer_id and not inst.image_target then b:close() end
+end
 bt.keys["d"] = function(b)
   local inst = get_or_init_instance(b)
   inst.detail_open = not inst.detail_open

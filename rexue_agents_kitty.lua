@@ -276,7 +276,7 @@ local function jump()
       end
     end
   end
-  -- The controller rechecks membership after the client request completes.
+  -- Wait for the controller's reply before taking the same exit path as q.
   local focused = controller_method("jump", { block_id = selected })
   if not focused then return "Focus failed" end
   if not focused.ok then
@@ -285,6 +285,8 @@ local function jump()
     end
     return focused.reason == "pane_closed" and "Pane closed" or "Focus failed"
   end
+  return nil, scope == "all" and focused.board_layer_id and focused.board_layer_id == source.layer_id
+    and focused.session_id == dest_sid and focused.window_id == dest.window_id and focused.block_id == selected
 end
 
 -- Keypad Enter in application mode, or an unmodified Kitty key press.
@@ -384,7 +386,10 @@ local function run()
       key = enter_sequence(seq) and "\r" or (seq:match("^[%[O]([ABCD])$") and (ESC .. "[" .. seq:sub(2)))
     end
     if key == "\r" or key == "\n" then
-      notice, last = jump(), nil
+      local close_board
+      notice, close_board = jump()
+      if close_board then break end
+      last = nil
     elseif key and (#key > 1 or key:match("[hjklrdx]")) then
       if key == "d" then last_detail_open = not last_detail_open end
       controller_method("write", { data = key })

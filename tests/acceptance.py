@@ -148,6 +148,19 @@ class RexueBase(unittest.TestCase):
         return tab["block_ids"][0]
 
 
+class RexueAgentsCLI(RexueBase):
+    config = "init.lua"
+
+    def test_agents_all_opens_without_a_client_tab_switch(self):
+        self.wait_for_plugin("rexue.agents.view")
+        wid, bid = self.focus()
+        board = self.rex("do", "rexue_agents_all", "-s", self.sid, "-b", bid)
+        self.assertEqual(self.focus(), (wid, board["block_id"]))
+        tiled, layer = self.snapshot()["windows"][0]["layers"]
+        self.assertEqual(tiled["layout"]["block_id"], bid)
+        self.assertEqual((layer["kind"], layer["layer_id"]), ("floating", board["layer_id"]))
+
+
 class Rexue(RexueBase):
 
     def test_projects(self):
@@ -449,6 +462,63 @@ class Rexue(RexueBase):
                 lines.append(line)
         return lines
 
+    def agents_layers(self, wid):
+        return next(w["layers"] for w in self.snapshot()["windows"] if w["window_id"] == wid)
+
+    def assert_agents_right_split(self, wid, anchor, panel):
+        tiled, = self.agents_layers(wid)
+        self.assertEqual(tiled["kind"], "tiled")
+        split = tiled["layout"]["split"]
+        self.assertEqual(split["direction"], "horizontal")
+        self.assertEqual((split["before"]["block_id"], split["after"]["block_id"]), (anchor, panel))
+        self.assertEqual(self.focus(), (wid, panel))
+
+    def assert_agents_layers(self, wid, tiled_layout, *boards):
+        tiled, *floats = self.agents_layers(wid)
+        self.assertEqual(tiled["kind"], "tiled")
+        self.assertEqual(tiled["layout"], tiled_layout)
+        self.assertEqual(len(floats), len(boards))
+        for layer, board in zip(floats, boards):
+            self.assertEqual(layer["kind"], "floating")
+            self.assertEqual(layer.get("state", "normal"), "normal")
+            self.assertEqual(layer["layer_id"], board["layer_id"])
+            self.assertEqual([b["block_id"] for b in layer["blocks"]], [board["block_id"]])
+            self.assertEqual((board["session_id"], board["window_id"]), (self.sid, wid))
+        if boards:
+            self.assertEqual(self.focus(), (wid, boards[-1]["block_id"]))
+
+    def agents_session_blocks(self):
+        return self.rex("do", "-s", self.sid, "-e",
+                        'return rex.call("session.list_blocks", { session_id = rex.session_id })')["blocks"]
+
+    def agents_controllers(self):
+        return [b["block_id"] for b in self.agents_session_blocks()
+                if b["placement"] == "detached" and b["flavor"] == "rexue.agents.view"]
+
+    def assert_agents_enter_closes(self, board, layout, sid, wid, target, controller=None):
+        host = board["block_id"]
+        panel = controller or host
+        self.wait_agents(panel, lambda s: any(it["block_id"] == target for it in s["items"]))
+        self.assertTrue(self.agent_call(panel, "select", {"block_id": target})["ok"])
+        self.rex("send-key", "-b", host, "enter", raw=True)
+        self.wait(lambda: {host, panel}.isdisjoint(b["block_id"] for b in self.agents_session_blocks()))
+        self.assert_agents_layers(board["window_id"], layout)
+        self.assertEqual(self.focus(sid), (wid, target))
+
+    def test_agents_all_enter_preserves_other_panes_in_the_float(self):
+        wid, bid = self.focus()
+        cli = self.make_fake_cli("pi", "import time\ntime.sleep(60)\n")
+        target = self.rex("split", "-s", self.sid, "-b", bid, "--shell=none", "--", cli)["block_ids"][0]
+        board = self.invoke(action="agents_all", bid=bid)["created"]
+        host = board["block_id"]
+        sibling = self.rex("split", "-s", self.sid, "-b", host, "--focus=false")["block_ids"][0]
+        self.wait_agents(host, lambda s: s.get("selected_id") == target)
+        self.rex("send-key", "-b", host, "enter", raw=True)
+        self.wait(lambda: all(b["block_id"] != host for b in self.agents_session_blocks()))
+        self.assertEqual(self.focus(), (wid, target))
+        _, layer = self.agents_layers(wid)
+        self.assertEqual((layer["layer_id"], layer["layout"]["block_id"]), (board["layer_id"], sibling))
+
     def test_agents_tab_session_all_scopes_and_repeat_open(self):
         orig_win, orig_bid = self.focus()
         # Default Agents command scopes to the current tab and always opens a new pane.
@@ -459,10 +529,8 @@ class Rexue(RexueBase):
         self.assertEqual(first["window_id"], orig_win)
         tab1_panel = first["block_id"]
         self.agent_call(tab1_panel, "resize", {"columns": 100, "rows": 24})
-        wins = self.snapshot()["windows"]
-        self.assertEqual(len(wins), 1)
-        self.assertEqual(len(wins[0]["layers"][0]["blocks"]), 2)
-        self.assertEqual(self.focus(), (orig_win, tab1_panel))
+        self.assertEqual(len(self.snapshot()["windows"]), 1)
+        self.assert_agents_right_split(orig_win, orig_bid, tab1_panel)
         snap_empty = self.wait_agents(tab1_panel, lambda s: s["counts"]["total"] == 0)
         self.assertEqual(snap_empty["scope"], "tab")
         self.assertEqual(snap_empty["window_id"], orig_win)
@@ -486,7 +554,7 @@ class Rexue(RexueBase):
         pi_bid = self.rex("split", "-s", self.sid, "-b", orig_bid, "-c", self.main)["block_ids"][0]
         self.rex("send", "--submit", "-b", pi_bid, f"exec {pi_cli}", raw=True)
 
-        agy_status = self.osc7501("idle", app="antigravity", msg="Tab2 idle")
+        agy_status = self.osc7501("error", app="antigravity", msg="Tab2 error")
         agy_cli = self.make_fake_cli("agy", f"import time\nprint('{agy_status}', flush=True)\ntime.sleep(60)\n")
         agy_win, agy_bid = self.open_agent_pane("tab2", agy_cli)
 
@@ -528,8 +596,13 @@ class Rexue(RexueBase):
         self.assertNotEqual(sess2["block_id"], sess_p1)
         self.rex("block", "close", "-s", self.sid, sess2["block_id"], raw=True)
 
-        # All-sessions scope sees pi, agy, and codex across sessions and allows repeat opens.
+        # Invoke from tab 1 while tab 2 is active. All must float above tab 1's existing splits.
+        self.rex("focus", agy_bid, raw=True)
+        self.assertEqual(self.focus(), (agy_win, agy_bid))
+        tiled, = self.agents_layers(orig_win)
+        self.assertIn(sess_p1, [b["block_id"] for b in tiled["blocks"]])
         all1 = self.invoke(action="agents_all", bid=orig_bid)["created"]
+        self.assert_agents_layers(orig_win, tiled["layout"], all1)
         self.assertFalse(all1["reused"])
         self.assertEqual(all1["scope"], "all")
         all_p1 = all1["block_id"]
@@ -550,17 +623,45 @@ class Rexue(RexueBase):
         self.assertFalse(all2["reused"])
         self.assertEqual(all2["scope"], "all")
         self.assertNotEqual(all2["block_id"], all_p1)
-        self.rex("block", "close", "-s", self.sid, all2["block_id"], raw=True)
+        self.assertNotEqual(all2["layer_id"], all1["layer_id"])
+        self.assert_agents_layers(orig_win, tiled["layout"], all1, all2)
+        self.rex("send-key", "-b", all2["block_id"], "q", raw=True)
+        self.wait(lambda: len(self.agents_layers(orig_win)) == 2)
+        gone = self.agent_call(all_p1, "jump", {"block_id": all2["block_id"]})
+        self.assertFalse(gone["ok"])
+        self.assertEqual(gone["reason"], "pane_closed")
+        self.assert_agents_layers(orig_win, tiled["layout"], all1)
 
-        # Cross-session jump focuses the exact pane in the target session.
+        # A direct jump focuses the target but leaves the board open.
+        sibling = self.rex("split", "-s", sid2, "-b", codex_bid, "-c", self.main)["block_ids"][0]
+        self.assertEqual(self.focus(sid2), (other_win, sibling))
         jmp = self.agent_call(all_p1, "jump", {"block_id": codex_bid})
         self.assertTrue(jmp["ok"])
         self.assertEqual(jmp["session_id"], sid2)
         self.assertEqual(jmp["window_id"], other_win)
         self.assertEqual(self.focus(sid2), (other_win, codex_bid))
+        self.assert_agents_layers(orig_win, tiled["layout"], all1)
+
+        self.assert_agents_enter_closes(all1, tiled["layout"], self.sid, orig_win, pi_bid)
 
         # Verify tab 1's pane still excludes agy and codex after all agents are live.
         self.assertEqual([it["block_id"] for it in self.agent_call(tab1_panel, "refresh")["items"]], [pi_bid])
+        self.rex("focus", tab2_panel, raw=True)
+        board = self.invoke(action="agents_all", bid=orig_bid)["created"]
+        self.assert_agents_enter_closes(board, tiled["layout"], self.sid, agy_win, agy_bid)
+
+        # A retained error gives Enter a closed target. Retry from the same board.
+        self.rex("focus", sibling, raw=True)
+        board = self.invoke(action="agents_all", bid=orig_bid)["created"]
+        host = board["block_id"]
+        self.wait_agents(host, lambda s: any(it["block_id"] == agy_bid and it["state"] == "error" for it in s["items"]))
+        self.rex("block", "close", "-s", self.sid, agy_bid, raw=True)
+        self.wait_agents(host, lambda s: any(it["block_id"] == agy_bid and it["exited"] for it in s["items"]))
+        self.assertTrue(self.agent_call(host, "select", {"block_id": agy_bid})["ok"])
+        self.rex("send-key", "-b", host, "enter", raw=True)
+        self.wait(lambda: "Pane closed" in self.rex("capture", "-b", host, "--trim", raw=True))
+        self.assert_agents_layers(orig_win, tiled["layout"], board)
+        self.assert_agents_enter_closes(board, tiled["layout"], sid2, other_win, codex_bid)
 
         # Fallback to new_window when no block_id is given.
         fallback = self.invoke(action="agents", no_block=True)["created"]
@@ -624,13 +725,7 @@ class Rexue(RexueBase):
             self.assertIn(text, screen)
         self.assertNotIn(pi_bid, screen)
 
-        def controllers():
-            listed = self.rex("do", "-s", self.sid, "-e",
-                              'return rex.call("session.list_blocks", { session_id = rex.session_id })')
-            return [b["block_id"] for b in listed["blocks"]
-                    if b["placement"] == "detached" and b["flavor"] == "rexue.agents.view"]
-
-        controller, = controllers()
+        controller, = self.agents_controllers()
         frame = self.agent_call(controller, "image_frame")
         self.assertEqual(frame["target"], pbid)
         bee, = [image for image in frame["images"] if image["agent"] == "pi"]
@@ -655,9 +750,9 @@ class Rexue(RexueBase):
         self.assertEqual(panel2["window_id"], agy_wid)
         wait_screen(pbid2, lambda s: "Awaiting input" in s.partition("Message")[2])
         self.assertNotIn("pi", wait_screen(pbid2, lambda s: "agy" in s.partition("Activity")[0]).partition("Activity")[0])
-        self.assertEqual(len(controllers()), 2)
+        self.assertEqual(len(self.agents_controllers()), 2)
         press(pbid2, "q")
-        self.wait(lambda: pbid2 not in blocks() and len(controllers()) == 1)
+        self.wait(lambda: pbid2 not in blocks() and len(self.agents_controllers()) == 1)
         self.assertIn(pbid, blocks())
 
         # Session scope in Kitty mode sees both pi and agy, and closing cleans up its controller.
@@ -682,11 +777,11 @@ class Rexue(RexueBase):
         spbid2 = sess_panel2["block_id"]
         self.assertNotEqual(spbid2, spbid)
         wait_screen(spbid2, lambda s: "Editing notes" in s.partition("Message")[2])
-        self.assertEqual(len(controllers()), 3)
+        self.assertEqual(len(self.agents_controllers()), 3)
         press(spbid2, "q")
         press(spbid, "q")
         press(pbid, "q")
-        self.wait(lambda: pbid not in blocks() and spbid not in blocks() and spbid2 not in blocks() and not controllers())
+        self.wait(lambda: pbid not in blocks() and spbid not in blocks() and spbid2 not in blocks() and not self.agents_controllers())
         self.assertTrue({self.bid, pi_bid, agy_bid} <= blocks().keys())
 
         # Untrusted data must never enter an escape sequence. A malformed
@@ -694,10 +789,10 @@ class Rexue(RexueBase):
         self.install_test_bees(suffix="\x1b[31m")
         pbid = self.invoke(action="agents", bid=pi_bid)["created"]["block_id"]
         wait_screen(pbid, lambda s: "▗▖▘██▖" in s and "Editing notes" in s)
-        controller, = controllers()
+        controller, = self.agents_controllers()
         self.assertEqual(self.agent_call(controller, "image_frame")["images"], [])
         self.rex("api", "call", "block.close", json.dumps({"session_id": self.sid, "block_id": pbid}), raw=True)
-        self.wait(lambda: not controllers())
+        self.wait(lambda: not self.agents_controllers())
 
     def test_agents_enter_selects_the_app_tab_and_exact_pane(self):
         # A real terminal and detached controller with a stand-in for Rex.app.
@@ -737,6 +832,7 @@ end
         self.rex("window", "rename", source_win, "duplicate", raw=True)
         board = self.invoke(action="agents_session", bid=self.bid)["created"]
         host = board["block_id"]
+        self.assert_agents_right_split(source_win, self.bid, host)
 
         def screen():
             return self.rex("capture", "-b", host, "--trim", raw=True)
@@ -761,7 +857,6 @@ end
             self.assertEqual(visible.read_text(), dest_win)
         self.wait(lambda: "unread" not in screen())
         self.rex("send-key", "-b", host, "q", raw=True)
-        self.rex("window", "close", "-s", self.sid, dest_win, raw=True)
 
         # Cross-session jump from Agents (All) sends destination session_id to client.perform
         # and keeps unread status until the client request succeeds.
@@ -771,30 +866,26 @@ end
         status2 = self.osc7501("done", app="codex", msg="Cross session ready")
         cli2 = self.make_fake_cli("codex", f"import time\nprint('{status2}', flush=True)\ntime.sleep(60)\n")
         self.rex("send", "--submit", "-b", bid2, f"exec {cli2}", raw=True)
-        all_board = self.invoke(action="agents_all", bid=self.bid)["created"]
+        self.wait(lambda: self.agents_layers(source_win)[0]["layout"].get("block_id") == self.bid)
+        self.rex("split", "-s", sid2, "-b", bid2, "-c", self.main)
+        # Leave a sibling focused so closing alone cannot focus the local agent.
+        self.rex("split", "-s", self.sid, "-b", self.bid, "-c", self.main)
+        tiled, = self.agents_layers(source_win)
+
+        def open_all():
+            board = self.invoke(action="agents_all", bid=self.bid)["created"]
+            self.assert_agents_layers(source_win, tiled["layout"], board)
+            self.wait(self.agents_controllers)
+            ctrl, = self.agents_controllers()
+            self.assertEqual(self.agent_call(ctrl, "image_frame")["target"], board["block_id"])
+            return board, ctrl
+
+        all_board, ctrl = open_all()
         all_host = all_board["block_id"]
 
         def all_screen():
             return self.rex("capture", "-b", all_host, "--trim", raw=True)
 
-        def all_controller():
-            listed = self.rex("do", "-s", self.sid, "-e",
-                              'return rex.call("session.list_blocks", { session_id = rex.session_id })')
-            for b in listed["blocks"]:
-                if b["placement"] == "detached" and b["flavor"] == "rexue.agents.view":
-                    frame = self.agent_call(b["block_id"], "image_frame")
-                    if frame.get("target") == all_host:
-                        return b["block_id"]
-            return None
-
-        ctrl = None
-
-        def find_ctrl():
-            nonlocal ctrl
-            ctrl = all_controller()
-            return ctrl is not None
-
-        self.wait(find_ctrl)
         self.wait_agents(ctrl, lambda s: any(it["block_id"] == bid2 and it["unread"] for it in s["items"]))
         self.agent_call(ctrl, "select", {"block_id": bid2})
         self.wait(lambda: "Cross session ready" in all_screen())
@@ -807,12 +898,22 @@ end
         self.assertEqual((requested_sid.read_text(), requested.read_text()), (sid2, win2))
         self.wait(lambda: "Cannot switch session" in all_screen())
         self.assertIn("unread", all_screen())
+        self.assert_agents_layers(source_win, tiled["layout"], all_board)
+        self.assertFalse(visible.exists())
+        self.assertNotEqual(self.focus(sid2), (win2, bid2))
         refused.unlink()
-        self.rex("send-key", "-b", all_host, "enter", raw=True)
-        self.wait(lambda: visible.exists() and self.focus(sid2) == (win2, bid2))
+        self.assert_agents_enter_closes(all_board, tiled["layout"], sid2, win2, bid2, ctrl)
         self.assertEqual((requested_sid.read_text(), visible.read_text()), (sid2, win2))
-        self.wait(lambda: "unread" not in all_screen())
-        self.rex("send-key", "-b", all_host, "q", raw=True)
+
+        self.rex("focus", sibling, raw=True)
+        visible.unlink()
+        board, ctrl = open_all()
+        self.assert_agents_enter_closes(board, tiled["layout"], self.sid, dest_win, dest, ctrl)
+        self.assertEqual((requested_sid.read_text(), visible.read_text()), (self.sid, dest_win))
+
+        self.rex("send", "--submit", "-b", self.bid, f"exec {cli}", raw=True)
+        board, ctrl = open_all()
+        self.assert_agents_enter_closes(board, tiled["layout"], self.sid, source_win, self.bid, ctrl)
 
     def test_agents_detects_all_six_clis_and_rejects_spoofing(self):
         idle_body = (
