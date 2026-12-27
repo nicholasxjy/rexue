@@ -1,4 +1,5 @@
--- Native Notes block. The editor owns a raw Markdown buffer. The list and
+-- Native Notes block. Page 1 is the note list; Page 2 is the full-pane
+-- Markdown preview; the editor owns a raw Markdown buffer. The list and
 -- preview are projections of that buffer and never become the saved text.
 local dir = rex.fs.script_dir()
 local store = dofile(dir .. "/rexue_notes_store.lua")
@@ -6,6 +7,7 @@ local markdown = dofile(dir .. "/rexue_notes_markdown.lua")
 local width, truncate = rex.text.width, rex.text.truncate
 
 local MAX_MEASURE = 82
+local MAX_LIST_WIDTH = 84
 local UNDO_LIMIT = 100
 local UNDO_COALESCE_SEC = 0.8
 local DELETE_UNDO_SEC = 10.0
@@ -150,6 +152,37 @@ local function schedule_save(self, c)
   end
 end
 
+local function show_list(c, filtering)
+  -- Filter changes can replace the selected buffer immediately.
+  if not save(c) then return false end
+  c.mode, c.filter_mode = "list", filtering == true
+  ensure_filtered_selection(c)
+  return true
+end
+
+local function leave_edit(c)
+  if selected(c) or c.dirty then
+    if save(c) then
+      c.mode, c.scroll = "preview", 1
+      return true
+    end
+    return false
+  end
+  return show_list(c)
+end
+
+local function start_edit(c)
+  if not selected(c) then return false end
+  c.filter_mode, c.mode = false, "edit"
+  return true
+end
+
+local function start_delete(c)
+  if not selected(c) or not save(c) then return false end
+  c.confirm_delete = true
+  return true
+end
+
 local function remove(self)
   local c = self.cache
   local cur = selected(c)
@@ -163,7 +196,7 @@ local function remove(self)
   ensure_filtered_selection(c, c.index)
   clear_deleted_backup(c)
   c.deleted_backup = { text = backup_text, title = backup_title }
-  c.notice = 'Deleted "' .. fit(backup_title, 32) .. '"  ·  u undo'
+  c.notice = 'Deleted "' .. fit(backup_title, 28) .. '"  ·  u undo'
   c.undo_delete_timer = self:after(DELETE_UNDO_SEC, function()
     c.undo_delete_timer = nil
     c.deleted_backup = nil
@@ -183,10 +216,11 @@ local function undo_delete(c)
     c.notice = nil
     return true
   end
+  local prev_mode = c.mode
   clear_deleted_backup(c)
   table.insert(c.notes, 1, record)
   c.error = nil
-  select_note(c, 1, "preview")
+  select_note(c, 1, prev_mode == "preview" and "preview" or "list")
   c.notice = "Restored note"
   return true
 end
@@ -464,13 +498,6 @@ local function handle_enter(self)
   return insert(self, "\n", "other")
 end
 
-local function show_list(c, filtering)
-  -- Filter changes can replace the selected buffer immediately.
-  if not save(c) then return end
-  c.show_sidebar, c.mode, c.filter_mode = true, "list", filtering == true
-  ensure_filtered_selection(c)
-end
-
 local function edit_key(self, ev)
   local c, k = self.cache, ev.key
   local pos = c.cursor
@@ -559,21 +586,6 @@ local function browse(c, delta)
   end
 end
 
-local function toggle_sidebar(c)
-  if c.wide then
-    c.show_sidebar = not c.show_sidebar
-    if not c.show_sidebar and c.mode == "list" then
-      c.mode = selected(c) and "preview" or "edit"
-    end
-  else
-    if c.mode == "list" then
-      c.mode = selected(c) and "preview" or "edit"
-    else
-      show_list(c)
-    end
-  end
-end
-
 local function toggle_task_line(self, line_no)
   local c = self.cache
   local cur = selected(c)
@@ -654,10 +666,7 @@ local function handle_key(self, ev)
     return handle_filter_key(self, ev)
   end
 
-  if k == "ctrl+b" then
-    toggle_sidebar(c)
-    return true
-  elseif k == "ctrl+s" then
+  if k == "ctrl+s" then
     if c.dirty then save(c) else refresh(c) end
     return true
   elseif k == "ctrl+g" and c.error and c.dirty and selected(c) then
@@ -667,13 +676,13 @@ local function handle_key(self, ev)
     if save(c) then select_note(c, nil, "edit") end
     return true
   elseif k == "esc" then
-    if c.mode == "edit" and (selected(c) or c.dirty) then
-      if save(c) then c.mode, c.scroll = "preview", 1 end
-    elseif c.mode ~= "edit" and (c.filter_query or "") ~= "" then
-      c.filter_query = ""
-      if c.mode == "list" then ensure_filtered_selection(c) end
-    else
+    if c.mode == "edit" then
+      leave_edit(c)
+    elseif c.mode == "preview" then
       show_list(c)
+    elseif (c.filter_query or "") ~= "" then
+      c.filter_query = ""
+      ensure_filtered_selection(c)
     end
     return true
   elseif c.mode == "edit" then
@@ -683,9 +692,6 @@ local function handle_key(self, ev)
     return true
   elseif ch == "/" then
     show_list(c, true)
-    return true
-  elseif ch == "b" then
-    toggle_sidebar(c)
     return true
   elseif ch == "c" then
     c.scheme = c.scheme == "auto" and "dark" or c.scheme == "dark" and "light" or "auto"
@@ -700,27 +706,24 @@ local function handle_key(self, ev)
   elseif ch == "r" then
     refresh(c)
     return true
-  elseif ch == "d" and selected(c) then
-    if save(c) then c.confirm_delete = true end
+  elseif ch == "d" then
+    start_delete(c)
     return true
-  elseif ch == "e" or (k == "enter" and c.mode == "preview") then
-    c.mode = "edit"
-    return true
-  elseif k == "tab" then
-    if c.mode == "list" then
-      c.mode = selected(c) and "preview" or "edit"
-    else
-      show_list(c)
-    end
+  elseif ch == "e" then
+    start_edit(c)
     return true
   elseif k == "enter" then
-    c.mode = selected(c) and "preview" or "edit"
+    if c.mode == "preview" then
+      start_edit(c)
+    elseif selected(c) then
+      c.mode, c.scroll = "preview", 1
+    end
     return true
-  elseif (k == "left" or ch == "h") and c.mode == "preview" and c.wide and c.show_sidebar then
+  elseif (k == "left" or ch == "h" or k == "backspace") and c.mode == "preview" then
     show_list(c)
     return true
   elseif (k == "right" or ch == "l") and c.mode == "list" and selected(c) then
-    c.mode = "preview"
+    c.mode, c.scroll = "preview", 1
     return true
   elseif k == "up" or ch == "k" then browse(c, -1)
   elseif k == "down" or ch == "j" then browse(c, 1)
@@ -730,6 +733,50 @@ local function handle_key(self, ev)
   elseif k == "end" then browse(c, math.huge)
   else return false end
   return true
+end
+
+local function in_rect(rect, x)
+  return rect and x >= rect[1] and x <= rect[2]
+end
+
+local function in_box(box, x, y)
+  return box and y == box.y and x >= box[1] and x <= box[2]
+end
+
+local function run_footer_action(self, action)
+  local c = self.cache
+  if action == "open" then
+    if selected(c) then c.filter_mode, c.mode, c.scroll = false, "preview", 1 end
+  elseif action == "edit" then
+    start_edit(c)
+  elseif action == "delete" then
+    start_delete(c)
+  elseif action == "back" then
+    show_list(c)
+  elseif action == "done" then
+    leave_edit(c)
+  elseif action == "new" then
+    if save(c) then select_note(c, nil, "edit") end
+  elseif action == "search" then
+    show_list(c, true)
+  elseif action == "clear_filter" then
+    c.filter_mode, c.filter_query = false, ""
+    ensure_filtered_selection(c)
+  elseif action == "undo_delete" then
+    undo_delete(c)
+  elseif action == "undo" then
+    do_undo(self)
+  elseif action == "save" or action == "retry" then
+    save(c)
+  elseif action == "reload" then
+    refresh(c)
+  elseif action == "save_copy" then
+    if save(c, true) then refresh(c) end
+  elseif action == "help" then
+    c.help = true
+  elseif action == "close" then
+    if save(c) then self:close() end
+  end
 end
 
 local function mouse(self, ev)
@@ -742,30 +789,68 @@ local function mouse(self, ev)
     if ev.kind == "press" and ev.button == "left" then c.help = false; return true end
     return false
   end
-  if c.confirm_delete then return false end
 
   local hit = c.hit or {}
 
+  -- Delete confirmation accepts direct mouse clicks on its footer buttons.
+  if c.confirm_delete then
+    if ev.kind == "press" and ev.button == "left" and y == c.last_height then
+      if in_rect(hit.confirm_yes, x) then
+        c.confirm_delete = false
+        remove(self)
+        return true
+      elseif in_rect(hit.confirm_no, x) then
+        c.confirm_delete = false
+        return true
+      end
+    end
+    return false
+  end
+
   -- Header bar clicks
   if ev.kind == "press" and ev.button == "left" and y == 1 then
-    if hit.new_btn and x >= hit.new_btn[1] and x <= hit.new_btn[2] then
+    if in_rect(hit.new_btn, x) then
       if save(c) then select_note(c, nil, "edit") end
       return true
     end
-    if hit.search_btn and x >= hit.search_btn[1] and x <= hit.search_btn[2] then
+    if in_rect(hit.search_btn, x) then
       show_list(c, true)
       return true
     end
-    if hit.back_btn and x >= hit.back_btn[1] and x <= hit.back_btn[2] then
-      show_list(c)
+    if in_rect(hit.back_btn, x) then
+      if c.mode == "edit" then leave_edit(c) else show_list(c) end
       return true
     end
-    if hit.mode_chip and x >= hit.mode_chip[1] and x <= hit.mode_chip[2] then
-      if c.mode == "edit" and (selected(c) or c.dirty) then
-        if save(c) then c.mode, c.scroll = "preview", 1 end
-      elseif selected(c) then
-        c.filter_mode, c.mode = false, "edit"
+    if in_rect(hit.edit_btn, x) then
+      start_edit(c)
+      return true
+    end
+    if in_rect(hit.del_btn, x) then
+      start_delete(c)
+      return true
+    end
+    if in_rect(hit.done_btn, x) then
+      leave_edit(c)
+      return true
+    end
+    return false
+  end
+
+  -- Footer bar clicks
+  if ev.kind == "press" and ev.button == "left" and y == c.last_height then
+    for _, btn in ipairs(hit.footer_btns or {}) do
+      if x >= btn.x1 and x <= btn.x2 then
+        run_footer_action(self, btn.action)
+        return true
       end
+    end
+    return false
+  end
+
+  -- Clickable undo banner right above footer
+  if ev.kind == "press" and ev.button == "left" and hit.notice_y and y == hit.notice_y then
+    if c.deleted_backup then
+      undo_delete(c)
       return true
     end
     return false
@@ -776,14 +861,12 @@ local function mouse(self, ev)
   if y < body_top or y > body_bot then return false end
   local body_y = y - body_top + 1
 
-  local in_side = c.sidebar > 0 and x <= c.sidebar
-
   if ev.kind == "wheel" and ev.dy and ev.dy ~= 0 then
     local delta = ev.dy > 0 and 3 or -3
-    if in_side then
+    if c.mode == "list" then
       local vis = visible_notes(c)
       c.first = clamp(c.first + delta, 1, #vis - c.page + 1)
-      if c.mode == "list" then browse(c, delta) end
+      browse(c, delta)
     elseif c.mode == "edit" then
       move(c, delta)
     else
@@ -793,13 +876,46 @@ local function mouse(self, ev)
   end
 
   if ev.kind == "press" and ev.button == "left" then
-    if in_side then
+    if c.mode == "list" then
       if hit.filter_bar_y and body_y == hit.filter_bar_y then
-        show_list(c, true)
+        if in_rect(hit.filter_clear_btn, x) then
+          c.filter_mode, c.filter_query = false, ""
+          ensure_filtered_selection(c)
+        else
+          show_list(c, true)
+        end
         return true
       end
+      if in_box(hit.empty_new_btn, x, body_y) then
+        if save(c) then select_note(c, nil, "edit") end
+        return true
+      end
+      if in_box(hit.clear_filter_btn, x, body_y) then
+        c.filter_mode, c.filter_query = false, ""
+        ensure_filtered_selection(c)
+        return true
+      end
+      if in_box(hit.row_edit, x, body_y) then
+        start_edit(c)
+        return true
+      end
+      if in_box(hit.row_del, x, body_y) then
+        start_delete(c)
+        return true
+      end
+      -- List scrollbar click
+      if hit.list_rail_x and x == hit.list_rail_x then
+        local vis = visible_notes(c)
+        local list_y = body_y - (c.side_top_pad or 0) - (c.side_filter_h or 0)
+        local rail_h = c.page * c.stride
+        if list_y >= 1 and list_y <= rail_h and #vis > c.page then
+          local rel = clamp(list_y - 1, 0, rail_h - 1)
+          c.first = clamp(math.floor(rel * (#vis - c.page + 1) / math.max(1, rail_h - 1)) + 1, 1, #vis - c.page + 1)
+          return true
+        end
+      end
       local list_y = body_y - (c.side_top_pad or 0) - (c.side_filter_h or 0)
-      if list_y >= 1 then
+      if list_y >= 1 and x >= (c.list_x0 or 1) and x <= ((c.list_x0 or 1) + (c.list_w or c.last_width or 1) - 1) then
         local position = math.floor((list_y - 1) / c.stride)
         local vis = visible_notes(c)
         local item = position < c.page and vis[c.first + position]
@@ -904,7 +1020,6 @@ local function build_palette(mode)
   local cur_line_bg = C("#1a2433", "#edf3fc")
   local filter_bg = C("#19222e", "#eaeff7")
   local active = C("#23354c", "#d6e4f9")
-  local passive = C("#1c2430", "#e6ecf4")
   local chip_bg = C("#242e3b", "#e1e7f0")
   local edit_chip_bg = C("#23354c", "#d6e4f9")
   local err_bg = C("#31181c", "#fdeaea")
@@ -989,9 +1104,12 @@ local function build_palette(mode)
     title = S{ fg = ink, bg = panel, bold = true },
     hdr_accent = S{ fg = blue, bg = panel, bold = true },
     hdr_count = S{ fg = muted, bg = chip_bg },
-    hdr_btn = S{ fg = muted, bg = panel },
-    hdr_btn_active = S{ fg = blue, bg = panel, bold = true },
-    chip_preview = S{ fg = ink, bg = chip_bg, bold = true },
+    hdr_btn = S{ fg = muted, bg = chip_bg },
+    hdr_btn_active = S{ fg = blue, bg = edit_chip_bg, bold = true },
+    hdr_btn_new = S{ fg = blue, bg = edit_chip_bg, bold = true },
+    hdr_btn_edit = S{ fg = blue, bg = edit_chip_bg, bold = true },
+    hdr_btn_del = S{ fg = red, bg = err_bg, bold = true },
+    hdr_btn_back = S{ fg = blue, bg = panel, bold = true },
     chip_edit = S{ fg = blue, bg = edit_chip_bg, bold = true },
     status_saved = S{ fg = muted, bg = panel },
     status_saving = S{ fg = blue, bg = panel },
@@ -999,6 +1117,7 @@ local function build_palette(mode)
     status_err = S{ fg = red, bg = panel, bold = true },
     foot = S{ fg = muted, bg = sub },
     foot_key = S{ fg = ink, bg = chip_bg, bold = true },
+    foot_del_key = S{ fg = red, bg = err_bg, bold = true },
     foot_meta = S{ fg = subtle, bg = sub },
     foot_err = S{ fg = red, bg = err_bg, bold = true },
     foot_err_key = S{ fg = ink, bg = red, bold = true },
@@ -1011,22 +1130,19 @@ local function build_palette(mode)
     sel_act_detail = S{ fg = blue, bg = active },
     sel_act_bar = S{ fg = blue, bg = active, bold = true },
     sel_act_time = S{ fg = muted, bg = active },
-    sel_pas = S{ fg = ink, bg = passive, bold = true },
-    sel_pas_detail = S{ fg = muted, bg = passive },
-    sel_pas_bar = S{ fg = subtle, bg = passive },
-    sel_pas_time = S{ fg = subtle, bg = passive },
+    row_btn_edit = S{ fg = blue, bg = chip_bg, bold = true },
+    row_btn_del = S{ fg = red, bg = err_bg, bold = true },
     filter = S{ fg = ink, bg = filter_bg },
     filter_prompt = S{ fg = blue, bg = filter_bg, bold = true },
     filter_dim = S{ fg = subtle, bg = filter_bg },
-    border = S{ fg = border, bg = side },
-    border_active = S{ fg = blue, bg = side },
+    filter_clear = S{ fg = muted, bg = filter_bg, bold = true },
     rail_track = S{ fg = rail_track, bg = paper },
     rail_thumb = S{ fg = rail_thumb, bg = paper },
     side_rail_track = S{ fg = rail_track, bg = side },
     side_rail_thumb = S{ fg = rail_thumb, bg = side },
     empty_title = S{ fg = ink, bg = paper, bold = true },
     empty_body = S{ fg = muted, bg = paper },
-    empty_key = S{ fg = blue, bg = chip_bg, bold = true },
+    empty_btn = S{ fg = blue, bg = edit_chip_bg, bold = true },
     help_bg = S{ fg = ink, bg = sub },
     help_key = S{ fg = blue, bg = sub, bold = true },
     help_title = S{ fg = ink, bg = edit_chip_bg, bold = true },
@@ -1065,111 +1181,170 @@ local function draw_scrollbar(frame, x, y0, h, total, offset, track_st, thumb_st
   end
 end
 
+local function save_status(c, p)
+  if c.error then
+    return c.dirty and "! Unsaved" or "! Error", "!", p.status_err
+  elseif c.dirty then
+    return "◌ Saving…", "◌", p.status_saving
+  elseif selected(c) then
+    return "✓ Saved", "✓", p.status_saved
+  end
+  return "", "", p.status_saved
+end
+
 local function header(c, frame, p, vis)
   frame:fill(p.bar)
-  local hit = c.hit
-  if c.sidebar > 0 then
-    local title_st = (c.mode == "list" or c.filter_mode) and p.hdr_accent or p.title
+  local hit, w = c.hit, frame.width
+  local left_x = w >= 30 and 2 or 1
+  local right_edge = w >= 30 and (w - 1) or w
+
+  if c.mode == "list" then
     local count_str = (#vis == #c.notes) and tostring(#c.notes) or (#vis .. "/" .. #c.notes)
-    local x = frame:print(2, 1, title_st("Notes"), p.bar(" "), p.hdr_count(" " .. count_str .. " "))
-    if c.wide and c.sidebar >= 18 then
-      local nx = c.sidebar - 2
-      frame:print(nx, 1, p.hdr_btn(" + "))
-      hit.new_btn = { nx, nx + 2 }
-      local sx = nx - 3
-      if sx > x + 1 then
-        frame:print(sx, 1, (c.filter_mode or (c.filter_query or "") ~= "") and p.hdr_btn_active(" / ") or p.hdr_btn(" / "))
-        hit.search_btn = { sx, sx + 2 }
-      end
+    local left_end = frame:print(left_x, 1, p.hdr_accent("Notes"), p.bar(" "), p.hdr_count(" " .. count_str .. " ")) - 1
+
+    local new_lbl = w >= 46 and " + New " or " + "
+    local new_w = width(new_lbl)
+    local new_x = right_edge - new_w + 1
+    if new_x > left_end + 1 then
+      frame:print(new_x, 1, p.hdr_btn_new(new_lbl))
+      hit.new_btn = { new_x, new_x + new_w - 1 }
     end
-    if not c.wide then
-      if frame.width >= 16 then
-        local nx = frame.width - 2
-        frame:print(nx, 1, p.hdr_btn(" + "))
-        hit.new_btn = { nx, nx + 2 }
-        local sx = nx - 3
-        frame:print(sx, 1, (c.filter_mode or (c.filter_query or "") ~= "") and p.hdr_btn_active(" / ") or p.hdr_btn(" / "))
-        hit.search_btn = { sx, sx + 2 }
-      end
-      return
+
+    local search_lbl = w >= 52 and " / Find " or " / "
+    local search_w = width(search_lbl)
+    local search_x = new_x - 1 - search_w
+    if hit.new_btn and search_x > left_end + 1 then
+      local active_filter = c.filter_mode or (c.filter_query or "") ~= ""
+      frame:print(search_x, 1, (active_filter and p.hdr_btn_active or p.hdr_btn)(search_lbl))
+      hit.search_btn = { search_x, search_x + search_w - 1 }
     end
-  end
-
-  local chip_label = c.mode == "edit" and " EDITING " or " PREVIEW "
-  local chip_st = c.mode == "edit" and p.chip_edit or p.chip_preview
-  local chip_w = width(chip_label)
-
-  local status_text, status_st = "", p.status_saved
-  if c.error then
-    status_text = c.dirty and "! Unsaved" or "! Error"
-    status_st = p.status_err
-  elseif c.dirty then
-    status_text = "◌ Saving…"
-    status_st = p.status_saving
-  elseif selected(c) then
-    status_text = "✓ Saved"
-    status_st = p.status_saved
-  end
-
-  local right_w = chip_w + (status_text ~= "" and (width(status_text) + 2) or 0) + 1
-  local doc_x = c.wide and c.sidebar > 0 and (c.sidebar + 3) or 2
-  local space = frame.width - doc_x - right_w
-  if space < 6 then
-    status_text = ""
-    right_w = chip_w + 1
-    space = frame.width - doc_x - right_w
-  end
-  if space < 6 and chip_w > 0 then
-    chip_label = c.mode == "edit" and " EDIT " or " READ "
-    chip_w = width(chip_label)
-    right_w = chip_w + 1
-    space = frame.width - doc_x - right_w
+    return
   end
 
   local doc_title
   if selected(c) then
-    local t = c.dirty and markdown.summary(c.text) or (selected(c).title or markdown.summary(selected(c).text))
-    doc_title = t
+    doc_title = c.dirty and markdown.summary(c.text) or (selected(c).title or markdown.summary(selected(c).text))
   else
     doc_title = "New note"
   end
 
-  if not c.wide and space >= 12 then
-    local back = "← Notes"
-    frame:print(2, 1, p.hdr_accent(back), p.bar("  "))
-    hit.back_btn = { 2, 2 + width(back) - 1 }
-    local rem = space - width(back) - 2
-    if rem >= 3 then
-      frame:print(2 + width(back) + 2, 1, p.title(fit(doc_title, rem)))
-    end
-  elseif space >= 1 then
-    frame:print(doc_x, 1, p.title(fit(doc_title, space)))
-  end
+  local full_status, short_status, status_st = save_status(c, p)
 
-  local rx = frame.width - chip_w
-  if rx >= 1 then
-    frame:print(rx, 1, chip_st(chip_label))
-    hit.mode_chip = { rx, rx + chip_w - 1 }
-  end
-  if status_text ~= "" then
-    local sx = rx - width(status_text) - 2
-    if sx > doc_x then
+  if c.mode == "preview" then
+    -- Always keep Back, Edit, and Del visible and clickable at every width >= 18.
+    local del_lbl = " Del "
+    local edit_lbl = " Edit "
+    local del_w, edit_w = width(del_lbl), width(edit_lbl)
+    local del_x = right_edge - del_w + 1
+    local edit_x = del_x - 1 - edit_w
+    if del_x >= 1 then
+      frame:print(del_x, 1, p.hdr_btn_del(del_lbl))
+      hit.del_btn = { del_x, del_x + del_w - 1 }
+    end
+    if edit_x >= 1 then
+      frame:print(edit_x, 1, p.hdr_btn_edit(edit_lbl))
+      hit.edit_btn = { edit_x, edit_x + edit_w - 1 }
+    end
+
+    local back_lbl = w >= 50 and " ← Notes " or (w >= 38 and " ← Back " or " ← ")
+    local back_w = width(back_lbl)
+    if left_x + back_w - 1 < edit_x then
+      frame:print(left_x, 1, p.hdr_btn_back(back_lbl))
+      hit.back_btn = { left_x, left_x + back_w - 1 }
+    end
+
+    local mid_start = (hit.back_btn and (hit.back_btn[2] + 2)) or left_x
+    local mid_end = (hit.edit_btn and (hit.edit_btn[1] - 2)) or right_edge
+    local mid_space = mid_end - mid_start + 1
+
+    local status_text = ""
+    if full_status ~= "" and mid_space - width(full_status) - 2 >= 12 then
+      status_text = full_status
+    elseif short_status ~= "" and (mid_space >= 10 or (c.error and mid_space >= 4)) then
+      status_text = short_status
+    end
+    local title_space = mid_space - (status_text ~= "" and (width(status_text) + 2) or 0)
+    if title_space >= 1 then
+      frame:print(mid_start, 1, p.title(fit(doc_title, title_space)))
+    end
+    if status_text ~= "" then
+      local sx = mid_end - width(status_text) + 1
       frame:print(sx, 1, status_st(status_text))
     end
+    return
+  end
+
+  -- Edit mode header: Back on left, optional status, Done/Preview on right.
+  local done_lbl = w >= 50 and " Preview " or (w >= 26 and " Done " or " ✓ ")
+  local done_w = width(done_lbl)
+  local done_x = right_edge - done_w + 1
+  if done_x >= 1 then
+    frame:print(done_x, 1, p.chip_edit(done_lbl))
+    hit.done_btn = { done_x, done_x + done_w - 1 }
+  end
+
+  local back_lbl
+  if w >= 54 then
+    back_lbl = (selected(c) or c.dirty) and " ← Preview " or " ← Notes "
+  else
+    back_lbl = " ← "
+  end
+  local back_w = width(back_lbl)
+  if left_x + back_w - 1 < done_x then
+    frame:print(left_x, 1, p.hdr_btn_back(back_lbl))
+    hit.back_btn = { left_x, left_x + back_w - 1 }
+  end
+
+  local mid_start = (hit.back_btn and (hit.back_btn[2] + 2)) or left_x
+  local mid_end = (hit.done_btn and (hit.done_btn[1] - 2)) or right_edge
+  local mid_space = mid_end - mid_start + 1
+
+  local status_text = ""
+  if full_status ~= "" and mid_space - width(full_status) - 2 >= 12 then
+    status_text = full_status
+  elseif short_status ~= "" and (mid_space >= 10 or (c.error and mid_space >= 4)) then
+    status_text = short_status
+  end
+  local title_space = mid_space - (status_text ~= "" and (width(status_text) + 2) or 0)
+  if title_space >= 1 then
+    frame:print(mid_start, 1, p.title(fit(doc_title, title_space)))
+  end
+  if status_text ~= "" then
+    local sx = mid_end - width(status_text) + 1
+    frame:print(sx, 1, status_st(status_text))
   end
 end
 
 local function footer(c, frame, p)
+  local hit, w = c.hit, frame.width
+  hit.footer_btns = {}
+
   if c.confirm_delete then
     frame:fill(p.foot_err)
-    if frame.width < 26 then
-      frame:print(1, 1, p.foot_err(" Delete? y / Esc "))
-      return
+    local right_edge = w >= 32 and (w - 1) or w
+    local left_x = w >= 32 and 2 or 1
+    local yes_lbl = w < 32 and " y Del " or " y Delete "
+    local no_lbl = w < 32 and " Esc " or " Esc Cancel "
+    local yes_w, no_w = width(yes_lbl), width(no_lbl)
+    local no_x = right_edge - no_w + 1
+    local yes_x = no_x - 1 - yes_w
+    local prompt_space = yes_x - left_x - 1
+    if prompt_space >= 6 then
+      if w < 32 then
+        frame:print(left_x, 1, p.foot_err(fit("Delete?", prompt_space)))
+      else
+        local title = fit(markdown.summary(c.text), math.max(1, prompt_space - 10))
+        frame:print(left_x, 1, p.foot_err('Delete "' .. title .. '"?'))
+      end
     end
-    local title = fit(markdown.summary(c.text), math.max(8, frame.width - 34))
-    frame:print(2, 1, p.foot_err('Delete "' .. title .. '"?  '),
-      p.foot_err_key(" y "), p.foot_err(" delete  "),
-      p.foot_key(" Esc "), p.foot_err(" cancel"))
+    if yes_x >= 1 then
+      frame:print(yes_x, 1, p.foot_err_key(yes_lbl))
+      hit.confirm_yes = { yes_x, yes_x + yes_w - 1 }
+    end
+    if no_x >= 1 then
+      frame:print(no_x, 1, p.foot_key(no_lbl))
+      hit.confirm_no = { no_x, no_x + no_w - 1 }
+    end
     return
   end
 
@@ -1177,64 +1352,97 @@ local function footer(c, frame, p)
   local hints
   if c.error then
     if c.deleted_backup and not c.undo_delete_timer then
-      hints = { { "u", "retry restore" } }
+      hints = { { "u", "Retry restore", "undo_delete" } }
     else
-      hints = c.dirty and { { "Ctrl+S", "retry" }, { "Ctrl+G", "save copy" } }
-        or { { c.mode == "edit" and "Ctrl+S" or "r", "reload" } }
-      if c.dirty and frame.width < 34 then hints = { { "^S", "retry" }, { "^G", "copy" } } end
+      hints = c.dirty
+        and { { w < 34 and "^S" or "Ctrl+S", "Retry", "retry" }, { w < 34 and "^G" or "Ctrl+G", "Save copy", "save_copy" } }
+        or { { c.mode == "edit" and "Ctrl+S" or "r", "Reload", "reload" } }
       if not selected(c) then hints[2] = nil end
     end
   elseif c.filter_mode then
-    hints = { { "type", "filter" }, { "↑↓", "select" }, { "↵", "open" }, { "Esc", "clear" } }
+    if w < 36 then
+      hints = { { "↵", "Open", "open" }, { "Esc", "Clear", "clear_filter" } }
+    else
+      hints = { { "type", "filter", nil }, { "↑↓", "select", nil }, { "↵", "Open", "open" }, { "Esc", "Clear", "clear_filter" } }
+    end
   elseif c.mode == "edit" then
-    hints = { { "Esc", "preview" }, { "Tab", "notes" }, { "^N", "new" }, { "^Z", "undo" }, { "^S", "save" } }
-    if frame.width < 48 then hints = { { "Esc", "read" }, { "^Z", "undo" }, { "^S", "save" } } end
+    if w < 34 then
+      hints = { { "Esc", "Done", "done" }, { "^Z", "Undo", "undo" }, { "^S", "Save", "save" } }
+    else
+      hints = { { "Esc", "Preview", "done" }, { "^Z", "Undo", "undo" }, { "^S", "Save", "save" }, { "^N", "New", "new" } }
+    end
   elseif c.mode == "list" then
-    hints = { { "n", "new" }, { "/", "search" }, { "↵", "read" }, { "e", "edit" }, { "d", "del" }, { "?", "help" }, { "q", "close" } }
-    if c.deleted_backup then table.insert(hints, 1, { "u", "undo" }) end
-    if frame.width < 52 then hints = { { "n", "new" }, { "/", "find" }, { "↵", "read" }, { "d", "del" }, { "q", "close" } } end
+    if #c.notes == 0 or not selected(c) then
+      hints = { { "n", "New", "new" } }
+      if (c.filter_query or "") ~= "" then hints[#hints + 1] = { "Esc", "Clear", "clear_filter" } end
+      if c.deleted_backup then table.insert(hints, 1, { "u", "Undo", "undo_delete" }) end
+      hints[#hints + 1] = { "?", "Help", "help" }
+      hints[#hints + 1] = { "q", "Close", "close" }
+    elseif w < 30 then
+      hints = { { "↵", "", "open" }, { "e", "Edit", "edit" }, { "d", "Del", "delete" } }
+    elseif w < 44 then
+      hints = { { "↵", "Open", "open" }, { "e", "Edit", "edit" }, { "d", "Del", "delete" }, { "n", "New", "new" } }
+      if c.deleted_backup then table.insert(hints, 1, { "u", "Undo", "undo_delete" }) end
+    else
+      hints = { { "↵", "Open", "open" }, { "e", "Edit", "edit" }, { "d", "Del", "delete" }, { "n", "New", "new" }, { "/", "Find", "search" }, { "?", "Help", "help" }, { "q", "Close", "close" } }
+      if c.deleted_backup then table.insert(hints, 1, { "u", "Undo", "undo_delete" }) end
+    end
   else
-    hints = { { "e", "edit" }, { "/", "search" }, { "b", "sidebar" }, { "n", "new" }, { "?", "help" }, { "q", "close" } }
-    if c.deleted_backup then table.insert(hints, 1, { "u", "undo" }) end
-    if frame.width < 52 then hints = { { "e", "edit" }, { "Esc", "list" }, { "n", "new" }, { "q", "close" } } end
+    -- Preview mode (Page 2)
+    if w < 26 then
+      hints = { { "Esc", "", "back" }, { "e", "Edit", "edit" }, { "d", "Del", "delete" } }
+    elseif w < 38 then
+      hints = { { "Esc", "←", "back" }, { "e", "Edit", "edit" }, { "d", "Del", "delete" } }
+    elseif w < 52 then
+      hints = { { "Esc", "Back", "back" }, { "e", "Edit", "edit" }, { "d", "Del", "delete" }, { "n", "New", "new" } }
+      if c.deleted_backup then table.insert(hints, 1, { "u", "Undo", "undo_delete" }) end
+    else
+      hints = { { "Esc", "Back", "back" }, { "e", "Edit", "edit" }, { "d", "Del", "delete" }, { "n", "New", "new" }, { "/", "Find", "search" }, { "?", "Help", "help" }, { "q", "Close", "close" } }
+      if c.deleted_backup then table.insert(hints, 1, { "u", "Undo", "undo_delete" }) end
+    end
   end
 
   local meta = ""
-  if not c.error and frame.width >= 56 and (selected(c) or c.text ~= "") then
+  if not c.error and w >= 62 and (c.mode == "preview" or c.mode == "edit") and (selected(c) or c.text ~= "") then
     local st = doc_stats(c)
-    local pct = ""
-    if c.mode == "preview" or c.mode == "edit" then
-      local lines = rows(c)
-      local total = #lines
-      local top = c.mode == "edit" and c.top or c.scroll
-      if total > (c.height or 1) then
-        local p_val = clamp(math.floor((top + (c.height or 1) - 1) * 100 / total + 0.5), 0, 100)
-        pct = " · " .. p_val .. "%"
-      else
-        pct = " · 100%"
-      end
-    end
+    local lines = rows(c)
+    local total = #lines
+    local top = c.mode == "edit" and c.top or c.scroll
+    local pct = total > (c.height or 1)
+      and (" · " .. clamp(math.floor((top + (c.height or 1) - 1) * 100 / total + 0.5), 0, 100) .. "%")
+      or " · 100%"
     meta = st.words .. "w" .. pct
   end
   local meta_w = meta ~= "" and (width(meta) + 2) or 0
-  local max_x = frame.width - meta_w
+  local max_x = w - meta_w
 
-  local x = 2
+  local x = w < 30 and 1 or 2
+  local gap = w < 40 and 1 or 2
   for _, h in ipairs(hints) do
     local key_s = " " .. h[1] .. " "
-    local cells = width(key_s) + 1 + width(h[2])
+    local label_s = (h[2] and h[2] ~= "") and (" " .. h[2]) or ""
+    local cells = width(key_s) + width(label_s)
     if x + cells - 1 > max_x then break end
-    frame:print(x, 1, p.foot_key(key_s), p.foot(" " .. h[2]))
-    x = x + cells + (frame.width < 48 and 1 or 2)
+    local key_st = (h[3] == "delete") and p.foot_del_key or p.foot_key
+    if label_s ~= "" then
+      frame:print(x, 1, key_st(key_s), p.foot(label_s))
+    else
+      frame:print(x, 1, key_st(key_s))
+    end
+    if h[3] then
+      hit.footer_btns[#hit.footer_btns + 1] = { x1 = x, x2 = x + cells - 1, action = h[3] }
+    end
+    x = x + cells + gap
   end
 
-  if meta ~= "" and x <= frame.width - width(meta) then
-    frame:print(frame.width - width(meta), 1, p.foot_meta(meta))
+  if meta ~= "" and x <= w - width(meta) then
+    frame:print(w - width(meta), 1, p.foot_meta(meta))
   end
 end
 
 local function draw_list(c, frame, p, vis)
   frame:fill(p.side)
+  local hit, w = c.hit, frame.width
   local show_filter = c.filter_mode or (c.filter_query or "") ~= ""
   c.side_filter_h = show_filter and 1 or 0
   local work = frame
@@ -1242,26 +1450,78 @@ local function draw_list(c, frame, p, vis)
     local fbar
     fbar, work = frame:cut_top(1)
     fbar:fill(p.filter)
-    c.hit.filter_bar_y = 1
+    hit.filter_bar_y = 1
     local q = c.filter_query or ""
     if q == "" then
       fbar:print(1, 1, p.filter_prompt(" / "), p.filter_dim(c.filter_mode and "type to filter…" or "filter"))
     else
       local cnt = #vis .. "/" .. #c.notes
-      local max_q = math.max(1, fbar.width - width(cnt) - 5)
+      local clr = " × "
+      local clr_w = width(clr)
+      local clr_x = fbar.width - clr_w + 1
+      local cnt_x = clr_x - width(cnt) - 1
+      local max_q = math.max(1, cnt_x - 5)
       fbar:print(1, 1, p.filter_prompt(" / "), p.filter(fit(q, max_q)))
-      fbar:print(fbar.width - width(cnt), 1, p.filter_dim(cnt))
+      if cnt_x > 5 then fbar:print(cnt_x, 1, p.filter_dim(cnt)) end
+      if clr_x >= 1 then
+        fbar:print(clr_x, 1, p.filter_clear(clr))
+        hit.filter_clear_btn = { clr_x, clr_x + clr_w - 1 }
+      end
     end
   end
 
-  c.side_top_pad = (not show_filter and work.height >= 10) and 1 or 0
+  c.side_top_pad = (not show_filter and work.height >= 14) and 1 or 0
   if c.side_top_pad > 0 then
     local _
     _, work = work:cut_top(c.side_top_pad)
   end
 
-  c.stride = work.height >= 15 and 3 or (work.height >= 6 and 2 or 1)
+  c.stride = work.height >= 14 and 3 or (work.height >= 6 and 2 or 1)
   c.page = math.max(1, math.floor(work.height / c.stride))
+
+  local pad = w >= 68 and 3 or (w >= 44 and 2 or 1)
+  local has_rail = #vis > c.page and work.width >= 12
+  local inner_w = math.min(MAX_LIST_WIDTH, math.max(6, work.width - pad * 2))
+  local x0 = math.floor((work.width - inner_w) / 2) + 1
+  if has_rail and x0 + inner_w - 1 >= work.width then
+    inner_w = math.max(6, work.width - x0)
+  end
+  c.list_x0, c.list_w = x0, inner_w
+
+  if #vis == 0 then
+    local cy = math.max(1, math.floor(work.height / 2) - 1)
+    if #c.notes == 0 then
+      local title = "No notes yet"
+      local tx = math.max(1, math.floor((work.width - width(title)) / 2) + 1)
+      work:print(tx, cy, p.empty_title(fit(title, math.max(1, work.width - 2))))
+      local btn_lbl = work.width < 20 and " + New " or " + New note "
+      local btn_w = width(btn_lbl)
+      local by = cy + 2
+      if by <= work.height then
+        local bx = math.max(1, math.floor((work.width - btn_w) / 2) + 1)
+        work:print(bx, by, p.empty_btn(btn_lbl))
+        hit.empty_new_btn = { bx, bx + btn_w - 1, y = c.side_filter_h + c.side_top_pad + by }
+      end
+      local sub_hint = "Press n to write a note"
+      if by + 2 <= work.height and work.width >= width(sub_hint) + 4 then
+        local hx = math.max(1, math.floor((work.width - width(sub_hint)) / 2) + 1)
+        work:print(hx, by + 2, p.empty_body(sub_hint))
+      end
+    else
+      local title = "No matching notes"
+      local tx = math.max(1, math.floor((work.width - width(title)) / 2) + 1)
+      work:print(tx, cy, p.empty_title(fit(title, math.max(1, work.width - 2))))
+      local btn_lbl = " Clear filter "
+      local btn_w = width(btn_lbl)
+      local by = cy + 2
+      if by <= work.height then
+        local bx = math.max(1, math.floor((work.width - btn_w) / 2) + 1)
+        work:print(bx, by, p.empty_btn(btn_lbl))
+        hit.clear_filter_btn = { bx, bx + btn_w - 1, y = c.side_filter_h + c.side_top_pad + by }
+      end
+    end
+    return
+  end
 
   local vis_pos = nil
   for i, item in ipairs(vis) do
@@ -1273,16 +1533,6 @@ local function draw_list(c, frame, p, vis)
   c.visible_index, c.visible_page = c.index, c.page
   c.first = clamp(c.first, 1, #vis - c.page + 1)
 
-  local has_rail = #vis > c.page and work.width >= 10
-  local list_w = work.width - (has_rail and 1 or 0)
-
-  if #vis == 0 then
-    local msg = #c.notes == 0 and "No saved notes" or "No matching notes"
-    work:print(2, 1, p.detail(fit(msg, math.max(1, list_w - 2))))
-    return
-  end
-
-  local is_focused = c.mode == "list" or c.filter_mode
   for slot = 0, math.min(#vis - c.first, c.page - 1) do
     local item = vis[c.first + slot]
     local note, chosen = item.note, c.index == item.index
@@ -1291,45 +1541,47 @@ local function draw_list(c, frame, p, vis)
     local title, detail = note.title, note.detail
     if chosen and c.dirty then title, detail = markdown.summary(c.text) end
     local time_s = relative_time(note.updated)
-    local main = chosen and (is_focused and p.sel_act or p.sel_pas) or p.side
-    local secondary = chosen and (is_focused and p.sel_act_detail or p.sel_pas_detail) or p.detail
-    local bar_st = chosen and (is_focused and p.sel_act_bar or p.sel_pas_bar) or p.side
-    local time_st = chosen and (is_focused and p.sel_act_time or p.sel_pas_time) or p.time
+    local main = chosen and p.sel_act or p.side
+    local secondary = chosen and p.sel_act_detail or p.detail
+    local bar_st = chosen and p.sel_act_bar or p.side
+    local time_st = chosen and p.sel_act_time or p.time
 
     if chosen then
-      local blank = string.rep(" ", list_w)
+      local blank = string.rep(" ", inner_w)
       local fill_rows = c.stride >= 2 and 2 or 1
       for r = 0, fill_rows - 1 do
-        work:print(1, row + r, main(blank))
+        work:print(x0, row + r, main(blank))
       end
     end
 
-    local time_w = (list_w >= 18 and time_s ~= "") and (width(time_s) + 1) or 0
-    local title_w = math.max(1, list_w - 3 - time_w)
-    work:print(1, row, bar_st(chosen and (is_focused and "▎ " or "│ ") or "  "), main(fit(title, title_w)))
+    local time_w = (inner_w >= 18 and time_s ~= "") and (width(time_s) + 1) or 0
+    local title_w = math.max(1, inner_w - 2 - time_w)
+    work:print(x0, row, bar_st(chosen and "▎ " or "  "), main(fit(title, title_w)))
     if time_w > 0 then
-      work:print(list_w - width(time_s), row, time_st(time_s))
+      work:print(x0 + inner_w - width(time_s), row, time_st(time_s))
     end
     if c.stride >= 2 then
-      work:print(3, row + 1, secondary(fit(detail, math.max(1, list_w - 3))))
+      if chosen and inner_w >= 30 then
+        local edit_lbl, del_lbl = " Edit ", " Del "
+        local edit_w, del_w = width(edit_lbl), width(del_lbl)
+        local del_x = x0 + inner_w - del_w
+        local edit_x = del_x - 1 - edit_w
+        local detail_w = math.max(1, edit_x - (x0 + 2) - 2)
+        work:print(x0 + 2, row + 1, secondary(fit(detail, detail_w)))
+        work:print(edit_x, row + 1, p.row_btn_edit(edit_lbl))
+        work:print(del_x, row + 1, p.row_btn_del(del_lbl))
+        local body_row_2 = c.side_filter_h + c.side_top_pad + row + 1
+        hit.row_edit = { edit_x, edit_x + edit_w - 1, y = body_row_2, index = item.index }
+        hit.row_del = { del_x, del_x + del_w - 1, y = body_row_2, index = item.index }
+      else
+        work:print(x0 + 2, row + 1, secondary(fit(detail, math.max(1, inner_w - 2))))
+      end
     end
   end
 
   if has_rail then
+    hit.list_rail_x = work.width
     draw_scrollbar(work, work.width, 1, c.page * c.stride, #vis, c.first, p.side_rail_track, p.side_rail_thumb)
-  end
-end
-
-local function draw_empty(c, frame, p)
-  local title = #c.notes == 0 and "No notes yet" or "Select a note"
-  local hint_line = "Press  n  to write a new note"
-  local cy = math.max(1, math.floor(frame.height / 2))
-  local avail = math.max(4, frame.width - c.left)
-  local tx = c.left + math.max(0, math.floor((avail - width(title)) / 2))
-  frame:print(tx, cy, p.empty_title(fit(title, avail)))
-  if cy + 2 <= frame.height and avail >= 18 then
-    local lx = c.left + math.max(0, math.floor((avail - width(hint_line)) / 2))
-    frame:print(lx, cy + 2, p.empty_body("Press "), p.empty_key(" n "), p.empty_body(" to write a new note"))
   end
 end
 
@@ -1337,32 +1589,48 @@ local function draw_help(frame, p)
   frame:fill(p.help_bg)
   local hdr, rest = frame:cut_top(1)
   hdr:fill(p.help_title)
-  hdr:print(2, 1, p.help_title("Rexue Notes — Keyboard Shortcuts"))
-  local items = {
+  hdr:print(2, 1, p.help_title(fit("Notes — Shortcuts", math.max(1, hdr.width - 2))))
+  local narrow = rest.width < 40
+  local items = narrow and {
+    { "↵ / →", "Open preview" },
+    { "Esc / ←", "Back to list" },
+    { "e", "Edit note" },
+    { "d → y", "Delete note" },
+    { "u", "Undo delete" },
+    { "n / ^N", "New note" },
+    { "/", "Search notes" },
+    { "x", "Toggle task" },
+    { "^Z / ^Y", "Undo / Redo" },
+    { "^S / ^G", "Save / Copy" },
+    { "c", "Cycle theme" },
+    { "r", "Refresh" },
+    { "? / q", "Help / Close" },
+  } or {
+    { "Enter / Right", "Open note preview (Page 2)" },
+    { "Esc / BS / Left", "Back to list, save & preview, or clear filter" },
+    { "e", "Edit note (from list or preview)" },
+    { "d → y / u", "Delete note (confirm) / undo recent delete" },
     { "n / Ctrl+N", "Create a new note" },
-    { "e / Enter", "Edit current note (from preview)" },
-    { "Esc", "Save & preview, clear filter, or return to list" },
-    { "Tab", "Indent in list/code, else switch to notes list" },
-    { "Shift+Tab", "Outdent list item" },
+    { "/", "Live search notes" },
+    { "x / Click ☐", "Toggle task checkbox in preview" },
+    { "Tab / Shift+Tab", "Indent/outdent list/code, else return to list" },
     { "Ctrl+Z / Ctrl+Y", "Undo / Redo edits" },
     { "Ctrl+W / Alt+BS", "Delete previous word" },
     { "Ctrl+U / Ctrl+K", "Delete to line start / end" },
     { "Alt+← / Alt+→", "Move by word" },
-    { "/", "Live search notes in sidebar" },
-    { "b / Ctrl+B", "Toggle sidebar (focus mode)" },
-    { "x / Click ☐", "Toggle task checkbox in preview" },
-    { "d → y / u", "Delete note (confirm) / undo recent delete" },
-    { "h / l / ← / →", "Focus sidebar / preview" },
     { "c", "Cycle theme: auto → dark → light" },
     { "r / Ctrl+S", "Refresh / save now (Ctrl+G saves copy on conflict)" },
     { "Double-click", "Jump from preview into editor" },
     { "? / Esc / q", "Toggle help / close" },
   }
   local y = 2
-  local key_col = rest.width >= 50 and 19 or 16
+  local x = narrow and 2 or 3
+  local key_col = narrow and 10 or (rest.width >= 52 and 19 or 16)
   for _, it in ipairs(items) do
     if y > rest.height then break end
-    rest:print(3, y, p.help_key(rex.text.pad(it[1], key_col)), p.help_bg(fit(it[2], math.max(1, rest.width - key_col - 4))))
+    local k_text = rex.text.pad(fit(it[1], key_col - 1), key_col)
+    local d_text = fit(it[2], math.max(1, rest.width - x - key_col - 1))
+    rest:print(x, y, p.help_key(k_text), p.help_bg(d_text))
     y = y + 1
   end
 end
@@ -1427,8 +1695,6 @@ local function draw_document(c, frame, p)
     if c.doc_rail_x and #lines > c.height then
       draw_scrollbar(frame, c.doc_rail_x, c.top_pad + 1, c.height, #lines, c.scroll, p.rail_track, p.rail_thumb)
     end
-  else
-    draw_empty(c, frame, p)
   end
 end
 
@@ -1438,10 +1704,6 @@ local function draw(self, frame)
   c.hit = {}
   c.last_width, c.last_height, c.wide = w, h, w >= 68
   local vis = visible_notes(c)
-
-  local force_sidebar = c.mode == "list" or c.filter_mode
-  local show_side = c.wide and (c.show_sidebar or force_sidebar) or (not c.wide and force_sidebar)
-  c.sidebar = show_side and (c.wide and math.min(34, math.floor(w / 3)) or w) or 0
 
   frame:fill(p.paper)
   if w < 5 or h < 3 then
@@ -1458,6 +1720,7 @@ local function draw(self, frame)
   if (c.error or c.notice) and body.height > 1 then
     local bar
     body, bar = body:cut_bottom(1)
+    c.hit.notice_y = h - 1
     local is_err = c.error ~= nil
     local bg = is_err and p.foot_err or p.foot_notice
     bar:fill(bg)
@@ -1471,29 +1734,28 @@ local function draw(self, frame)
     return
   end
 
-  if c.sidebar > 0 then
-    local list = body:cut_left(c.sidebar)
-    draw_list(c, list, p, vis)
-    if not c.wide then return end
-    local edge = (c.mode == "list" or c.filter_mode) and p.border_active or p.border
-    for y = 1, body.height do body:print(c.sidebar + 1, y, edge("│")) end
+  if c.mode == "list" then
+    draw_list(c, body, p, vis)
+    return
   end
 
-  local doc_start = c.wide and c.sidebar > 0 and (c.sidebar + 1) or 0
-  local doc_area_w = w - doc_start
-  local pad_l = doc_area_w >= 28 and 3 or 2
-  local pad_r = doc_area_w >= 28 and 2 or 1
-  local rail_w = doc_area_w >= 16 and 1 or 0
-  local avail = math.max(2, doc_area_w - pad_l - pad_r - rail_w)
+  local pad_l, pad_r, rail_w
+  if w >= 68 then
+    pad_l, pad_r, rail_w = 3, 2, 1
+  elseif w >= 36 then
+    pad_l, pad_r, rail_w = 1, 1, 1
+  else
+    pad_l, pad_r, rail_w = 1, 0, 1
+  end
+  local avail = math.max(2, w - pad_l - pad_r - rail_w)
   local measure = math.min(avail, MAX_MEASURE)
-  local extra = math.max(0, avail - measure)
-  local center_pad = math.floor(extra / 2)
+  local center_pad = math.floor(math.max(0, avail - measure) / 2)
 
-  c.left = doc_start + 1 + pad_l + center_pad
+  c.left = 1 + pad_l + center_pad
   c.columns = measure
-  c.doc_rail_x = rail_w > 0 and w or nil
-  c.hit.doc_rail_x = c.doc_rail_x
-  c.top_pad = body.height >= 8 and 1 or 0
+  c.doc_rail_x = w
+  c.hit.doc_rail_x = w
+  c.top_pad = body.height >= 10 and 1 or 0
   c.height = math.max(1, body.height - c.top_pad)
 
   draw_document(c, body, p)
@@ -1512,9 +1774,9 @@ local function info(self)
     confirm_delete = c.confirm_delete,
     cursor = c.cursor,
     wide = c.wide,
+    narrow = (c.last_width or 0) < 44,
     last_width = c.last_width,
     last_height = c.last_height,
-    show_sidebar = c.show_sidebar,
     filter_mode = c.filter_mode,
     filter_query = c.filter_query,
     matched_count = #vis,
@@ -1530,13 +1792,12 @@ rex.block_type{
     local c = self.cache
     c.store, c.notes, c.dirty = store.open(store.default_dir()), {}, false
     c.first, c.page, c.height, c.body_height = 1, 1, 1, 1
-    c.show_sidebar = true
     c.filter_mode = false
     c.filter_query = ""
     c.help = false
     c.scheme = "auto"
     c.hit = {}
-    select_note(c, nil, "edit")
+    select_note(c, nil, "list")
     refresh(c)
   end,
   close = function(self)

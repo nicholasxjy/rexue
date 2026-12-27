@@ -1523,12 +1523,35 @@ class RexueNotes(RexueBase):
     def enter_text(self, text):
         self.rex("send", "-b", self.pane, "--", text, raw=True)
 
-    def click_header(self, label):
-        # block.event uses zero-based cells. Header controls precede any CJK title.
-        x = self.screen().splitlines()[0].index(label)
-        event = {"type": "mouse", "payload": {"button": "left", "kind": "press", "x": x, "y": 0}}
+    def _cell_width(self, text):
+        import unicodedata
+        total = 0
+        for ch in text:
+            if unicodedata.combining(ch):
+                continue
+            total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        return total
+
+    def click_at(self, x, y):
+        # block.event uses zero-based cells.
+        event = {"type": "mouse", "payload": {"button": "left", "kind": "press", "x": x, "y": y}}
         self.rex("api", "call", "-s", self.sid, "block.event",
                  json.dumps({"block_id": self.pane, "event": event}), raw=True)
+
+    def click_text(self, label, row=None):
+        lines = self.screen().splitlines()
+        candidates = [row] if row is not None else range(len(lines))
+        for y in candidates:
+            if 0 <= y < len(lines):
+                idx = lines[y].find(label)
+                if idx != -1:
+                    x = self._cell_width(lines[y][:idx])
+                    self.click_at(x, y)
+                    return (x, y)
+        raise AssertionError(f"Could not find {label!r} in row={row}: {lines!r}")
+
+    def click_header(self, label):
+        return self.click_text(label, row=0)
 
     def saved(self, text):
         def match():
@@ -1538,15 +1561,21 @@ class RexueNotes(RexueBase):
 
     def test_entry_focus_and_reuse(self):
         self.assertEqual(self.focus(), (self.original[0], self.pane))
-        self.assertEqual(self.info()["mode"], "edit")
+        self.assertEqual(self.info()["mode"], "list")
+        self.assertEqual(self.info()["count"], 0)
         self.assertFalse(list(self.notes.glob("*.md")))
+        self.keys("n")
+        self.assertEqual(self.info()["mode"], "edit")
         self.keys("a", "b", "left")
         self.rex("focus", self.bid, raw=True)
         again = self.open_notes("palette")
         self.assertTrue(again["reused"])
         self.assertEqual(again["block_ids"], [self.pane])
         self.assertEqual(self.focus(), (self.original[0], self.pane))
-        self.keys("x", "escape", "q")
+        self.assertEqual(self.info()["mode"], "edit")
+        self.keys("x", "escape")
+        self.assertEqual(self.info()["mode"], "preview")
+        self.keys("q")
         self.wait(lambda: self.focus() == self.original)
         self.saved("axb")
         self.assertEqual(len(self.snapshot()["windows"]), 1)
@@ -1554,6 +1583,7 @@ class RexueNotes(RexueBase):
     def test_markdown_round_trip_and_resize(self):
         text = ("# 灵感 Ideas\n\n- **One** and *two*\n- `token`\n> 引用\n"
                 "[Guide](https://example.org)\n```lua\nprint('中文')\n```\n")
+        self.keys("n")
         # --submit delivers one paste plus Enter. `send` alone floods Rex's key queue.
         self.rex("send", "-b", self.pane, "--submit", text[:-1], raw=True)
         self.keys("escape")
@@ -1576,6 +1606,7 @@ class RexueNotes(RexueBase):
         self.assertEqual(list(self.notes.glob("*.md")), [original])
 
     def test_autosave_close_and_shared_collection(self):
+        self.keys("n")
         self.enter_text("Same title\n第一条")
         first = self.saved("Same title\n第一条")
         # Close from outside the editor, exercising the last unsaved keystroke.
@@ -1586,7 +1617,9 @@ class RexueNotes(RexueBase):
         sid = other["session_id"]
         self.pane = self.open_notes("palette", sid, self.focus(sid)[1])["block_ids"][0]
         self.resize(96)
+        self.assertEqual(self.info()["mode"], "list")
         self.assertEqual(self.info()["count"], 1)
+        self.keys("n")
         self.enter_text("Same title\n第二条")
         self.keys("escape")
         second = self.saved("Same title\n第二条")
@@ -1597,10 +1630,12 @@ class RexueNotes(RexueBase):
         self.assertTrue(second.exists())
         self.keys("d", "y")
         self.wait(lambda: not second.exists())
+        self.assertEqual(self.info()["mode"], "list")
         self.assertEqual(first.read_text(), "Same title\n第一条x")
 
     def test_long_paste_and_control_characters(self):
         text = "# 灵感\n\n" + "中英文混排 · **release** and `code`\n" * 200 + "最后一行"
+        self.keys("n")
         self.rex("send", "-b", self.pane, "--submit", text, raw=True)
         self.keys("escape")
         note = self.saved(text + "\n")
@@ -1617,6 +1652,7 @@ class RexueNotes(RexueBase):
         self.assertEqual(note.read_text(), edited[:-2] + "\n" + edited[-2:])
 
     def test_deleted_while_editing_keeps_keyboard_in_editor(self):
+        self.keys("n")
         self.enter_text("Keep me")
         self.keys("ctrl+n")
         self.enter_text("Remove me")
@@ -1624,7 +1660,8 @@ class RexueNotes(RexueBase):
         other = self.rex("new", "second", "-c", self.home)
         sid = other["session_id"]
         pane = self.open_notes("palette", sid, self.focus(sid)[1])["block_ids"][0]
-        self.rex("send-key", "-s", sid, "-b", pane, "tab", "d", "y", raw=True)
+        # Second pane opens directly in list mode.
+        self.rex("send-key", "-s", sid, "-b", pane, "d", "y", raw=True)
         self.wait(lambda: len(list(self.notes.glob("*.md"))) == 1)
         self.open_notes("palette")
         self.assertEqual(self.info()["mode"], "edit")
@@ -1635,6 +1672,7 @@ class RexueNotes(RexueBase):
         self.saved("Keep me")
 
     def test_forced_close_during_conflict_recovers_copy(self):
+        self.keys("n")
         self.enter_text("Draft")
         self.keys("ctrl+s")
         original = self.saved("Draft")
@@ -1647,6 +1685,7 @@ class RexueNotes(RexueBase):
         self.assertEqual(len(list(self.notes.glob("*.md"))), 2)
 
     def test_save_conflict_preserves_both_versions(self):
+        self.keys("n")
         self.enter_text("Original")
         self.keys("ctrl+s")
         original = self.saved("Original")
@@ -1663,6 +1702,7 @@ class RexueNotes(RexueBase):
         self.assertEqual(original.read_text(), "Updated in another pane")
 
     def test_refresh_invalidates_only_obsolete_edit_history(self):
+        self.keys("n")
         self.enter_text("Base")
         self.keys("enter", "a", "ctrl+s")
         note = self.saved("Base\na")
@@ -1678,9 +1718,14 @@ class RexueNotes(RexueBase):
             self.assertEqual(note.read_text(), "Saved elsewhere")
 
     def test_mouse_search_and_new_protect_drafts(self):
+        self.keys("n")
         self.enter_text("Existing")
         self.keys("ctrl+n")
         self.enter_text("Pending")
+        self.click_header("←")
+        self.assertEqual(self.info()["mode"], "preview")
+        self.click_header("←")
+        self.assertEqual(self.info()["mode"], "list")
         self.click_header("/")
         self.assertTrue(self.info()["filter_mode"])
         self.enter_text("existing")
@@ -1695,6 +1740,7 @@ class RexueNotes(RexueBase):
         self.assertEqual({p.read_text() for p in self.notes.glob("*.md")}, {"Fresh", "Existing", "Pending"})
 
     def test_search_cannot_replace_a_conflicting_draft(self):
+        self.keys("n")
         self.enter_text("Unrelated")
         self.keys("ctrl+n")
         self.enter_text("- [ ] Task")
@@ -1705,7 +1751,10 @@ class RexueNotes(RexueBase):
         self.wait(lambda: self.info().get("error"))
         self.keys("/")
         self.assertFalse(self.info()["filter_mode"])
-        self.click_header("/")
+        self.keys("escape")
+        self.assertEqual(self.info()["mode"], "preview")
+        self.click_header("←")
+        self.assertEqual(self.info()["mode"], "preview")
         self.assertFalse(self.info()["filter_mode"])
         self.assertTrue(self.info()["dirty"])
         self.keys("ctrl+g")
@@ -1713,6 +1762,7 @@ class RexueNotes(RexueBase):
         self.assertEqual(note.read_text(), "Other window")
 
     def test_filtered_delete_never_targets_a_hidden_note(self):
+        self.keys("n")
         for title in ("Match old", "Hidden", "Match new"):
             self.enter_text(title)
             self.keys("ctrl+n")
@@ -1734,6 +1784,7 @@ class RexueNotes(RexueBase):
         self.saved("Hidden")
 
     def test_failed_delete_recovery_can_be_retried(self):
+        self.keys("n")
         self.enter_text("Recover me")
         self.keys("escape", "d", "y")
         self.assertTrue(self.info()["can_undo_delete"])
@@ -1752,6 +1803,7 @@ class RexueNotes(RexueBase):
 
     def test_tasks_do_not_modify_links_or_offscreen_text(self):
         text = "- [x](https://example.org)\n- [ ] Task\n" + "body\n" * 15
+        self.keys("n")
         self.rex("send", "-b", self.pane, "--submit", "--", text[:-1], raw=True)
         self.keys("escape")
         note = self.saved(text)
@@ -1764,7 +1816,8 @@ class RexueNotes(RexueBase):
         self.keys("e", "ctrl+z", "ctrl+s")
         self.wait(lambda: note.read_text() == text)
 
-    def test_search_filter_sidebar_toggle_theme_and_help(self):
+    def test_search_filter_navigation_theme_and_help(self):
+        self.keys("n")
         self.enter_text("Alpha note\nFirst body")
         self.keys("ctrl+s", "ctrl+n")
         self.enter_text("Beta journal\nSecond body")
@@ -1772,7 +1825,7 @@ class RexueNotes(RexueBase):
         self.saved("Beta journal\nSecond body")
         self.assertEqual(self.info()["count"], 2)
 
-        # Live sidebar filtering with / and clearing with Esc.
+        # Live filtering with / -> Enter opens Page 2 -> Esc returns to filtered list -> Esc clears.
         self.keys("/")
         self.assertTrue(self.info()["filter_mode"])
         self.enter_text("alpha")
@@ -1782,15 +1835,11 @@ class RexueNotes(RexueBase):
         self.assertEqual(self.info()["mode"], "preview")
         self.wait(lambda: "Alpha note" in self.screen())
         self.keys("escape")
+        self.assertEqual(self.info()["mode"], "list")
+        self.assertEqual(self.info()["filter_query"], "alpha")
+        self.keys("escape")
         self.wait(lambda: self.info()["filter_query"] == "")
         self.assertEqual(self.info()["matched_count"], 2)
-
-        # Sidebar toggle (focus/zen mode) with b and Ctrl+B.
-        self.assertTrue(self.info()["show_sidebar"])
-        self.keys("b")
-        self.assertFalse(self.info()["show_sidebar"])
-        self.keys("ctrl+b")
-        self.assertTrue(self.info()["show_sidebar"])
 
         # Theme scheme cycle: auto -> dark -> light -> auto.
         self.assertEqual(self.info()["scheme"], "auto")
@@ -1804,13 +1853,15 @@ class RexueNotes(RexueBase):
         # Help overlay toggle with ? and Esc.
         self.keys("shift+[Slash]")
         self.assertTrue(self.info()["help"])
-        self.wait(lambda: "Keyboard Shortcuts" in self.screen())
+        self.wait(lambda: "Shortcuts" in self.screen())
         self.keys("escape")
         self.assertFalse(self.info()["help"])
-        self.wait(lambda: "Keyboard Shortcuts" not in self.screen())
+        self.wait(lambda: "Shortcuts" not in self.screen())
 
     def test_editor_undo_redo_smart_list_and_indent(self):
-        # Empty buffer Tab still switches to notes list.
+        # Opens on list; n enters editor; empty buffer Tab returns to list.
+        self.assertEqual(self.info()["mode"], "list")
+        self.keys("n")
         self.assertEqual(self.info()["mode"], "edit")
         self.keys("tab")
         self.assertEqual(self.info()["mode"], "list")
@@ -1845,6 +1896,7 @@ class RexueNotes(RexueBase):
         text = ("# Heading\n\n---\n\n- [ ] Ship feature\n- [x] Write spec\n\n"
                 "- Try hanging indent wrapping in a narrow split\n\n"
                 "```lua\nlocal idea = \"Make space for one thought\"\n```\n")
+        self.keys("n")
         self.rex("send", "-b", self.pane, "--submit", text[:-1], raw=True)
         self.keys("escape")
         note = self.saved(text)
@@ -1869,14 +1921,161 @@ class RexueNotes(RexueBase):
         code_lines = [line for line in narrow.splitlines() if "thought" in line]
         self.assertTrue(code_lines and all("│" in line for line in code_lines), narrow)
 
-        # Delete and restore via in-memory undo (u).
+        # Delete from preview returns to list; u restores the note.
         self.keys("d", "y")
         self.wait(lambda: not note.exists())
+        self.assertEqual(self.info()["mode"], "list")
         self.assertTrue(self.info()["can_undo_delete"])
         self.keys("u")
         restored = self.saved(text)
         self.assertFalse(self.info()["can_undo_delete"])
         self.assertTrue(restored.exists())
+
+    def test_two_page_list_detail_navigation_and_actions(self):
+        # Empty state offers a clickable "+ New note" button.
+        self.assertEqual(self.info()["mode"], "list")
+        self.wait(lambda: "+ New note" in self.screen())
+        self.click_text("+ New note")
+        self.assertEqual(self.info()["mode"], "edit")
+
+        self.enter_text("First note\nBody one")
+        self.keys("ctrl+s", "escape")
+        self.assertEqual(self.info()["mode"], "preview")
+        note = self.saved("First note\nBody one")
+
+        # Click Back in Page 2 header to return to Page 1 list.
+        self.click_header("← Notes")
+        self.assertEqual(self.info()["mode"], "list")
+
+        # List selected row has clickable Edit and Del controls.
+        self.wait(lambda: " Edit " in self.screen() and " Del" in self.screen())
+        self.click_text(" Edit ", row=3)
+        self.assertEqual(self.info()["mode"], "edit")
+        self.enter_text("!")
+        self.keys("escape")
+        self.assertEqual(self.info()["mode"], "preview")
+        self.wait(lambda: note.read_text() == "First note\nBody one!")
+
+        # Backspace returns to list; Enter opens preview.
+        self.keys("backspace")
+        self.assertEqual(self.info()["mode"], "list")
+        self.keys("enter")
+        self.assertEqual(self.info()["mode"], "preview")
+
+        # Page 2 header Edit button -> edit -> Done returns to preview.
+        self.click_header(" Edit ")
+        self.assertEqual(self.info()["mode"], "edit")
+        self.click_header(" Preview")
+        self.assertEqual(self.info()["mode"], "preview")
+
+        # Page 2 Del button -> clickable Cancel keeps note -> clickable Delete removes it.
+        self.click_header(" Del")
+        self.assertTrue(self.info()["confirm_delete"])
+        self.click_text("Esc Cancel", row=len(self.screen().splitlines()) - 1)
+        self.assertFalse(self.info()["confirm_delete"])
+        self.assertTrue(note.exists())
+
+        self.click_header(" Del")
+        self.click_text("y Delete", row=len(self.screen().splitlines()) - 1)
+        self.wait(lambda: not note.exists())
+        self.assertEqual(self.info()["mode"], "list")
+        self.assertTrue(self.info()["can_undo_delete"])
+
+        # Click undo notice banner to restore.
+        notice_row = len(self.screen().splitlines()) - 2
+        self.click_text("u undo", row=notice_row)
+        restored = self.saved("First note\nBody one!")
+        self.assertFalse(self.info()["can_undo_delete"])
+
+        # Delete via list inline Del button and restore via clickable footer Undo.
+        self.click_text(" Del", row=3)
+        self.assertTrue(self.info()["confirm_delete"])
+        self.click_text("y Delete", row=len(self.screen().splitlines()) - 1)
+        self.wait(lambda: not restored.exists())
+        self.assertTrue(self.info()["can_undo_delete"])
+        self.click_text("Undo", row=len(self.screen().splitlines()) - 1)
+        self.saved("First note\nBody one!")
+        self.assertFalse(self.info()["can_undo_delete"])
+
+    def test_narrow_widths_layout_and_mouse_hitboxes(self):
+        samples = [
+            ("note-0000000000000001.md",
+             "# 周报：窄屏终端排版与跨会话同步复盘记录\n\n"
+             "Keep the **first step** small.\n\n"
+             "- [ ] 检查 32 列窄屏按钮对齐\n"
+             "- Read [Rex guide](https://www.superlogical.com/rex/docs/customize/custom-ui)\n\n"
+             "```lua\nlocal idea = \"Make space for one long thought\"\nprint(idea)\n```\n"),
+            ("note-0000000000000002.md", "# Release checklist\nVerify zero-overlap hitboxes.\n"),
+            ("note-0000000000000003.md", "# 山间散步\n路过松树林，录一段风声。\n"),
+        ]
+        now = time.time()
+        for idx, (fname, body) in enumerate(samples):
+            fp = self.notes / fname
+            fp.write_text(body)
+            os.utime(fp, (now - idx * 600, now - idx * 600))
+        self.open_notes("palette")
+        self.assertEqual(self.info()["mode"], "list")
+        self.assertEqual(self.info()["count"], 3)
+
+        for cols, rows in [(24, 12), (32, 20), (40, 24), (52, 24), (67, 30), (96, 30)]:
+            self.resize(cols, rows)
+            self.wait(lambda c=cols, r=rows: self.info()["last_width"] == c and self.info()["last_height"] == r)
+            list_screen = self.screen()
+            list_lines = list_screen.splitlines()
+            for line in list_lines:
+                self.assertLessEqual(self._cell_width(line), cols, f"LIST overflow at {cols}x{rows}: {line!r}")
+            self.assertIn("+", list_lines[0], f"Missing + in list header at {cols}x{rows}: {list_lines[0]!r}")
+            self.assertIn("Edit", list_screen, f"Missing Edit in list at {cols}x{rows}")
+            self.assertIn("Del", list_screen, f"Missing Del in list at {cols}x{rows}")
+
+            # Open Page 2 Preview
+            self.keys("enter")
+            self.assertEqual(self.info()["mode"], "preview")
+            prev_lines = self.screen().splitlines()
+            for line in prev_lines:
+                self.assertLessEqual(self._cell_width(line), cols, f"PREV overflow at {cols}x{rows}: {line!r}")
+            hdr = prev_lines[0]
+            for ctrl in ("←", "Edit", "Del"):
+                self.assertIn(ctrl, hdr, f"Missing {ctrl!r} in preview header at {cols}x{rows}: {hdr!r}")
+            if cols == 32:
+                self.resize(32, 26)
+                self.wait(lambda: self.info()["last_height"] == 26)
+                code_lines = [ln for ln in self.screen().splitlines() if "thought" in ln or "local idea" in ln]
+                self.assertTrue(code_lines and all("│" in ln for ln in code_lines), self.screen())
+                self.resize(32, 20)
+                self.wait(lambda: self.info()["last_height"] == 20)
+
+            self.keys("escape")
+            self.assertEqual(self.info()["mode"], "list")
+
+        # Click real buttons from captured coordinates at narrow and medium widths.
+        for cols, rows in [(24, 12), (32, 20), (67, 30)]:
+            self.resize(cols, rows)
+            self.wait(lambda c=cols, r=rows: self.info()["last_width"] == c and self.info()["last_height"] == r)
+            self.keys("enter")
+            self.assertEqual(self.info()["mode"], "preview")
+            self.click_header("Edit")
+            self.assertEqual(self.info()["mode"], "edit", f"Edit click failed at {cols}x{rows}")
+            self.click_header("←")
+            self.assertEqual(self.info()["mode"], "preview", f"Back-from-edit click failed at {cols}x{rows}")
+            self.click_header("Del")
+            self.assertTrue(self.info()["confirm_delete"], f"Del click failed at {cols}x{rows}")
+            cancel_row = len(self.screen().splitlines()) - 1
+            self.click_text("Esc", row=cancel_row)
+            self.assertFalse(self.info()["confirm_delete"], f"Cancel click failed at {cols}x{rows}")
+            self.click_header("←")
+            self.assertEqual(self.info()["mode"], "list", f"Back-to-list click failed at {cols}x{rows}")
+
+        # Help overlay fits cleanly at narrow widths.
+        for cols, rows in [(24, 12), (32, 20)]:
+            self.resize(cols, rows)
+            self.wait(lambda c=cols, r=rows: self.info()["last_width"] == c and self.info()["last_height"] == r)
+            self.keys("shift+[Slash]")
+            self.assertTrue(self.info()["help"])
+            for line in self.screen().splitlines():
+                self.assertLessEqual(self._cell_width(line), cols, f"HELP overflow at {cols}x{rows}: {line!r}")
+            self.keys("escape")
+            self.assertFalse(self.info()["help"])
 
 
 class RexueDiff(RexueBase):
