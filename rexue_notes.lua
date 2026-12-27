@@ -51,26 +51,57 @@ local function select_note(c, index, mode)
   c.text = selected(c) and selected(c).text or ""
   c.cursor, c.column, c.top, c.scroll = #c.text, nil, 1, 1
   c.confirm_delete, c.notice = false, nil
+  c.notice_is_undo = false
+  c.list_scroll_pinned, c.top_pinned = false, false
+  c.src_cache = nil
   c.last_click = nil
   reset_history(c)
 end
 
+local function line_start_0(text, pos)
+  local i = pos
+  while i > 0 do
+    if text:byte(i) == 10 then return i end
+    i = i - 1
+  end
+  return 0
+end
+
+local function bump_notes(c)
+  c.notes_ver = (c.notes_ver or 0) + 1
+  c.vis_cache = nil
+end
+
 local function visible_notes(c)
   local q = (c.filter_query or ""):lower()
+  local dirty_sig = c.dirty and c.text or nil
+  local vc = c.vis_cache
+  if vc and vc.ver == (c.notes_ver or 0) and vc.q == q and vc.dirty_idx == (c.dirty and c.index or -1) and vc.dirty_text == dirty_sig then
+    return vc.out
+  end
+  local out = {}
   if q == "" then
-    local out = {}
     for i, note in ipairs(c.notes) do
       out[i] = { note = note, index = i }
     end
-    return out
-  end
-  local out = {}
-  for i, note in ipairs(c.notes) do
-    local text = (c.index == i and c.dirty) and c.text or note.text
-    if text:lower():find(q, 1, true) then
-      out[#out + 1] = { note = note, index = i }
+  else
+    for i, note in ipairs(c.notes) do
+      local low
+      if c.index == i and c.dirty then
+        low = c.text:lower()
+      else
+        low = note._lower
+        if not low then
+          low = note.text:lower()
+          note._lower = low
+        end
+      end
+      if low:find(q, 1, true) then
+        out[#out + 1] = { note = note, index = i }
+      end
     end
   end
+  c.vis_cache = { ver = c.notes_ver or 0, q = q, dirty_idx = c.dirty and c.index or -1, dirty_text = dirty_sig, out = out }
   return out
 end
 
@@ -103,6 +134,7 @@ local function save(c, copy)
   if id then table.remove(c.notes, c.index) end
   table.insert(c.notes, 1, record)
   c.index, c.dirty, c.error = 1, false, nil
+  bump_notes(c)
   return true
 end
 
@@ -110,10 +142,11 @@ local function refresh(c)
   -- list() also updates the store's conflict baseline. Never advance it past
   -- an unsaved local edit, including when the palette reopens this block.
   if not save(c) then return end
-  local notes, err = c.store:list()
+  local notes, err = c.store:list({ force = true })
   if not notes then c.error = err; return end
   local old = selected(c)
   c.notes, c.error, c.confirm_delete = notes, nil, false
+  bump_notes(c)
   if old then
     for i, note in ipairs(notes) do
       if note.id == old.id then
@@ -122,6 +155,7 @@ local function refresh(c)
         if note.text ~= old.text then
           reset_history(c)
           c.column, c.last_click = nil, nil
+          c.src_cache, c.stats_cache, c.dirty_summary_cache = nil, nil, nil
         end
         c.index, c.text = i, note.text
         c.cursor = utf8.offset(c.text, 0, math.min(c.cursor, #c.text) + 1) - 1
@@ -172,7 +206,7 @@ end
 
 local function start_edit(c)
   if not selected(c) then return false end
-  c.filter_mode, c.mode = false, "edit"
+  c.filter_mode, c.mode, c.top_pinned = false, "edit", false
   return true
 end
 
@@ -191,15 +225,17 @@ local function remove(self)
   local ok, err = c.store:delete(cur.id)
   if not ok then c.error = err; return end
   table.remove(c.notes, c.index)
+  bump_notes(c)
   c.error = nil
   ensure_filtered_selection(c, c.index)
   clear_deleted_backup(c)
   c.deleted_backup = { text = backup_text, title = backup_title }
   c.notice = 'Deleted "' .. fit(backup_title, 28) .. '"  ·  u undo'
+  c.notice_is_undo = true
   c.undo_delete_timer = self:after(DELETE_UNDO_SEC, function()
     c.undo_delete_timer = nil
     c.deleted_backup = nil
-    if c.notice and c.notice:sub(1, 8) == "Deleted " then c.notice = nil end
+    if c.notice_is_undo then c.notice = nil; c.notice_is_undo = false end
     self:redraw()
   end)
 end
@@ -213,14 +249,17 @@ local function undo_delete(c)
     if c.undo_delete_timer then c.undo_delete_timer:stop(); c.undo_delete_timer = nil end
     c.error = err
     c.notice = nil
+    c.notice_is_undo = false
     return true
   end
   local prev_mode = c.mode
   clear_deleted_backup(c)
   table.insert(c.notes, 1, record)
+  bump_notes(c)
   c.error = nil
   select_note(c, 1, prev_mode == "preview" and "preview" or "list")
   c.notice = "Restored note"
+  c.notice_is_undo = false
   return true
 end
 
@@ -231,10 +270,16 @@ local function now_sec()
   return os.time()
 end
 
-local function push_undo(c, kind)
+local function push_undo(c, kind, first, last, insert_text)
   local now = now_sec()
+  local contiguous = true
+  if kind == "insert" and c.last_edit_pos ~= nil then
+    contiguous = (first == c.last_edit_pos)
+  elseif kind == "delete" and c.last_edit_pos ~= nil then
+    contiguous = (last == c.last_edit_pos)
+  end
   local coalesce = kind and (kind == "insert" or kind == "delete")
-    and c.last_edit_kind == kind and (now - (c.last_edit_time or 0)) < UNDO_COALESCE_SEC
+    and contiguous and c.last_edit_kind == kind and (now - (c.last_edit_time or 0)) < UNDO_COALESCE_SEC
   if not coalesce then
     c.undo_stack = c.undo_stack or {}
     c.undo_stack[#c.undo_stack + 1] = { text = c.text, cursor = c.cursor }
@@ -243,10 +288,15 @@ local function push_undo(c, kind)
   c.redo_stack = {}
   c.last_edit_time = now
   c.last_edit_kind = kind
+  if first and insert_text then
+    c.last_edit_pos = first + #insert_text
+  else
+    c.last_edit_pos = nil
+  end
 end
 
 local function apply_text(self, c, text, cursor)
-  c.text, c.cursor, c.column = text, clamp(cursor, 0, #text), nil
+  c.text, c.cursor, c.column, c.top_pinned = text, clamp(cursor, 0, #text), nil, false
   local original = selected(c)
   c.dirty = original and text ~= original.text or not original and text:find("%S") ~= nil
   if not c.dirty then stop_timer(c); c.error = nil; return end
@@ -279,17 +329,19 @@ local function change(self, first, last, insert_text, kind)
   local c = self.cache
   local text = c.text:sub(1, first) .. insert_text .. c.text:sub(last + 1)
   if text == c.text then
-    c.cursor, c.column = first + #insert_text, nil
+    c.cursor, c.column, c.top_pinned = first + #insert_text, nil, false
     return
   end
   if not kind then
-    if #insert_text == 1 and first == last and insert_text ~= "\n" then kind = "insert"
+    -- Count UTF-8 codepoints so multi-byte CJK typing coalesces like ASCII.
+    local cp_len = utf8.len(insert_text)
+    if cp_len == 1 and first == last and insert_text ~= "\n" then kind = "insert"
     elseif #insert_text == 0 and last - first <= 4 then kind = "delete"
     else kind = "other" end
   end
-  push_undo(c, kind)
+  push_undo(c, kind, first, last, insert_text)
   -- A Rex submit sends Enter immediately after its paste.
-  if insert_text ~= "\n" or c.notice ~= rejected_input then c.notice = nil end
+  if insert_text ~= "\n" or c.notice ~= rejected_input then c.notice = nil; c.notice_is_undo = false end
   apply_text(self, c, text, first + #insert_text)
 end
 
@@ -299,6 +351,7 @@ local function insert(self, text, kind)
   text = text:gsub("\r\n", "\n"):gsub("\r", "\n")
   if not utf8.len(text) or text:find("[%z\1-\8\11-\31\127]") or text:find("\194[\128-\159]") then
     c.notice = rejected_input
+    c.notice_is_undo = false
     return true
   end
   change(self, c.cursor, c.cursor, text, kind)
@@ -306,6 +359,9 @@ local function insert(self, text, kind)
 end
 
 local function doc_stats(c)
+  if c.mode == "edit" and c.src_cache and c.src_cache.text == c.text then
+    return { words = c.src_cache.words, lines = c.src_cache.lines }
+  end
   if not c.stats_cache or c.stats_cache.text ~= c.text then
     c.stats_cache = { text = c.text, stats = markdown.stats(c.text) }
   end
@@ -319,8 +375,15 @@ local function rows(c)
   local columns = math.max(2, (c.columns or 60) - (edit and 1 or 0))
   local layout = c.layout
   if not layout or layout.edit ~= edit or layout.text ~= c.text or layout.columns ~= columns then
-    local render = edit and markdown.source or markdown.preview
-    layout = { edit = edit, text = c.text, columns = columns, rows = render(c.text, columns) }
+    if edit then
+      local r, sc = markdown.source_incremental(c.src_cache, c.text, columns)
+      sc.text = c.text
+      c.src_cache = sc
+      c.stats_cache = { text = c.text, stats = { words = sc.words, lines = sc.lines } }
+      layout = { edit = true, text = c.text, columns = columns, rows = r }
+    else
+      layout = { edit = false, text = c.text, columns = columns, rows = markdown.preview(c.text, columns) }
+    end
     c.layout = layout
   end
   return layout.rows
@@ -349,7 +412,16 @@ local function adjacent(text, pos, backwards)
   end
   fragment = markdown.display(fragment)
   local glyph = clip(fragment, 1)
-  return glyph ~= "" and glyph or clip(fragment, 2)
+  if glyph ~= "" then return glyph end
+  glyph = clip(fragment, 2)
+  if glyph ~= "" then return glyph end
+  -- Fallback for >2-column graphemes so cursor/delete can never stall.
+  if backwards then
+    local prev = utf8.offset(fragment, -1, #fragment + 1) or 1
+    return fragment:sub(prev)
+  end
+  local nxt = utf8.offset(fragment, 2, 1) or (#fragment + 1)
+  return fragment:sub(1, nxt - 1)
 end
 
 local function is_word_char(cp)
@@ -358,8 +430,12 @@ local function is_word_char(cp)
   if cp >= 0x3040 and cp <= 0x30FF then return true end
   if cp >= 0xAC00 and cp <= 0xD7AF then return true end
   if cp < 128 then
-    local ch = string.char(cp)
-    return ch:match("[%w_]") ~= nil
+    return (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) or cp == 95
+  end
+  -- Treat CJK/Unicode punctuation and symbols as word boundaries.
+  if (cp >= 0x2000 and cp <= 0x206F) or (cp >= 0x3000 and cp <= 0x303F)
+    or (cp >= 0xFF00 and cp <= 0xFFEF) or (cp >= 0x1F000 and cp <= 0x1FFFF) then
+    return false
   end
   return true
 end
@@ -445,13 +521,14 @@ local function move(c, delta)
   local lines = rows(c)
   local i = cursor_row(c, lines)
   c.column = c.column or width(lines[i].text:sub(1, c.cursor - lines[i].offset))
+  c.top_pinned = false
   place(c, lines, clamp(i + delta, 1, #lines), c.column)
 end
 
 local function handle_enter(self)
   local c = self.cache
   local pos = c.cursor
-  local line_start = c.text:sub(1, pos):match("^.*()\n") or 0
+  local line_start = line_start_0(c.text, pos)
   local line_end = (c.text:find("\n", pos + 1, true) or #c.text + 1) - 1
   local at_line_end = pos == line_end
   local before = c.text:sub(line_start + 1, pos)
@@ -518,7 +595,7 @@ local function edit_key(self, ev)
           c.cursor = pos + 2
         end
       else
-        local lead = ctx.line:match("^( ? ?)")
+        local lead = ctx.line:match("^\t") or ctx.line:match("^( ? ?)")
         if lead and #lead > 0 then
           change(self, ctx.line_start, ctx.line_start + #lead, "", "other")
           c.cursor = math.max(ctx.line_start, pos - #lead)
@@ -532,6 +609,7 @@ local function edit_key(self, ev)
     return true
   end
   c.column = nil
+  c.top_pinned = false
   if k == "left" and (ev.alt or ev.ctrl) or k == "alt+left" or k == "ctrl+left" then
     c.cursor = word_prev(c.text, pos)
   elseif k == "right" and (ev.alt or ev.ctrl) or k == "alt+right" or k == "ctrl+right" then
@@ -542,7 +620,7 @@ local function edit_key(self, ev)
       change(self, prev, pos, "", "other")
     end
   elseif k == "ctrl+u" then
-    local line_start = c.text:sub(1, pos):match("^.*()\n") or 0
+    local line_start = line_start_0(c.text, pos)
     if pos > line_start then change(self, line_start, pos, "", "other") end
   elseif k == "ctrl+k" then
     local line_end = (c.text:find("\n", pos + 1, true) or #c.text + 1) - 1
@@ -558,7 +636,7 @@ local function edit_key(self, ev)
       if k == "right" then c.cursor = after else change(self, pos, after, "") end
     end
   elseif k == "home" or k == "ctrl+a" then
-    c.cursor = c.text:sub(1, pos):match("^.*()\n") or 0
+    c.cursor = line_start_0(c.text, pos)
   elseif k == "end" or k == "ctrl+e" then
     c.cursor = (c.text:find("\n", pos + 1, true) or #c.text + 1) - 1
   elseif k == "ctrl+home" then c.cursor = 0
@@ -629,13 +707,24 @@ local function handle_filter_key(self, ev)
       ensure_filtered_selection(c)
     end
     return true
+  elseif k == "ctrl+u" then
+    c.filter_query = ""
+    ensure_filtered_selection(c)
+    return true
+  elseif k == "ctrl+w" then
+    local q = c.filter_query or ""
+    if #q > 0 then
+      c.filter_query = q:gsub("%S*%s*$", "")
+      ensure_filtered_selection(c)
+    end
+    return true
   elseif k == "up" or k == "down" then
     local prev_mode = c.mode
     c.mode = "list"
     browse(c, k == "up" and -1 or 1)
     c.mode = prev_mode
     return true
-  elseif ch ~= "" and not ev.ctrl and not ev.alt and not ev.meta and ch:byte(1) >= 0x20 and ch ~= "\x7f" then
+  elseif ch ~= "" and not ev.ctrl and not ev.alt and not ev.meta and not ev.super and ch:byte(1) >= 0x20 and ch ~= "\x7f" then
     c.filter_query = (c.filter_query or "") .. ch
     ensure_filtered_selection(c)
     return true
@@ -650,14 +739,21 @@ local function handle_key(self, ev)
   if c.help then
     if ch == "?" or k == "esc" or ch == "q" then
       c.help = false
+      c.help_scroll = 1
       return true
     end
-    return false
+    local max_scr = c.help_max_scroll or 1
+    if k == "down" or ch == "j" then
+      c.help_scroll = math.min(max_scr, (c.help_scroll or 1) + 1)
+    elseif k == "up" or ch == "k" then
+      c.help_scroll = math.max(1, (c.help_scroll or 1) - 1)
+    end
+    return true
   end
 
   if c.confirm_delete then
     c.confirm_delete = false
-    if k == "y" then remove(self) end
+    if ch == "y" then remove(self) end
     return true
   end
 
@@ -694,6 +790,8 @@ local function handle_key(self, ev)
     return true
   elseif ch == "c" then
     c.scheme = c.scheme == "auto" and "dark" or c.scheme == "dark" and "light" or "auto"
+    c.notice = "Theme: " .. c.scheme
+    c.notice_is_undo = false
     return true
   elseif ch == "u" and c.deleted_backup then
     return undo_delete(c)
@@ -785,7 +883,16 @@ local function mouse(self, ev)
   if not x or not y then return false end
 
   if c.help then
-    if ev.kind == "press" and ev.button == "left" then c.help = false; return true end
+    if ev.kind == "wheel" and ev.dy and ev.dy ~= 0 then
+      local max_scr = c.help_max_scroll or 1
+      c.help_scroll = clamp((c.help_scroll or 1) + (ev.dy > 0 and 2 or -2), 1, max_scr)
+      return true
+    end
+    if ev.kind == "press" and ev.button == "left" then
+      c.help = false
+      c.help_scroll = 1
+      return true
+    end
     return false
   end
 
@@ -817,7 +924,7 @@ local function mouse(self, ev)
       return true
     end
     if in_rect(hit.back_btn, x) then
-      if c.mode == "edit" then leave_edit(c) else show_list(c) end
+      if c.mode == "edit" and not c.back_to_list then leave_edit(c) else show_list(c) end
       return true
     end
     if in_rect(hit.edit_btn, x) then
@@ -846,9 +953,9 @@ local function mouse(self, ev)
     return false
   end
 
-  -- Clickable undo banner right above footer
+  -- Clickable undo banner right above footer (only when actually showing the delete-undo notice).
   if ev.kind == "press" and ev.button == "left" and hit.notice_y and y == hit.notice_y then
-    if c.deleted_backup then
+    if c.deleted_backup and not c.error and c.notice_is_undo then
       undo_delete(c)
       return true
     end
@@ -863,12 +970,17 @@ local function mouse(self, ev)
   if ev.kind == "wheel" and ev.dy and ev.dy ~= 0 then
     local delta = ev.dy > 0 and 3 or -3
     if c.mode == "list" then
+      -- Scroll list viewport without changing selection or dismissing active notices.
       local vis = visible_notes(c)
       c.first = clamp(c.first + delta, 1, #vis - c.page + 1)
-      browse(c, delta)
+      c.list_scroll_pinned = true
     elseif c.mode == "edit" then
-      move(c, delta)
+      -- Scroll edit viewport without dragging the cursor away from the active edit point.
+      local lines = rows(c)
+      c.top = clamp(c.top + delta, 1, #lines - c.height + 1)
+      c.top_pinned = true
     else
+      c.last_click = nil
       c.scroll = clamp(c.scroll + delta, 1, #rows(c) - c.height + 1)
     end
     return true
@@ -903,19 +1015,21 @@ local function mouse(self, ev)
         return true
       end
       local list_y = body_y - (c.side_filter_h or 0)
+      local stride = c.stride or 1
       if hit.list_rail_x and x == hit.list_rail_x then
         local vis = visible_notes(c)
-        local rail_h = c.page * c.stride
+        local rail_h = c.page * stride
         if list_y >= 1 and list_y <= rail_h and #vis > c.page then
           local first = 1 + math.floor((list_y - 1) * (#vis - c.page) / math.max(1, rail_h - 1) + 0.5)
           -- Keep the selection in the same slot when jumping through the list.
           if first ~= c.first then browse(c, first - c.first) end
           c.first = first
+          c.list_scroll_pinned = false
           return true
         end
       end
       if list_y >= 1 and x >= (c.list_x0 or 1) and x <= ((c.list_x0 or 1) + (c.list_w or c.last_width or 1) - 1) then
-        local position = math.floor((list_y - 1) / c.stride)
+        local position = math.floor((list_y - 1) / stride)
         local vis = visible_notes(c)
         local item = position < c.page and vis[c.first + position]
         if item and save(c) then
@@ -937,12 +1051,16 @@ local function mouse(self, ev)
       local lines = rows(c)
       if #lines > c.height then
         local rel = body_y - 1
-        local target = math.floor(rel * (#lines - c.height + 1) / math.max(1, c.height - 1)) + 1
+        local max_off = math.max(0, #lines - c.height)
+        local target = 1 + math.floor(rel * max_off / math.max(1, c.height - 1) + 0.5)
         if c.mode == "edit" then
-          local idx = clamp(math.floor(rel * #lines / math.max(1, c.height)) + 1, 1, #lines)
+          local idx = clamp(1 + math.floor(rel * (#lines - 1) / math.max(1, c.height - 1) + 0.5), 1, #lines)
+          c.column = nil
+          c.top_pinned = false
           place(c, lines, idx, 0)
         else
-          c.scroll = clamp(target, 1, #lines - c.height + 1)
+          c.last_click = nil
+          c.scroll = clamp(target, 1, max_off + 1)
         end
         return true
       end
@@ -951,29 +1069,32 @@ local function mouse(self, ev)
     if c.mode == "edit" then
       local lines = rows(c)
       c.column = nil
-      place(c, lines, clamp(c.top + body_y - 1, 1, #lines), x - c.left)
+      c.top_pinned = false
+      place(c, lines, clamp(c.top + body_y - 1, 1, #lines), x - (c.left or 2))
       return true
     elseif selected(c) then
       c.filter_mode = false
       local meta = c.preview_row_map and c.preview_row_map[body_y]
       if meta and meta.task_line and meta.task_col then
-        local tx = c.left + meta.task_col - 1
-        if x >= tx and x <= tx + 2 then
+        local tx = (c.left or 2) + meta.task_col - 1
+        if x >= tx and x <= tx + 1 then
           toggle_task_line(self, meta.task_line)
           return true
         end
       end
       local now = now_sec()
       local lc = c.last_click
-      if lc and (now - lc.t) <= DOUBLE_CLICK_SEC and lc.y == body_y then
+      if lc and (now - lc.t) <= DOUBLE_CLICK_SEC and lc.y == body_y and math.abs((lc.x or x) - x) <= 3 and lc.scroll == c.scroll then
         c.last_click = nil
         c.mode = "edit"
+        c.top = c.scroll
+        c.top_pinned = true
         if meta and meta.src_line then
           c.cursor = byte_offset_of_line(c.text, meta.src_line)
           c.column = nil
         end
       else
-        c.last_click = { t = now, y = body_y }
+        c.last_click = { t = now, y = body_y, x = x, scroll = c.scroll }
         c.mode = "preview"
       end
       return true
@@ -1153,9 +1274,9 @@ local function get_palette(c)
   return palettes[c.scheme] or palettes.auto
 end
 
-local function relative_time(mtime)
+local function relative_time(mtime, now_ts)
   if type(mtime) ~= "number" or mtime <= 0 then return "" end
-  local diff = os.time() - math.floor(mtime)
+  local diff = (now_ts or os.time()) - math.floor(mtime)
   if diff < 0 then diff = 0 end
   if diff < 60 then return "now" end
   if diff < 3600 then return math.floor(diff / 60) .. "m" end
@@ -1217,7 +1338,15 @@ local function header(c, frame, p, vis)
 
   local doc_title
   if selected(c) then
-    doc_title = c.dirty and markdown.summary(c.text) or (selected(c).title or markdown.summary(selected(c).text))
+    if c.dirty then
+      if not c.dirty_summary_cache or c.dirty_summary_cache.text ~= c.text then
+        local dt, dd = markdown.summary(c.text)
+        c.dirty_summary_cache = { text = c.text, title = dt, detail = dd }
+      end
+      doc_title = c.dirty_summary_cache.title
+    else
+      doc_title = selected(c).title or markdown.summary(selected(c).text)
+    end
   else
     doc_title = "New note"
   end
@@ -1278,8 +1407,10 @@ local function header(c, frame, p, vis)
   end
 
   local back_lbl
+  c.back_to_list = false
   if w >= 54 then
-    back_lbl = (selected(c) or c.dirty) and " ← Preview " or " ← Notes "
+    back_lbl = " ← Notes "
+    c.back_to_list = true
   else
     back_lbl = " ← "
   end
@@ -1323,12 +1454,17 @@ local function footer(c, frame, p)
     local no_x = right_edge - no_w + 1
     local yes_x = no_x - 1 - yes_w
     local prompt_space = yes_x - left_x - 1
-    if prompt_space >= 6 then
-      if w < 32 then
-        frame:print(left_x, 1, p.foot_err(fit("Delete?", prompt_space)))
+    if prompt_space >= 7 then
+      if prompt_space >= 12 then
+        local title = fit(markdown.summary(c.text), prompt_space - 10)
+        local msg = 'Delete "' .. title .. '"?'
+        if width(msg) <= prompt_space then
+          frame:print(left_x, 1, p.foot_err(msg))
+        else
+          frame:print(left_x, 1, p.foot_err(fit("Delete?", prompt_space)))
+        end
       else
-        local title = fit(markdown.summary(c.text), math.max(1, prompt_space - 10))
-        frame:print(left_x, 1, p.foot_err('Delete "' .. title .. '"?'))
+        frame:print(left_x, 1, p.foot_err(fit("Delete?", prompt_space)))
       end
     end
     if yes_x >= 1 then
@@ -1344,7 +1480,9 @@ local function footer(c, frame, p)
 
   frame:fill(p.foot)
   local hints
-  if c.error then
+  if c.help then
+    hints = { { "↑↓", "Scroll", nil }, { "? / Esc", "Close", nil } }
+  elseif c.error then
     if c.deleted_backup and not c.undo_delete_timer then
       hints = { { "u", "Retry restore", "undo_delete" } }
     else
@@ -1429,7 +1567,7 @@ local function footer(c, frame, p)
     x = x + cells + gap
   end
 
-  if meta ~= "" and x <= w - width(meta) then
+  if meta ~= "" and x <= w - width(meta) + 1 then
     frame:print(w - width(meta), 1, p.foot_meta(meta))
   end
 end
@@ -1447,15 +1585,16 @@ local function draw_list(c, frame, p, vis)
     hit.filter_bar_y = 1
     local q = c.filter_query or ""
     if q == "" then
-      fbar:print(1, 1, p.filter_prompt(" / "), p.filter_dim(c.filter_mode and "type to filter…" or "filter"))
+      local hint_txt = c.filter_mode and "type to filter…" or "filter"
+      fbar:print(1, 1, p.filter_prompt(" / "), p.filter_prompt(c.filter_mode and "▏" or ""), p.filter_dim(hint_txt))
     else
       local cnt = #vis .. "/" .. #c.notes
       local clr = " × "
       local clr_w = width(clr)
       local clr_x = fbar.width - clr_w + 1
       local cnt_x = clr_x - width(cnt) - 1
-      local max_q = math.max(1, cnt_x - 5)
-      fbar:print(1, 1, p.filter_prompt(" / "), p.filter(fit(q, max_q)))
+      local max_q = math.max(1, cnt_x - (c.filter_mode and 6 or 5))
+      fbar:print(1, 1, p.filter_prompt(" / "), p.filter(fit(q, max_q)), p.filter_prompt(c.filter_mode and "▏" or ""))
       if cnt_x > 5 then fbar:print(cnt_x, 1, p.filter_dim(cnt)) end
       if clr_x >= 1 then
         fbar:print(clr_x, 1, p.filter_clear(clr))
@@ -1469,7 +1608,8 @@ local function draw_list(c, frame, p, vis)
   c.page = math.max(1, math.floor(work.height / c.stride))
 
   -- Align with the header and keep the last cell free for the scrollbar.
-  local x0, inner_w = 2, w - 2
+  local x0 = w >= 30 and 2 or 1
+  local inner_w = w >= 30 and (w - 2) or w
   local text_x, right = x0 + 2, x0 + inner_w
   local show_detail = inline or c.stride == 2
   -- Keep short titles near their excerpts even on an ultrawide display.
@@ -1515,20 +1655,27 @@ local function draw_list(c, frame, p, vis)
   for i, item in ipairs(vis) do
     if item.index == c.index then vis_pos = i; break end
   end
-  if vis_pos and (c.mode == "list" or c.filter_mode or c.visible_index ~= c.index or c.visible_page ~= c.page) then
+  if vis_pos and not c.list_scroll_pinned and (c.mode == "list" or c.filter_mode or c.visible_index ~= c.index or c.visible_page ~= c.page) then
     c.first = clamp(c.first, vis_pos - c.page + 1, vis_pos)
   end
   c.visible_index, c.visible_page = c.index, c.page
   c.first = clamp(c.first, 1, #vis - c.page + 1)
 
+  local now_ts = os.time()
   for slot = 0, math.min(#vis - c.first, c.page - 1) do
     local item = vis[c.first + slot]
     local note, chosen = item.note, c.index == item.index
     local row = slot * c.stride + 1
     if not note.title then note.title, note.detail = markdown.summary(note.text) end
     local title, detail = note.title, note.detail
-    if chosen and c.dirty then title, detail = markdown.summary(c.text) end
-    local time_s = relative_time(note.updated)
+    if chosen and c.dirty then
+      if not c.dirty_summary_cache or c.dirty_summary_cache.text ~= c.text then
+        local dt, dd = markdown.summary(c.text)
+        c.dirty_summary_cache = { text = c.text, title = dt, detail = dd }
+      end
+      title, detail = c.dirty_summary_cache.title, c.dirty_summary_cache.detail
+    end
+    local time_s = relative_time(note.updated, now_ts)
     local main = chosen and p.sel_act or p.side
     local secondary = chosen and p.sel_act_detail or p.detail
     local bar_st = chosen and p.sel_act_bar or p.side
@@ -1582,7 +1729,7 @@ local function draw_list(c, frame, p, vis)
   end
 end
 
-local function draw_help(frame, p)
+local function draw_help(c, frame, p)
   frame:fill(p.help_bg)
   local hdr, rest = frame:cut_top(1)
   hdr:fill(p.help_title)
@@ -1620,11 +1767,21 @@ local function draw_help(frame, p)
     { "Double-click", "Jump from preview into editor" },
     { "? / Esc / q", "Toggle help / close" },
   }
+  local avail = math.max(1, rest.height - 1)
+  local max_scr = math.max(1, #items - avail + 1)
+  local scr = clamp(c.help_scroll or 1, 1, max_scr)
+  c.help_scroll = scr
+  c.help_max_scroll = max_scr
+  if max_scr > 1 and hdr.width >= 26 then
+    local range_s = string.format(" %d-%d/%d ", scr, math.min(#items, scr + avail - 1), #items)
+    hdr:print(hdr.width - width(range_s), 1, p.help_title(range_s))
+  end
   local y = 2
   local x = narrow and 2 or 3
   local key_col = narrow and 10 or (rest.width >= 52 and 19 or 16)
-  for _, it in ipairs(items) do
+  for idx = scr, #items do
     if y > rest.height then break end
+    local it = items[idx]
     local k_text = rex.text.pad(fit(it[1], key_col - 1), key_col)
     local d_text = fit(it[2], math.max(1, rest.width - x - key_col - 1))
     rest:print(x, y, p.help_key(k_text), p.help_bg(d_text))
@@ -1638,7 +1795,9 @@ local function draw_document(c, frame, p)
 
   if c.mode == "edit" then
     local caret = cursor_row(c, lines)
-    c.top = clamp(c.top, caret - c.height + 1, caret)
+    if not c.top_pinned then
+      c.top = clamp(c.top, caret - c.height + 1, caret)
+    end
     c.top = clamp(c.top, 1, #lines - c.height + 1)
     local blank = string.rep(" ", math.max(1, c.columns))
     for i = c.top, math.min(#lines, c.top + c.height - 1) do
@@ -1652,8 +1811,7 @@ local function draw_document(c, frame, p)
         local x = c.left
         for _, sp in ipairs(row.spans) do
           local st = palette[sp.role] or palette.body
-          frame:print(x, y, st(sp.text))
-          x = x + width(sp.text)
+          x = frame:print(x, y, st(sp.text))
         end
       elseif row.text ~= "" then
         frame:print(c.left, y, palette.body(row.text))
@@ -1666,7 +1824,8 @@ local function draw_document(c, frame, p)
       end
     end
     if c.text == "" then
-      frame:print(c.left + 2, 1, p.doc_cur.dim("Start typing…"))
+      local ph_x = c.columns >= 8 and (c.left + 2) or c.left
+      frame:print(ph_x, 1, p.doc_cur.dim(fit("Start typing…", math.max(1, c.columns - (ph_x - c.left)))))
     end
     if c.doc_rail_x and #lines > c.height then
       draw_scrollbar(frame, c.doc_rail_x, 1, c.height, #lines, c.top, p.rail_track, p.rail_thumb)
@@ -1684,8 +1843,7 @@ local function draw_document(c, frame, p)
       local x = c.left
       for _, span in ipairs(row.spans or {}) do
         local st = p.doc[span.role] or p.doc.body
-        frame:print(x, y, st(span.text))
-        x = x + width(span.text)
+        x = frame:print(x, y, st(span.text))
       end
     end
     if c.doc_rail_x and #lines > c.height then
@@ -1699,7 +1857,8 @@ local function draw(self, frame)
   local p = get_palette(c)
   c.hit = {}
   c.last_width, c.last_height, c.wide = w, h, w >= 68
-  local vis = visible_notes(c)
+  -- Skip expensive visible_notes scan outside list mode.
+  local vis = (c.mode == "list" or c.help) and visible_notes(c) or c.notes
 
   frame:fill(p.paper)
   if w < 5 or h < 3 then
@@ -1725,7 +1884,7 @@ local function draw(self, frame)
 
   c.body_height = body.height
   if c.help then
-    draw_help(body, p)
+    draw_help(c, body, p)
   elseif c.mode == "list" then
     draw_list(c, body, p, vis)
   else
@@ -1769,6 +1928,8 @@ rex.block_type{
     local c = self.cache
     c.store, c.notes, c.dirty = store.open(store.default_dir()), {}, false
     c.first, c.page, c.height, c.body_height = 1, 1, 1, 1
+    c.stride, c.left, c.columns = 1, 2, 80
+    c.notes_ver = 0
     c.filter_mode = false
     c.filter_query = ""
     c.help = false
@@ -1801,7 +1962,16 @@ rex.block_type{
   on = {
     mouse = mouse,
     paste = function(self, ev)
-      if self.cache.mode == "edit" then return insert(self, ev.text, "paste") end
+      local c = self.cache
+      if c.mode == "edit" then return insert(self, ev.text, "paste") end
+      if c.mode == "list" and c.filter_mode and type(ev.text) == "string" and ev.text ~= "" then
+        local cleaned = ev.text:gsub("[\r\n\t]+", " "):gsub("[%z\1-\31\127]", ""):gsub("\194[\128-\159]", "")
+        if cleaned ~= "" and utf8.len(cleaned) then
+          c.filter_query = (c.filter_query or "") .. cleaned
+          ensure_filtered_selection(c)
+          return true
+        end
+      end
       return false
     end,
   },

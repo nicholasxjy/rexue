@@ -118,43 +118,49 @@ local function migrate_controller(new_sid)
   if new_sid ~= initial_sid and not ensure_attached_all() then return false end
   migrating = true
   local old_ctrl = controller
-  local old_selected
-  if old_ctrl then
-    local c_st, live_old_sid = resolve_block_session(old_ctrl)
-    if c_st == "resolved" and live_old_sid then
-      if live_old_sid ~= initial_sid and ensure_attached_all() or live_old_sid == initial_sid then
-        local snap = rex.call("block.method", {
-          session_id = live_old_sid, block_id = old_ctrl, method = "snapshot",
-        })
-        if snap then
-          old_selected = snap.selected_id
-          if type(snap.detail_open) == "boolean" then last_detail_open = snap.detail_open end
+  local ok, result = pcall(function()
+    local old_selected
+    if old_ctrl then
+      local c_st, live_old_sid = resolve_block_session(old_ctrl)
+      if c_st == "resolved" and live_old_sid then
+        if live_old_sid ~= initial_sid and ensure_attached_all() or live_old_sid == initial_sid then
+          local snap = rex.call("block.method", {
+            session_id = live_old_sid, block_id = old_ctrl, method = "snapshot",
+          })
+          if snap then
+            old_selected = snap.selected_id
+            if type(snap.detail_open) == "boolean" then last_detail_open = snap.detail_open end
+          end
         end
       end
     end
-  end
-  local source = find_block_in_session(new_sid, target)
-  local live_wid = source and source.window_id or nil
-  local new_ctrl = open_controller(new_sid, live_wid)
-  if not new_ctrl then
-    migrating = false
-    return false
-  end
-  rex.call("block.method", {
-    session_id = new_sid, block_id = new_ctrl, method = "refresh",
-  })
-  if old_selected then
-    rex.call("block.method", {
-      session_id = new_sid, block_id = new_ctrl, method = "select", args = { block_id = old_selected },
-    })
-  end
-  controller_sid, controller, host_sid = new_sid, new_ctrl, new_sid
-  needs_redraw = true
+    local source = find_block_in_session(new_sid, target)
+    local live_wid = source and source.window_id or nil
+    local new_ctrl = open_controller(new_sid, live_wid)
+    if not new_ctrl then return false end
+    local r_ok = pcall(function()
+      rex.call("block.method", {
+        session_id = new_sid, block_id = new_ctrl, method = "refresh",
+      })
+      if old_selected then
+        rex.call("block.method", {
+          session_id = new_sid, block_id = new_ctrl, method = "select", args = { block_id = old_selected },
+        })
+      end
+    end)
+    if not r_ok then
+      close_controller(new_ctrl)
+      return false
+    end
+    controller_sid, controller, host_sid = new_sid, new_ctrl, new_sid
+    needs_redraw = true
+    if old_ctrl and old_ctrl ~= new_ctrl then
+      close_controller(old_ctrl)
+    end
+    return true
+  end)
   migrating = false
-  if old_ctrl and old_ctrl ~= new_ctrl then
-    close_controller(old_ctrl)
-  end
-  return true
+  return ok and result == true
 end
 
 local function controller_method(name, args)
@@ -191,6 +197,7 @@ local function locate_block(prefer_sid, bid)
 end
 
 local function target_size()
+  -- Resolve live session before calling size so cross-session moves never emit a 404 WARN.
   local status, live_sid = resolve_block_session(target)
   if status == "resolved" and live_sid then
     host_sid = live_sid
@@ -198,10 +205,10 @@ local function target_size()
       migrate_controller(live_sid)
     end
   elseif status == "not_found" then
-    return nil
+    return nil, "not_found"
   end
-  if host_sid ~= initial_sid and not ensure_attached_all() then return nil end
-  return rex.call("block.method", { session_id = host_sid, block_id = target, method = "size" })
+  if host_sid ~= initial_sid and not ensure_attached_all() then return nil, "error" end
+  return rex.call("block.method", { session_id = host_sid, block_id = target, method = "size" }), status
 end
 
 -- The server's active window and the tab displayed by Rex.app can differ.
@@ -297,17 +304,39 @@ local function enter_sequence(seq)
   return (code == "13" or code == "57414") and (mods == "" or mods == ";1" or mods == ";1:1")
 end
 
-local function render(images, vt, frame, notice, width, height)
-  local output = { "\27[?2026h\27[H\27[2J", vt }
-  if images then
-    output[#output + 1] = apc("a=d,d=A,q=2")
-    for i, pos in ipairs(frame.images) do
-      local png = images[pos.agent][pos.pose]
-      output[#output + 1] = string.format("\27[%d;%dH", pos.y, pos.x)
-      output[#output + 1] = apc(string.format("a=T,f=100,q=2,C=1,i=%d,c=%d,r=%d;%s", i, pos.cols, pos.rows, png))
+local image_ids = nil
+local function upload_images(images)
+  image_ids = {}
+  local id = 1
+  local output = {}
+  for _, name in ipairs({ "queen", "pi", "agy", "codex", "claude", "opencode", "grok" }) do
+    local poses = images[name]
+    image_ids[name] = {}
+    for p = 1, 5 do
+      output[#output + 1] = apc(string.format("a=t,f=100,q=2,i=%d;%s", id, poses[p]))
+      image_ids[name][p] = id
+      id = id + 1
     end
   end
-  if notice then
+  io.write(table.concat(output))
+  io.flush()
+end
+
+local function render(images, vt, frame, notice, width, height)
+  local output = { "\27[?2026h\27[H\27[2J", vt }
+  if images and image_ids then
+    -- Delete only placements (d=p), keeping uploaded PNG images in terminal memory.
+    output[#output + 1] = apc("a=d,d=p,q=2")
+    for _, pos in ipairs(frame.images) do
+      local ids = image_ids[pos.agent]
+      local id = ids and ids[pos.pose]
+      if id then
+        output[#output + 1] = string.format("\27[%d;%dH", pos.y, pos.x)
+        output[#output + 1] = apc(string.format("a=p,q=2,C=1,i=%d,c=%d,r=%d", id, pos.cols, pos.rows))
+      end
+    end
+  end
+  if notice and width and height then
     output[#output + 1] = string.format("\27[%d;1H\27[2K\27[31m%s\27[0m", height, rex.text.truncate(notice, width, "…"))
   end
   output[#output + 1] = "\27[H\27[?2026l"
@@ -327,6 +356,7 @@ local function run()
   end
   if not reply:find("_Gi=99;OK", 1, true) then images = nil end
   images_enabled = (images ~= nil)
+  if images_enabled then upload_images(images) end
   controller = assert(open_controller(controller_sid, window_id))
   if scope == "all" then
     ensure_attached_all()
@@ -339,61 +369,86 @@ local function run()
     end
   end
   theme(reply)
-  local width, height, last, last_slots, notice
+  local width, height, last, last_slots, last_seq, last_draw_seq, notice
   local next_size, next_draw = 0, 0
   while true do
     local now = rex.time.monotonic()
     if now >= next_size then
-      local size = target_size()
+      local size, tstatus = target_size()
+      if tstatus == "not_found" then break end
       if size and (width ~= size.columns or height ~= size.rows) then
         width, height = size.columns, size.rows
         cur_width, cur_height = width, height
         controller_method("resize", { columns = width, rows = height })
-        last = nil
+        last, last_seq, last_draw_seq = nil, nil, nil
       end
-      next_size = now + 0.3
+      next_size = now + 0.6
     end
     if needs_redraw then
-      last = nil
+      last, last_seq, last_draw_seq = nil, nil, nil
       needs_redraw = false
     end
-    -- Reading the controller can itself schedule a redraw. Compare what is
-    -- displayed, so unchanged frames don't retransmit every PNG.
+    -- Check lightweight sequence number before requesting full VT capture.
     if now >= next_draw or not last then
-      -- A plugin method flushes pending draws before the terminal is read.
       local frame = controller_method("image_frame")
-      local fmt = controller_method("format", { format = "vt" })
-      if frame and fmt then
+      if frame then
+        local seq, draw_seq = frame.seq, frame.draw_seq
         local slots = rex.json.encode(frame.images)
-        local vt = fmt.content
-        if vt ~= last or slots ~= last_slots then render(images, vt, frame, notice, width, height) end
-        last, last_slots = vt, slots
+        if not last or seq == nil or seq ~= last_seq or draw_seq ~= last_draw_seq or slots ~= last_slots then
+          local fmt = controller_method("format", { format = "vt" })
+          if fmt then
+            local vt = fmt.content
+            if vt ~= last or slots ~= last_slots then render(images, vt, frame, notice, width, height) end
+            last, last_slots, last_seq, last_draw_seq = vt, slots, seq, draw_seq
+          end
+        end
       end
-      next_draw = now + 0.18
+      next_draw = now + 0.3
     end
     local key = tty:read(1)
     if key == "q" or key == "\3" then break end
     if key == ESC then
       local seq = tty:read(1) or ""
-      if seq == "[" or seq == "O" then
+      if seq == "" then
+        key = "\27"
+      elseif seq == "[" or seq == "O" then
         repeat
           local byte = tty:read(1)
           if not byte then break end
           seq = seq .. byte
         until byte:match("[@-~]") or #seq > 24
+        theme(seq)
+        local arrow = seq:match("^[%[O]([ABCD])$") or seq:match("^%[1;[0-9:]*([ABCD])$")
+        key = enter_sequence(seq) and "\r" or (arrow and (ESC .. "[" .. arrow))
+      elseif seq == "_" or seq == "]" or seq == "P" then
+        -- Drain APC/OSC/DCS reply body until BEL or ST (ESC \) so bytes don't leak as keys.
+        local prev = ""
+        for _ = 1, 256 do
+          local byte = tty:read(1)
+          if not byte or byte == "\7" or (prev == ESC and byte == "\\") then break end
+          prev = byte
+        end
+        key = nil
       end
-      theme(seq)
-      key = enter_sequence(seq) and "\r" or (seq:match("^[%[O]([ABCD])$") and (ESC .. "[" .. seq:sub(2)))
     end
     if key == "\r" or key == "\n" then
       local close_board
       notice, close_board = jump()
       if close_board then break end
-      last = nil
-    elseif key and (#key > 1 or key:match("[hjklrdx]")) then
+      last, last_seq, last_draw_seq = nil, nil, nil
+    elseif key == "\27" then
+      local snap = controller_method("snapshot")
+      if snap and (snap.help_open or snap.detail_open) then
+        if not snap.help_open and snap.detail_open then last_detail_open = false end
+        controller_method("write", { data = "\27" })
+        notice, last, last_seq, last_draw_seq = nil, nil, nil, nil
+      elseif (snap and snap.scope == "all") or (not snap and scope == "all") then
+        break
+      end
+    elseif key and (#key > 1 or key:match("[hjklrdx?]")) then
       if key == "d" then last_detail_open = not last_detail_open end
       controller_method("write", { data = key })
-      notice, last = nil, nil
+      notice, last, last_seq, last_draw_seq = nil, nil, nil, nil
     end
   end
   close_controller(controller)

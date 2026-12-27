@@ -91,6 +91,67 @@ class NotesMarkdown(RexueBase):
             assert(visible(preview[#preview-8001]):find('╭─ Lua', 1, true))
         """)
 
+    def test_summary_underscore_and_incremental_source(self):
+        self.check(r"""
+            -- Task summary strips inline Markdown.
+            local s = md.summary("- [ ] Task with **bold** and [link](https://example.org)")
+            assert(s:find("☐ Task with bold", 1, true), s)
+            assert(not s:find("**", 1, true), s)
+
+            -- Mid-word underscores do not italicize.
+            local prow = md.preview("Here is _foo_bar test.", 40)
+            for _, sp in ipairs(prow[1].spans) do
+              assert(sp.role ~= "italic", "unexpected italic: " .. sp.text)
+            end
+
+            -- Incremental source matches full source across edits and fence toggles.
+            local t1 = "# Title\n\n```lua\nlocal x = 1\n```\n\n中文测试 paragraph\n"
+            local r1, c1 = md.source_incremental(nil, t1, 40)
+            local t2 = "# Title\n\n```lua\nlocal x = 222 中文\n```\n\n中文测试 paragraph\n"
+            local r2, c2 = md.source_incremental(c1, t2, 40)
+            local full2 = md.source(t2, 40)
+            assert(#r2 == #full2)
+            for i = 1, #full2 do
+              assert(r2[i].offset == full2[i].offset and r2[i].text == full2[i].text)
+            end
+            assert(c2.words == md.stats(t2).words and c2.lines == md.stats(t2).lines)
+            local t3 = "# Title\n\nlocal plain = 1\n```\n\n中文测试 paragraph\n"
+            local r3, c3 = md.source_incremental(c2, t3, 40)
+            local full3 = md.source(t3, 40)
+            assert(#r3 == #full3)
+            for i = 1, #full3 do
+              assert(r3[i].offset == full3[i].offset and r3[i].text == full3[i].text)
+            end
+            assert(c3.words == md.stats(t3).words)
+
+            -- Changing fence opener language must re-highlight unchanged interior lines.
+            local function check_same_spans(a_rows, b_rows, label)
+              assert(#a_rows == #b_rows, label .. " row count")
+              for i = 1, #a_rows do
+                assert(a_rows[i].offset == b_rows[i].offset and a_rows[i].text == b_rows[i].text, label .. " text@" .. i)
+                assert(#a_rows[i].spans == #b_rows[i].spans, label .. " span count@" .. i)
+                for j = 1, #a_rows[i].spans do
+                  assert(a_rows[i].spans[j].role == b_rows[i].spans[j].role
+                    and a_rows[i].spans[j].text == b_rows[i].spans[j].text,
+                    label .. " span@" .. i .. "," .. j .. ": " .. a_rows[i].spans[j].role .. " vs " .. b_rows[i].spans[j].role)
+                end
+              end
+            end
+            local f_lua = "```lua\nlocal x = 1\n```"
+            local f_plain = "```plain\nlocal x = 1\n```"
+            local rl, cl = md.source_incremental(nil, f_lua, 40)
+            local rp, cp = md.source_incremental(cl, f_plain, 40)
+            check_same_spans(rp, md.source(f_plain, 40), "lua->plain")
+            local has_plain = false
+            for _, sp in ipairs(rp[2].spans) do
+              if sp.role == "src_code_plain" then has_plain = true end
+              assert(sp.role ~= "src_code_keyword", "stale lua keyword after switch to plain")
+            end
+            assert(has_plain, "expected src_code_plain in plain fence")
+            local rl2 = md.source_incremental(cp, f_lua, 40)
+            check_same_spans(rl2, md.source(f_lua, 40), "plain->lua")
+        """)
+
 
 if __name__ == '__main__':
     unittest.main()

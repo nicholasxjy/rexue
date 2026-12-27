@@ -43,16 +43,25 @@ local function quote_end(text, i, quote)
   return #text
 end
 
--- Compact run-length token cache: maps lang -> { [text] = runs }
--- Each run is { start_byte, end_byte, role } (only non-plain spans stored, sorted).
+-- Two-generation compact run-length token cache: avoids full-wipe cliff on scroll.
+-- Maps lang -> { [text] = runs } where each run is { start_byte, end_byte, role }.
 local TOKEN_CACHE_MAX = 512
 local token_cache = {}
+local token_cache_prev = {}
 local token_cache_count = 0
 
 function M.clear_cache()
   token_cache = {}
+  token_cache_prev = {}
   token_cache_count = 0
 end
+
+local function is_digit_b(b) return b >= 48 and b <= 57 end
+local function is_upper_b(b) return b >= 65 and b <= 90 end
+local function is_lower_b(b) return b >= 97 and b <= 122 end
+local function is_alpha_b(b) return is_upper_b(b) or is_lower_b(b) end
+local function is_alnum_u_b(b) return is_alpha_b(b) or is_digit_b(b) or b == 95 end
+local function is_hex_u_b(b) return is_digit_b(b) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102) or b == 95 end
 
 -- Byte offsets keep a token's role intact across word boundaries and clipping.
 local function token_runs(text, lang)
@@ -60,7 +69,18 @@ local function token_runs(text, lang)
   if by_lang then
     local hit = by_lang[text]
     if hit then return hit end
-  else
+  end
+  local prev_by_lang = token_cache_prev[lang]
+  if prev_by_lang then
+    local hit = prev_by_lang[text]
+    if hit then
+      if not by_lang then by_lang = {}; token_cache[lang] = by_lang end
+      by_lang[text] = hit
+      token_cache_count = token_cache_count + 1
+      return hit
+    end
+  end
+  if not by_lang then
     by_lang = {}
     token_cache[lang] = by_lang
   end
@@ -68,39 +88,91 @@ local function token_runs(text, lang)
   local runs, n = {}, 0
   local i = 1
   local len = #text
+  local lc = lang.comment
+  local lc1 = lc and lc:byte(1) or -1
+  local lc2 = (lc and #lc == 2) and lc:byte(2) or -1
+  local is_slash_comment = (lc == "//")
+  local is_rust = (lang == rust)
+  local has_backtick = (lang == js or lang == go)
   while i <= len do
-    local c, pair = text:sub(i, i), text:sub(i, i + 1)
+    local b = text:byte(i)
+    local b2 = text:byte(i + 1) or -1
     local role, last = nil, i
-    if c == lang.comment or pair == lang.comment then
+    if (lc2 == -1 and b == lc1) or (lc2 ~= -1 and b == lc1 and b2 == lc2) then
       role, last = "comment", len
-    elseif lang.comment == "//" and pair == "/*" then
+    elseif is_slash_comment and b == 47 and b2 == 42 then -- /*
       local _, close = text:find("*/", i + 2, true)
       role, last = "comment", close or len
-    elseif c == "'" and lang == rust and text:match("^'[%a_]", i) and text:sub(i + 2, i + 2) ~= "'" then
+    elseif b == 39 and is_rust and (is_alpha_b(b2) or b2 == 95) and (text:byte(i + 2) or -1) ~= 39 then
       -- Skip the whole Rust lifetime so 'static isn't parsed as a keyword.
-      last = text:match("^'[%w_]+()", i) - 1
-    elseif c == '"' or c == "'" or (c == "`" and (lang == js or lang == go)) then
-      role, last = "string", quote_end(text, i, c)
-    elseif c:match("%d") then
+      local j = i + 2
+      while j <= len and is_alnum_u_b(text:byte(j)) do j = j + 1 end
+      last = j - 1
+    elseif b == 34 or b == 39 or (b == 96 and has_backtick) then -- " ' `
+      role, last = "string", quote_end(text, i, string.char(b))
+    elseif is_digit_b(b) then
       role = "number"
-      last = text:match("^0[xX][%x_]+()", i) or text:match("^0[bB][01_]+()", i)
-      if not last then
-        last = text:match("^[%d_]+()", i)
-        last = text:match("^%.[%d_]+()", last) or last
-        last = text:match("^[eE][+-]?%d+()", last) or last
+      local j = i
+      if b == 48 and (b2 == 120 or b2 == 88) then -- 0x / 0X
+        j = i + 2
+        while j <= len and is_hex_u_b(text:byte(j)) do j = j + 1 end
+      elseif b == 48 and (b2 == 98 or b2 == 66) then -- 0b / 0B
+        j = i + 2
+        while j <= len do
+          local jb = text:byte(j)
+          if jb == 48 or jb == 49 or jb == 95 then j = j + 1 else break end
+        end
+      else
+        while j <= len do
+          local jb = text:byte(j)
+          if is_digit_b(jb) or jb == 95 then j = j + 1 else break end
+        end
+        if j <= len and text:byte(j) == 46 and is_digit_b(text:byte(j + 1) or -1) then
+          j = j + 2
+          while j <= len do
+            local jb = text:byte(j)
+            if is_digit_b(jb) or jb == 95 then j = j + 1 else break end
+          end
+        end
+        local eb = text:byte(j) or -1
+        if eb == 101 or eb == 69 then
+          local s = j + 1
+          local sb = text:byte(s) or -1
+          if sb == 43 or sb == 45 then s = s + 1 end
+          if is_digit_b(text:byte(s) or -1) then
+            j = s + 1
+            while j <= len and is_digit_b(text:byte(j)) do j = j + 1 end
+          end
+        end
       end
-      last = last - 1
-    elseif c:match("[%a_]") then
-      local word = text:match("^[%w_]+", i)
-      last = i + #word - 1
+      last = j - 1
+    elseif is_alpha_b(b) or b == 95 then
+      local j = i + 1
+      while j <= len and is_alnum_u_b(text:byte(j)) do j = j + 1 end
+      last = j - 1
+      local word = text:sub(i, last)
       role = lang.words[word]
       if not role then
-        if text:match("^%s*%(", last + 1) or (lang == rust and text:sub(last + 1, last + 1) == "!") then
+        local k = last + 1
+        while k <= len do
+          local kb = text:byte(k)
+          if kb == 32 or kb == 9 then k = k + 1 else break end
+        end
+        local next_b = text:byte(k) or -1
+        if next_b == 40 or (is_rust and (text:byte(last + 1) or -1) == 33) then
           role = "func"
-        elseif word:match("^%u[%u%d_]+$") then
-          role = "constant"
-        elseif c:match("%u") then
-          role = "type"
+        elseif is_upper_b(b) then
+          local all_upper = (#word >= 2)
+          if all_upper then
+            for wi = 2, #word do
+              local wb = word:byte(wi)
+              if not (is_upper_b(wb) or is_digit_b(wb) or wb == 95) then
+                all_upper = false
+                break
+              end
+            end
+          end
+          role = all_upper and "constant" or "type"
         end
       end
     else
@@ -120,6 +192,7 @@ local function token_runs(text, lang)
   end
 
   if token_cache_count >= TOKEN_CACHE_MAX then
+    token_cache_prev = token_cache
     token_cache = { [lang] = { [text] = runs } }
     token_cache_count = 1
   else
@@ -146,7 +219,20 @@ local function utf8_next_byte(s, i, len)
 end
 
 local function skipped_byte_offset(text, start_col, width_fn, git_mod)
-  if start_col <= 0 then return 0 end
+  if start_col <= 0 then
+    -- Handle leading zero-width/control bytes stripped by slice_spans at start_col == 0.
+    local i, len = 1, #text
+    while i <= len do
+      local ni, w = utf8_next_byte(text, i, len)
+      if w == -1 then
+        local ch = text:sub(i, ni - 1)
+        w = width_fn and width_fn(ch) or git_mod.display_width(ch)
+      end
+      if w > 0 then return i - 1 end
+      i = ni
+    end
+    return len
+  end
   local col = 0
   local i = 1
   local len = #text
@@ -187,13 +273,13 @@ local function expand_spans(spans, git_mod, width)
   return expanded
 end
 
-function M.paint(path, text, spans, start_col, max_cols, git_mod, style_fn)
+function M.paint(path, text, spans, start_col, max_cols, git_mod, style_fn, preexpanded)
   if not max_cols or max_cols <= 0 then return {}, 0 end
   local metrics = rex and rex.text or {}
   local width = metrics.width
   text = text or ""
   start_col = math.max(0, start_col or 0)
-  if text:find("\t", 1, true) then
+  if not preexpanded and text:find("\t", 1, true) then
     text = git_mod.expand_tabs(text, nil, width)
     if spans then spans = expand_spans(spans, git_mod, width) end
   end

@@ -9,6 +9,7 @@ local INLINE_MAX_BYTES = 2048
 
 function M.display(s)
   -- Imported notes can include C1 controls. Keep their two-byte source offsets.
+  if not s:find("[%c\194]") then return s end
   return (s:gsub("%c", " "):gsub("\194[\128-\159]", "\194\160"))
 end
 
@@ -91,10 +92,25 @@ local function append_span(spans, text, role)
   if text == "" then return end
   local prev = spans[#spans]
   if prev and prev.role == role then
-    prev.text = prev.text .. text
+    if prev._buf then
+      prev._buf[#prev._buf + 1] = text
+    else
+      prev._buf = { prev.text, text }
+    end
   else
     spans[#spans + 1] = { text = text, role = role }
   end
+end
+
+local function finalize_spans(spans)
+  for i = 1, #spans do
+    local sp = spans[i]
+    if sp._buf then
+      sp.text = table.concat(sp._buf)
+      sp._buf = nil
+    end
+  end
+  return spans
 end
 
 local function fence_language(info)
@@ -196,7 +212,7 @@ local function wrap_spans(text, spans, columns, emit)
       pos = last + 1
       if last == sp.last then span_idx = span_idx + 1 end
     end
-    emit(start, part, row_spans)
+    emit(start, part, finalize_spans(row_spans))
   end)
 end
 
@@ -254,9 +270,11 @@ local function inline(line, base, add, keep_marks)
       local mark = double and ch .. ch or ch
       local first = pos + #mark
       local close = line:find(mark, first, true)
+      local prev_word = ch == "_" and pos > 1 and line:sub(pos - 1, pos - 1):match("%w")
+      local next_word = ch == "_" and close and close + #mark <= #line and line:sub(close + #mark, close + #mark):match("%w")
       if close and close > first and (ch == "`" or
          (not line:sub(first, first):match("%s") and not line:sub(close - 1, close - 1):match("%s")
-          and not (ch == "_" and line:sub(pos - 1, pos - 1):match("%w")))) then
+          and not prev_word and not next_word)) then
         local content = line:sub(first, close - 1)
         if ch == "`" then
           if keep_marks then
@@ -347,33 +365,173 @@ local function source_line_spans(line, fence, lang, add)
   return nil, nil
 end
 
+local function split_lines_raw(text)
+  local lines = {}
+  local pos, len = 1, #text
+  while true do
+    local nl = text:find("\n", pos, true)
+    if not nl then
+      lines[#lines + 1] = text:sub(pos)
+      break
+    end
+    lines[#lines + 1] = text:sub(pos, nl - 1)
+    pos = nl + 1
+  end
+  return lines
+end
+
+function M.line_words(line)
+  local words = 0
+  local in_ascii = false
+  local i, bytes = 1, #line
+  while i <= bytes do
+    local b = line:byte(i)
+    if b < 128 then
+      if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 then
+        if not in_ascii then
+          words = words + 1
+          in_ascii = true
+        end
+      else
+        in_ascii = false
+      end
+      i = i + 1
+    else
+      in_ascii = false
+      local cp = utf8.codepoint(line, i)
+      local ni = utf8.offset(line, 2, i) or (bytes + 1)
+      if cp and ((cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0x3400 and cp <= 0x4DBF)
+        or (cp >= 0x3040 and cp <= 0x30FF) or (cp >= 0xAC00 and cp <= 0xD7AF)) then
+        words = words + 1
+      end
+      i = ni
+    end
+  end
+  return words
+end
+
+local function layout_source_line(line, offset, columns, fence, lang)
+  local display = M.display(line)
+  local spans, length = {}, 0
+  local next_fence, next_lang = source_line_spans(display, fence, lang, function(s, role)
+    if s == "" then return end
+    length = length + #s
+    spans[#spans + 1] = { last = length, role = role }
+  end)
+  local lrows = {}
+  if display == "" then
+    lrows[1] = { rel_offset = 0, text = "", spans = {} }
+  else
+    wrap_spans(display, spans, columns, function(start, part, row_spans)
+      lrows[#lrows + 1] = { rel_offset = start - 1, text = part, spans = row_spans }
+    end)
+  end
+  return {
+    raw = line,
+    fence_in = fence,
+    lang_in = lang,
+    fence_out = next_fence,
+    lang_out = next_lang,
+    rows = lrows,
+    words = M.line_words(line),
+  }
+end
+
+function M.source_incremental(prev, text, columns)
+  local raw_lines = split_lines_raw(text)
+  local n = #raw_lines
+  local entries = {}
+  local reuse = prev and prev.columns == columns and prev.entries
+  local prefix = 0
+  if reuse then
+    local pn = #reuse
+    local limit = math.min(n, pn)
+    while prefix < limit and reuse[prefix + 1].raw == raw_lines[prefix + 1] do
+      prefix = prefix + 1
+      entries[prefix] = reuse[prefix]
+    end
+  end
+  local suffix = 0
+  if reuse and prefix < n then
+    local pn = #reuse
+    while suffix < (n - prefix) and suffix < (pn - prefix)
+      and reuse[pn - suffix].raw == raw_lines[n - suffix] do
+      suffix = suffix + 1
+    end
+  end
+  local suffix_start = n - suffix + 1
+  local fence = (prefix > 0) and entries[prefix].fence_out or nil
+  local lang = (prefix > 0) and entries[prefix].lang_out or nil
+  local prev_offset = reuse and (#reuse - n) or 0
+
+  for i = prefix + 1, n do
+    if reuse and i >= suffix_start then
+      local old_e = reuse[i + prev_offset]
+      if old_e and old_e.fence_in == fence and old_e.lang_in == lang then
+        entries[i] = old_e
+        fence, lang = old_e.fence_out, old_e.lang_out
+      else
+        local e = layout_source_line(raw_lines[i], 0, columns, fence, lang)
+        entries[i] = e
+        fence, lang = e.fence_out, e.lang_out
+      end
+    else
+      local e = layout_source_line(raw_lines[i], 0, columns, fence, lang)
+      entries[i] = e
+      fence, lang = e.fence_out, e.lang_out
+    end
+  end
+
+  local rows, offset, words = {}, 0, 0
+  for i = 1, n do
+    local e = entries[i]
+    words = words + e.words
+    for _, lr in ipairs(e.rows) do
+      rows[#rows + 1] = { offset = offset + lr.rel_offset, text = lr.text, spans = lr.spans }
+    end
+    offset = offset + #e.raw + 1
+  end
+  return rows, { columns = columns, entries = entries, words = words, lines = (text == "" and 0 or n) }
+end
+
 function M.source(text, columns)
   local rows, offset, fence, lang = {}, 0, nil, nil
-  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+  local pos = 1
+  while true do
+    local nl = text:find("\n", pos, true)
+    local line = nl and text:sub(pos, nl - 1) or text:sub(pos)
     local display = M.display(line)
-    local chunks, spans, length = {}, {}, 0
+    local spans, length = {}, 0
     fence, lang = source_line_spans(display, fence, lang, function(s, role)
       if s == "" then return end
-      chunks[#chunks + 1] = s
       length = length + #s
       spans[#spans + 1] = { last = length, role = role }
     end)
-    local full = table.concat(chunks)
-    if full == "" then
+    if display == "" then
       rows[#rows + 1] = { offset = offset, text = "", spans = {} }
     else
-      wrap_spans(full, spans, columns, function(start, part, row_spans)
+      wrap_spans(display, spans, columns, function(start, part, row_spans)
         rows[#rows + 1] = { offset = offset + start - 1, text = part, spans = row_spans }
       end)
     end
     offset = offset + #line + 1
+    if not nl then break end
+    pos = nl + 1
   end
   return rows
 end
 
 -- Check whether byte position `pos` (0-based) sits inside a fenced code block or a list item.
 function M.line_context(text, pos)
-  local line_start = text:sub(1, pos):match("^.*\n()") or 1
+  local line_start = 1
+  local scan = pos
+  while scan > 0 do
+    if text:byte(scan) == 10 then
+      line_start = scan + 1
+      break
+    end
+    scan = scan - 1
+  end
   local line_end = (text:find("\n", pos + 1, true) or #text + 1) - 1
   local line = text:sub(line_start, line_end)
   local fence = nil
@@ -389,11 +547,20 @@ function M.line_context(text, pos)
     end
     scan_pos = nl + 1
   end
+  local _, cur_mark, cur_info = fence_match(line)
+  local is_fence_delim = cur_mark ~= nil and (not fence or (cur_mark:sub(1, #fence) == fence and cur_info:match("^%s*$")))
   local is_list = false
-  if not fence then
+  if not fence and not is_fence_delim then
     is_list = line:match("^%s*[-*+]%s+") ~= nil or line:match("^%s*%d+[.)]%s+") ~= nil
   end
-  return { in_fence = fence ~= nil, is_list = is_list, line_start = line_start - 1, line_end = line_end, line = line }
+  return {
+    in_fence = fence ~= nil,
+    is_fence_delim = is_fence_delim,
+    is_list = is_list,
+    line_start = line_start - 1,
+    line_end = line_end,
+    line = line,
+  }
 end
 
 local function make_rule(columns, ch)
@@ -436,7 +603,7 @@ local function emit_prefixed(rows, columns, first_prefix, cont_prefix, spans_sou
     for _, p in ipairs(prefix) do append_span(row_spans, p.text, p.role) end
     for _, sp in ipairs(body_spans) do append_span(row_spans, sp.text, sp.role) end
     rows[#rows + 1] = {
-      spans = row_spans, fill = opts.fill,
+      spans = finalize_spans(row_spans), fill = opts.fill,
       src_line = opts.src_line,
       task_line = row_count == 1 and opts.task_line or nil,
       task_col = row_count == 1 and opts.task_col or nil,
@@ -466,9 +633,10 @@ function M.preview(text, columns)
       end
     elseif mark then
       fence, lang = mark, fence_language(info)
+      local trimmed_info = (info ~= "" and columns > 4) and truncate(info:match("^(.*%S)"), columns - 4) or ""
       local top_spans
-      if info ~= "" and columns > 4 then
-        local label = " " .. truncate(info:match("^(.*%S)"), columns - 4) .. " "
+      if trimmed_info ~= "" and columns > 4 then
+        local label = " " .. trimmed_info .. " "
         local left = "╭─"
         local used = text_width(left) + text_width(label)
         local rem = math.max(0, columns - used)
@@ -565,15 +733,17 @@ local function summary_line(line, fence)
   if h_text then line = h_text end
   line = line:gsub("^%s*>%s?", "")
   local _, _, _, t_item, t_mark = M.task_prefix(line)
-  if t_mark then
-    return (t_mark ~= " " and "☑ " or "☐ ") .. t_item, nil
-  end
-  local l_bul, l_item = line:match("^%s*([-*+])%s+(.+)$")
-  if not l_item then l_bul, l_item = line:match("^%s*(%d+[.)])%s+(.+)$") end
   local prefix = ""
-  if l_item then
-    prefix = (#l_bul == 1 and "• " or l_bul .. " ")
-    line = l_item
+  if t_mark then
+    prefix = t_mark ~= " " and "☑ " or "☐ "
+    line = t_item
+  else
+    local l_bul, l_item = line:match("^%s*([-*+])%s+(.+)$")
+    if not l_item then l_bul, l_item = line:match("^%s*(%d+[.)])%s+(.+)$") end
+    if l_item then
+      prefix = (#l_bul == 1 and "• " or l_bul .. " ")
+      line = l_item
+    end
   end
   local out = {}
   inline(line, "body", function(s) out[#out + 1] = s end, false)
@@ -601,22 +771,32 @@ end
 function M.stats(text)
   if not text or text == "" then return { words = 0, lines = 0 } end
   local lines = 1
-  for _ in text:gmatch("\n") do lines = lines + 1 end
   local words = 0
-  local non_cjk = {}
-  for _, cp in utf8.codes(text) do
-    if (cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0x3400 and cp <= 0x4DBF)
-       or (cp >= 0x3040 and cp <= 0x30FF) or (cp >= 0xAC00 and cp <= 0xD7AF) then
-      words = words + 1
-      non_cjk[#non_cjk + 1] = " "
-    elseif cp < 0x80 then
-      non_cjk[#non_cjk + 1] = string.char(cp)
+  local in_ascii = false
+  local i, bytes = 1, #text
+  while i <= bytes do
+    local b = text:byte(i)
+    if b < 128 then
+      if b == 10 then lines = lines + 1 end
+      if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 then
+        if not in_ascii then
+          words = words + 1
+          in_ascii = true
+        end
+      else
+        in_ascii = false
+      end
+      i = i + 1
     else
-      non_cjk[#non_cjk + 1] = utf8.char(cp)
+      in_ascii = false
+      local cp = utf8.codepoint(text, i)
+      local ni = utf8.offset(text, 2, i) or (bytes + 1)
+      if cp and ((cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0x3400 and cp <= 0x4DBF)
+        or (cp >= 0x3040 and cp <= 0x30FF) or (cp >= 0xAC00 and cp <= 0xD7AF)) then
+        words = words + 1
+      end
+      i = ni
     end
-  end
-  for _ in table.concat(non_cjk):gmatch("[%w_]+") do
-    words = words + 1
   end
   return { words = words, lines = lines }
 end
