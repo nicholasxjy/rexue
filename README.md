@@ -10,6 +10,7 @@ A Rex Lua extension for opening Git projects, managing worktrees in tabs, inspec
 | **Agents** | `rexue_agents` | Monitor AI coding agents in the current tab |
 | **Agents (Session)** | `rexue_agents_session` | Monitor AI coding agents across the current session |
 | **Agents (All)** | `rexue_agents_all` | Monitor AI coding agents across all sessions |
+| **Layout (Dev)** | `rexue_layout_dev` | Arrange Agents (Session) and Diff around the current tab’s panes |
 | **Notes** | `rexue_notes` | Capture, edit, and preview Markdown notes in a floating pane |
 
 **Requirements:** Git on the local Rex server's `PATH` and a Rex client with [Custom UI](https://www.superlogical.com/rex/docs/customize/custom-ui) (tested on macOS with Rex Server `1.1.0-preview.2+`, Rex for Mac `1.0.2-snapshot.2516`, and Git `2.98.0`). **Diff**, **Agents**, and **Notes** use Rex's experimental Lua block plugin API (`rex.plugin` / `rex.block_type` / `rex.tui`; tested on Rex Server `1.1.0-preview.4`, API revision 69).
@@ -30,6 +31,7 @@ Add the registration block to `init.lua` once (or copy [examples/init.lua](examp
 ```lua
 do
   local dir = rex.fs.script_dir()
+  -- Enabling both Diff and Agents also registers rexue_layout_dev.
   dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml", { diff = true, agents = true, notes = true })
 end
 
@@ -170,6 +172,14 @@ Run **Diff** from a local terminal in a Git repository, worktree, or subdirector
 
 On macOS or Linux with a local Unix socket, place `rexue_agents_kitty.lua` and a local `rexue_bees.json` beside `rexue.lua`, then close and reopen **Agents** (remove `rexue_bees.json` to revert). The JSON maps `queen`, `pi`, `agy`, `codex`, `claude`, `opencode`, and `grok` to arrays of five square, transparent, base64-encoded PNGs ordered `wings up`, `wings down`, `idle`, `done`, `error`. Each PNG must be `≤ 4,096` base64 characters (one Kitty graphics transfer). Artwork is not bundled; missing assets or unsupported terminals fall back to text. Verify PNG rendering in a native client.
 
+## Layout (Dev)
+
+With both `agents = true` and `diff = true`, **Layout (Dev)** is enabled automatically. Run **Rexue → Layout (Dev)** from the Command Palette or `rex do rexue_layout_dev` from a local terminal in a Git checkout.
+
+The current tab shows **Agents (Session)** on the left (20%), your existing panes in the center (60%), and **Diff** for the current checkout on the right (20%). Your original working pane keeps focus. The layout opens **Diff** in this tab even if another tab already shows the same checkout’s diff.
+
+Run **Layout (Dev)** again to restore the proportions without duplicating the side panes. If you switch checkouts in the center, the next run replaces the layout’s Diff pane with one for the new checkout. Rexue leaves the client’s **Autobalance Splits** setting unchanged.
+
 ## Verification
 
 - **Automated suite:** Run `python3 tests/acceptance.py` on macOS with Rex, Git, and Python 3.10+. It launches an isolated private Rex server exercising real Git repositories, sessions, tabs, splits, **Notes**, **Diff**, and **Agents** (all six CLIs, child subprocesses, spoofed OSC 7501 rejection, sorting, lifecycle, layouts, and teardown).
@@ -179,3 +189,4 @@ On macOS or Linux with a local Unix socket, place `rexue_agents_kitty.lua` and a
   2. **Diff:** Open the right split and verify grouped sections, `→ new_name` renames, layout across `m`, `t`, `/`, `b`, `v`, and `z`, auto-unified (`< 100` diff cols), and reuse and refresh on re-invocation. Resize from 56 to 55 columns and check that the list moves above the preview. Drag across file rows, scroll each region, click a changed line, and widen the pane again to verify the selection stays put. In wide side-by-side mode, check sloped bands, word highlights, amber conflict markers, overview rail, `[`/`]`, `c` light/dark toggle, and CJK/tab alignment.
   3. **Agents:** Open **Agents** (confirm tab scoping and that repeated opens create new panes), **Agents (Session)** (tab labels), and **Agents (All)** (floating pane in the invoking window, session labels, and automatic closure after same-tab and cross-session `Enter` jumps). Test responsive columns across widths (e.g., 55, 56, 84, and 112 cols), light/dark themes, row/item navigation, `d` details, jumping after renaming a target tab, `x` dismiss, and `q` close.
   4. Open **Notes** from the palette and confirm the **Notes list** (Page 1) takes focus in a floating pane without resizing the panes beneath it. Create a short note with mixed Chinese and English, a list, and a fenced code block, then press `Esc` to verify it lands on the **Preview** (Page 2). Test **← Back / Notes**, **Edit**, and **Del** (plus clickable **y Delete** / **Esc Cancel** and `u` undo) on both Page 1 and Page 2 across normal and narrow panes (e.g., 24, 32, and 40 columns), checking wrapping and CJK alignment. Run `rex notes` from the original terminal to confirm reuse, delete the test note, and verify the original terminal regains focus on close.
+  5. Leave **Diff** open in one tab. In another tab for the same checkout, split the terminal and run **Layout (Dev)** from one of the panes. Check that **Agents (Session)** appears on the left, both original panes stay together in the center with the working pane focused, and **Diff** appears on the right. Resize the side panes and run the action again. Verify the widths return to roughly 20% / 60% / 20% without duplicate panes.
