@@ -17,7 +17,7 @@ git_mod.configure{
 }
 
 local AUTO_SBS_MIN_RIGHT_W = 100
-local STACK_BELOW_W = 56
+local STACK_BELOW_W = 80
 local MIN_MINIMAP_RIGHT_W = 60
 local HSCROLL_STEP = 4
 local HSCROLL_FAST = 16

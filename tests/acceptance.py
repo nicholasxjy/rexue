@@ -3556,9 +3556,16 @@ class RexueDiff(RexueBase):
         self.wait_info(bid, lambda d: d["focus"] == "diff" and d["diff_cursor"] == d["view_row_count"], render=False)
         stacked("a", "b")
 
-        split = self.wait_info(bid, lambda d: d["last_width"] == 56, size=(56, 24))
-        self.assertLess(split["last_right_w"], 56)
-        self.wait_capture(bid, lambda s: "b.txt" in s and "+ new a" in s)
+        for width in (56, 68, 79):
+            with self.subTest(width=width):
+                narrow = self.wait_info(bid, lambda d: d["last_width"] == width, size=(width, 24))
+                self.assertEqual(narrow["last_right_w"], width)
+                stacked("a", "b")
+
+        split = self.wait_info(bid, lambda d: d["last_width"] == 80, size=(80, 24))
+        self.assertLess(split["last_right_w"], 80)
+        screen = self.wait_capture(bid, lambda s: "b.txt" in s and "+ new a" in s)
+        self.assertGreaterEqual(cell(screen, "+ new a")[1], 80 - split["last_right_w"])
 
     def test_narrow_diff_scroll_regions(self):
         for i in range(10):
