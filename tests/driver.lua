@@ -6,6 +6,7 @@ rex.action = function(spec) handlers[spec.name] = spec.run end
 dofile(dir .. "/init.lua")
 rex.action = register
 local new_window, close_window = rex.session.new_window, rex.session.close_window
+local new_split = rex.session.new_split
 
 register{
   name = "test_rexue", title = "Test Rexue",
@@ -28,6 +29,21 @@ register{
     end
     rex.session.new_window = new_window
     rex.session.close_window = close_window
+    rex.session.new_split = new_split
+    if args.autobalance then
+      -- Rex.app can resize each new border asynchronously after it sees the split.
+      rex.session.new_split = function(request)
+        local split = assert(new_split(request))
+        local before, after = ctx.block_id, split.block_ids[1]
+        if request.side == "before" then before, after = after, before end
+        rex.after(0.02, function()
+          assert(rex.session.resize_pane{ session_id = ctx.session_id, direction = "horizontal",
+            before_block_id = before, after_block_id = after, ratio = 0.5 })
+          result.balanced = (result.balanced or 0) + 1
+        end)
+        return split
+      end
+    end
     local function fail() return nil, "injected Rex failure" end
     if args.fail == "open" then rex.session.new_window = fail end
     if args.fail == "close" then rex.session.close_window = fail end

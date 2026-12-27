@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class RexueBase(unittest.TestCase):
     config = "driver.lua"
+    server_args = ()
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir="/tmp")
@@ -38,7 +39,7 @@ class RexueBase(unittest.TestCase):
         self.addCleanup(self.log.close)
         self.server = subprocess.Popen([
             "rex", "server", "run", "--listen", self.endpoint, "--restore=false",
-            "--config", home / self.config, "--state-dir", home / "state",
+            "--config", home / self.config, "--state-dir", home / "state", *self.server_args,
         ], env=self.env, stdout=self.log, stderr=self.log)
         self.addCleanup(self.stop)
         self.wait(lambda: (home / "test.sock").exists())
@@ -148,6 +149,54 @@ class RexueBase(unittest.TestCase):
         return tab["block_ids"][0]
 
 
+class RexueDevLayout(RexueBase):
+    config = "init.lua"
+
+    def test_layout_dev_reuses_side_panes_across_focus_changes_and_reload(self):
+        self.wait_for_plugin("rexue.agents.view")
+        self.wait_for_diff_plugin()
+        wid, main = self.focus()
+
+        def main_pid():
+            return json.loads(self.rex("block", "call", "-b", main, "process", raw=True))["foreground"]["pid"]
+
+        pid = main_pid()
+        self.rex("zoom", main, "--on", raw=True)
+
+        def apply(bid):
+            result = self.rex("do", "rexue_layout_dev", "-s", self.sid, "-b", bid, "--origin", "palette")
+            self.assertEqual(self.focus(), (wid, main))
+            window, = self.snapshot()["windows"]
+            self.assertFalse(window.get("tiled_zoomed_block_id"))
+            layer, = window["layers"]
+            agents, diff = result["block_ids"]
+            self.assertEqual([b["block_id"] for b in layer["blocks"]], [agents, main, diff])
+            self.assertEqual(main_pid(), pid)
+            return agents, diff
+
+        agents, diff = apply(main)
+        self.rex("focus", diff, raw=True)
+        self.assertEqual(apply(diff), (agents, diff))
+        self.rex("config", "reload")
+        self.assertEqual(apply(main), (agents, diff))
+        self.rex("block", "close", agents, raw=True)
+        new_agents, same_diff = apply(main)
+        self.assertNotEqual(agents, new_agents)
+        self.assertEqual(same_diff, diff)
+
+
+class RexueDevLayoutLimit(RexueBase):
+    config = "init.lua"
+    server_args = ("--max-panes", "2")
+
+    def test_layout_dev_rolls_back_when_second_split_fails(self):
+        self.wait_for_plugin("rexue.agents.view")
+        self.wait_for_diff_plugin()
+        before = self.snapshot()["windows"]
+        self.rex("do", "rexue_layout_dev", "-s", self.sid, "--origin", "palette", failure="limit reached")
+        self.assertEqual(self.snapshot()["windows"], before)
+
+
 class RexueAgentsCLI(RexueBase):
     config = "init.lua"
 
@@ -190,7 +239,10 @@ class Rexue(RexueBase):
         self.assertFalse(report.get("diagnostics"))
         self.assertEqual({a["name"] for a in report["actions"]},
                          {"rexue_projects", "rexue_worktrees", "rexue_diff",
-                          "rexue_agents", "rexue_agents_session", "rexue_agents_all", "rexue_notes"})
+                          "rexue_agents", "rexue_agents_session", "rexue_agents_all", "rexue_notes",
+                          "rexue_layout_dev"})
+        layout = next(a for a in report["actions"] if a["name"] == "rexue_layout_dev")
+        self.assertEqual((layout["category"], layout["title"]), ("Rexue", "Layout (Dev)"))
         notes = next(a for a in report["actions"] if a["name"] == "rexue_notes")
         self.assertEqual((notes["category"], notes["title"]), ("Rexue", "Notes"))
         plugins = report.get("plugins") or []
@@ -202,6 +254,18 @@ class Rexue(RexueBase):
         self.invoke(action="projects", failure="absolute path")
         self.settings.write_text('projects = ["~/projects"]\nother = true')
         self.invoke(action="projects", failure="Expected projects")
+
+    def test_layout_dev_requires_agents_and_diff(self):
+        config = self.home / "partial.lua"
+        for flags, enabled in (("agents = true", False), ("diff = true", False), ("agents = true, diff = true", True)):
+            with self.subTest(flags=flags):
+                config.write_text('local dir = rex.fs.script_dir()\n'
+                                  f'dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml", {{ {flags} }})\n')
+                report = json.loads(subprocess.check_output(
+                    ["rex", "config", "check", config, "--json"], env=self.env))
+                self.assertFalse(report.get("diagnostics"), report)
+                actions = {a["name"] for a in report["actions"]}
+                self.assertEqual("rexue_layout_dev" in actions, enabled)
 
     def test_lifecycle(self):
         orig = self.focus()
@@ -504,6 +568,83 @@ class Rexue(RexueBase):
         self.wait(lambda: {host, panel}.isdisjoint(b["block_id"] for b in self.agents_session_blocks()))
         self.assert_agents_layers(board["window_id"], layout)
         self.assertEqual(self.focus(sid), (wid, target))
+
+    def test_layout_dev_preserves_center_and_restores_widths(self):
+        self.wait_for_plugin("rexue.agents.view")
+        self.wait_for_diff_plugin()
+        wid, _ = self.focus()
+        checkout = self.bucket / "dev"
+        other = self.create("dev")
+        self.invoke(action="diff", bid=other)
+        other_wid, other_diff = self.focus()
+        self.assertEqual(self.agent_call(other_diff, "info")["repo"], str(checkout))
+        other_layout = self.agents_layers(other_wid)[0]["layout"]
+
+        subdir = checkout / "nested"
+        subdir.mkdir()
+        self.rex("focus", self.bid, raw=True)
+        bid = self.rex("split", "-s", self.sid, "-b", self.bid, "--split=below", "--ratio=35",
+                       "-c", subdir)["block_ids"][0]
+        self.ready(bid, subdir)
+        self.assertEqual(self.focus(), (wid, bid))
+        center = self.agents_layers(wid)[0]["layout"]
+
+        # Either outside column may be the first split. Stop at the original tree.
+        def structure(node):
+            if "block_id" in node:
+                return node["block_id"]
+            split = node["split"]
+            return (split["split_id"], split["direction"], split["ratio"],
+                    structure(split["before"]), structure(split["after"]))
+
+        def columns(node, width=1):
+            if node.get("block_id") or node["split"]["split_id"] == center["split"]["split_id"]:
+                return [(node, width)]
+            split = node["split"]
+            self.assertEqual(split["direction"], "horizontal")
+            before = width * split["ratio"]
+            return columns(split["before"], before) + columns(split["after"], width - before)
+
+        def apply_layout(autobalance=False):
+            result = self.invoke(action="layout_dev", bid=bid, autobalance=autobalance)
+            if autobalance:
+                self.assertEqual(result["balanced"], 2)
+            self.assertEqual(self.focus(), (wid, bid))
+            windows = {w["window_id"]: w for w in self.snapshot()["windows"]}
+            self.assertEqual(set(windows), {wid, other_wid})
+            self.assertEqual(windows[other_wid]["focused_block_id"], other_diff)
+            self.assert_agents_layers(other_wid, other_layout)
+            tiled, = windows[wid]["layers"]
+            self.assertEqual(tiled["kind"], "tiled")
+            (left, lw), (middle, mw), (right, rw) = columns(tiled["layout"])
+            self.assertEqual(structure(middle), structure(center))
+            for actual, expected in zip((lw, mw, rw), (0.20, 0.60, 0.20)):
+                self.assertAlmostEqual(actual, expected)
+            agents, diff = left["block_id"], right["block_id"]
+            self.assertNotEqual(diff, other_diff)
+            state = self.agent_call(agents, "refresh")
+            self.assertEqual((state["scope"], state["session_id"]), ("session", self.sid))
+            self.assertEqual(self.agent_call(diff, "info")["repo"], str(checkout))
+            return agents, diff
+
+        agents, diff = apply_layout(autobalance=True)
+        for before, after in ((agents, bid), (bid, diff)):
+            self.rex("api", "call", "session.resize_pane", json.dumps({
+                "session_id": self.sid, "direction": "horizontal", "ratio": 0.5,
+                "before_block_id": before, "after_block_id": after,
+            }), raw=True)
+        resized = columns(self.agents_layers(wid)[0]["layout"])
+        self.assertAlmostEqual(resized[1][1], 0.25)
+        self.assertEqual(apply_layout(), (agents, diff))
+
+    def test_layout_dev_non_git_leaves_layout_unchanged(self):
+        tab = self.rex("window", "new", "plain", "-s", self.sid, "-c", self.home)
+        bid = tab["block_ids"][0]
+        self.ready(bid, self.home)
+        layout = self.agents_layers(tab["window_id"])[0]["layout"]
+        self.invoke(action="layout_dev", bid=bid, failure="git repository")
+        self.assertEqual(self.focus(), (tab["window_id"], bid))
+        self.assert_agents_layers(tab["window_id"], layout)
 
     def test_agents_all_enter_preserves_other_panes_in_the_float(self):
         wid, bid = self.focus()
