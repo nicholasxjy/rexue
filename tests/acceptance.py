@@ -3717,6 +3717,99 @@ class RexueDiff(RexueBase):
         self.assertEqual(ucomb["file_count"], 2)
         self.assertIsNone(ucomb.get("error"))
 
+    def assert_matches_manual_refresh(self, bid, screen):
+        self.diff_refresh(bid)
+        # Refresh can clear transient messages in the footer.
+        self.assertEqual(self.capture(bid).splitlines()[:-1], screen.splitlines()[:-1])
+
+    def test_diff_auto_refresh_same_stats_and_cached_preview(self):
+        tracked = self.main / "tracked"
+        middle = "".join(f"context {i}\n" for i in range(60))
+        tracked.write_text(f"start\n{middle}end\n")
+        self.git("add", "tracked")
+        self.commit(self.main)
+        tracked.write_text(f"changed\n{middle}revision00\n")
+        other = self.main / "other.txt"
+        other.write_text("cached-old\n")
+        bid = self.open_diff()["block_ids"][0]
+        self.diff_resize(bid)
+        self.wait_capture(bid, lambda s: "revision00" in s)
+        self.send_keys(bid, "n")
+        self.wait_capture(bid, lambda s: "cached-old" in s)
+        self.send_keys(bid, "p")
+        self.wait_capture(bid, lambda s: "revision00" in s)
+        self.send_keys(bid, "/", "t", "r", "a", "c", "k", "enter", "z", "shift+g")
+        before = self.wait_info(bid, lambda d: d["expanded_fold_count"] and d["diff_scroll"] > 1, render=False)
+        self.assertNotIn("other.txt", self.capture(bid))
+        self.rex("focus", self.bid, raw=True)
+
+        # Only the bytes change. Preserve mtime too, as some editors do.
+        stamp = tracked.stat()
+        temp = self.home / "replacement"
+        temp.write_text(f"changed\n{middle}revision01\n")
+        os.utime(temp, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        temp.replace(tracked)
+        self.wait_capture(bid, lambda s: "revision01" in s and "revision00" not in s)
+        for i in range(2, 20):
+            tracked.write_text(f"changed\n{middle}revision{i:02d}\n")
+        screen = self.wait_capture(bid, lambda s: "revision19" in s)
+        self.assertNotIn("other.txt", screen)
+        after = self.diff_info(bid)
+        for key in ("selected_key", "focus", "diff_cursor", "diff_scroll", "expanded_fold_count", "tree_row_count"):
+            self.assertEqual(after[key], before[key], key)
+        self.assertEqual(self.focus()[1], self.bid)
+        time.sleep(1.2)  # Cross two idle polls without sending any input.
+        self.assertEqual(self.diff_info(bid)["refresh_count"], after["refresh_count"])
+
+        # A change to the inactive file alone must invalidate its warm preview.
+        other.write_text("cached-new\n")
+        self.wait_info(bid, lambda d: d["refresh_count"] > after["refresh_count"], render=False)
+        self.send_keys(bid, "esc", "n")
+        screen = self.wait_capture(bid, lambda s: "cached-new" in s and "cached-old" not in s)
+        self.assert_matches_manual_refresh(bid, screen)
+
+    def test_diff_auto_refresh_rotates_through_inactive_files(self):
+        for i in range(600):
+            (self.main / f"item{i:03d}").write_text("old-text\n")
+        bid = self.open_diff()["block_ids"][0]
+        self.diff_resize(bid)
+        self.wait_capture(bid, lambda s: "old-text" in s)
+        before = self.diff_info(bid)
+        self.assertEqual(before["selected_path"], "item000")
+        # The file is beyond the first batch. No keypress or resize before detection.
+        (self.main / "item599").write_text("new-text\n")
+        self.wait_info(bid, lambda d: d["refresh_count"] > before["refresh_count"], render=False)
+        self.assertIn("old-text", self.capture(bid))
+        self.send_keys(bid, "/", "5", "9", "9", "enter")
+        self.wait_capture(bid, lambda s: "new-text" in s)
+        (self.main / "item599").write_text("now-live\n")
+        self.wait_capture(bid, lambda s: "now-live" in s)
+
+    def test_diff_auto_refresh_git_states_and_combined(self):
+        bid = self.open_diff()["block_ids"][0]
+        self.diff_resize(bid)
+        self.wait_capture(bid, lambda s: "No changes" in s)
+        (self.main / "tracked").write_text("external-edit\n")
+        self.wait_capture(bid, lambda s: "external-edit" in s and "Staging Area → Working Tree" in s)
+        self.git("add", "tracked")
+        self.wait_capture(bid, lambda s: "Staged Changes" in s and "external-edit" in s)
+        self.git("restore", "--staged", "--worktree", "tracked")
+        self.wait_capture(bid, lambda s: "No changes" in s and "external-edit" not in s)
+
+        self.send_keys(bid, "m")
+        self.wait_info(bid, lambda d: d["scope"] == "combined", render=False)
+        new = self.main / "new.txt"
+        new.write_text("new-content\n")
+        self.wait_capture(bid, lambda s: "new.txt" in s and "new-content" in s)
+        new.rename(self.main / "renamed.txt")
+        screen = self.wait_capture(bid, lambda s: "renamed.txt" in s and "new.txt" not in s and "new-content" in s)
+        self.assert_matches_manual_refresh(bid, screen)
+        self.git("add", "renamed.txt")
+        self.commit(self.main)
+        self.wait_capture(bid, lambda s: "No changes" in s and "renamed.txt" not in s)
+        (self.main / "renamed.txt").unlink()
+        self.wait_capture(bid, lambda s: "renamed.txt" in s and "- new-content" in s)
+
     def test_diff_view_gutters_word_edits_folds_nav_refresh(self):
         lines = [f"local line_{i} = {i}" for i in range(1, 51)]
         lines[2] = 'local greeting = "hello world"'
@@ -3821,12 +3914,12 @@ class RexueDiff(RexueBase):
         self.send_keys(diff_bid, "p")
         self.wait_info(diff_bid, lambda d: d.get("selected_path") == "multi.lua")
 
-        # Refresh picks up new disk changes.
+        # Even if an automatic poll sees the new file first, check the key's own effect.
         before_ref = self.diff_info(diff_bid)["refresh_count"]
         (self.main / "brand_new.txt").write_text("freshly added\n")
         self.send_keys(diff_bid, "r")
-        ref_info = self.wait_info(diff_bid, lambda d: d.get("refresh_count", 0) > before_ref and d.get("file_count") == 3)
-        self.assertEqual(ref_info["file_count"], 3)
+        self.wait_info(diff_bid, lambda d: d["refresh_count"] > before_ref and d["file_count"] == 3, render=False)
+        self.wait_capture(diff_bid, lambda s: "Refreshed" in s)
 
     def test_sbs_independent_gutters_and_offset_word_edits(self):
         short = ["use std::fmt;", "const TIMEOUT: u64 = 1200;", "fn dispatch() {}"]

@@ -98,7 +98,9 @@ projects = ["~/.config", "~/projects"]
 
 ### Diff
 
-Read-only split pane (`com.rexue.diff.view`). Re-invoking for the same checkout in the same session focuses and refreshes it.
+The read-only Diff pane (`com.rexue.diff.view`) updates the file list and preview as you save files or run Git commands, even with focus in another pane. Press `r` to force a reload. Opening Diff again for the same checkout in the same session focuses and refreshes the existing pane.
+
+Diff checks Git status and the active worktree file about every half second. It checks other modified and untracked files in batches of up to 512, so large change lists may take a few seconds to catch up. A file rewritten with its original size and modification time can escape detection outside the small-file content sample. Use `r` in that case. Closing the pane stops the checks.
 
 ![The same side-by-side diff in Rex in dark and light mode](docs/diff-sbs.png)
 
@@ -181,7 +183,7 @@ python3 tests/notes_markdown.py
 **macOS native client checklist:**
 
 1. **Projects & Worktrees**: Open a project; create, reuse, and delete a worktree (confirm branch preserved and **← Back** creates nothing).
-2. **Diff**: Check grouped/combined scopes, resize across `104 → 103 → 79 → 40 → 180` cols, `b`/`/`/`v`/`z`, horizontal `◂`/`▸`, drag preview, and overview rail. In `auto`, switch between two dark themes, then two light themes, then back to the original dark theme with Diff open. Check gutters, syntax, word highlights, and conflict markers in unified and side-by-side views. Use `c` to check both built-in themes and return to `auto`.
+2. **Diff**: Scroll down in a patch, focus the adjacent terminal, then save several edits to the same file, including an equal-length replacement. Check that the preview updates without input, flicker, focus changes, or scroll jumps. Verify that `git add` and `git restore` update the list and `r` still works. Check grouped/combined scopes, resize across `104 → 103 → 79 → 40 → 180` cols, `b`/`/`/`v`/`z`, horizontal `◂`/`▸`, drag preview, and overview rail. In `auto`, switch between two dark themes, then two light themes, then back to the original dark theme with Diff open. Check gutters, syntax, word highlights, and conflict markers in unified and side-by-side views. Use `c` to check both built-in themes and return to `auto`.
 3. **Agents**: Open tab/session/floating all scopes; test live **Message** step timeline (including `Layout (Dev)` 20% narrow sidebar, `d` details, switch retention, and spinner stability), `Enter` jump (including renamed tab & cross-session close), mouse click/double-click/wheel, `?`, `Esc`, and optional PNG icons.
 4. **Notes**: Check floating Page 1 → Page 2 flow, CJK editing/wrapping at narrow widths (`24`, `32`, `40`), delete/undo, `c` light/dark toggle, and `rex notes` reuse.
 5. **Layout (Dev)**: Arrange a split tab while another tab already shows Diff; resize and re-run to verify 20% / 60% / 20% restoration with no duplicates.

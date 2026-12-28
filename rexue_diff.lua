@@ -25,6 +25,7 @@ local MIN_MINIMAP_RIGHT_W = 60
 local HSCROLL_STEP = 4
 local HSCROLL_FAST = 16
 local DEBOUNCE_SEC = 0.08
+local AUTO_REFRESH_SEC = 0.5
 local PAINT_CACHE_MAX = 512
 local DIFF_CACHE_MAX = 32
 local WHEEL_SCROLL_LINES = 3
@@ -858,54 +859,104 @@ local function update_title(self)
   end
 end
 
-local function refresh_repo(self, keep_msg)
-  cancel_pending_load(self)
+local function invalidate_previews(self, changed)
+  if not changed then
+    self.cache.diff_cache = {}
+    self.cache.diff_cache_order = {}
+    return
+  end
+  local order = self.cache.diff_cache_order
+  for i = #order, 1, -1 do
+    local key = order[i]
+    local entry = self.cache.diff_cache[key].entry
+    if changed[entry.path] then
+      self.cache.diff_cache[key] = nil
+      table.remove(order, i)
+    end
+  end
+end
+
+local function refresh_repo(self, automatic)
   local repo = self.state.repo
   if not repo or repo == "" then
     self.cache.error_msg = "Missing repository path"
-    return
+    return false
   end
-  if not keep_msg then
+  local prev_entry = current_entry(self)
+  local previous = automatic and self.cache.repo_data or nil
+  local ok, data, load_err, changed = pcall(git_mod.load_repo, repo, self.state.scope or "grouped", {
+    previous = previous,
+    active_path = prev_entry and prev_entry.path,
+  })
+  if not ok or not data then
+    local msg = tostring(not ok and data or load_err or "Failed to load repository status")
+    if automatic and self.cache.error_msg == msg then return false end
+    self.cache.error_msg = msg
+    -- Keep the last good view through transient failures during a Git operation.
+    if not previous then
+      cancel_pending_load(self)
+      self.cache.repo_data = nil
+      self.cache.active_entry = nil
+      self.cache.active_diff = nil
+      rebuild_tree(self)
+      rebuild_view(self, self.cache.view_mode_built or "unified", false)
+    end
+    return true
+  end
+  if data == previous then
+    if not self.cache.error_msg then return false end
     self.cache.error_msg = nil
-    self.cache.status_msg = nil
+    return true
   end
+
   local prev_key = self.state.selected_key
-  local ok, data, load_err = pcall(git_mod.load_repo, repo, self.state.scope or "grouped")
-  if not ok then
-    self.cache.error_msg = tostring(data)
-    self.cache.repo_data = nil
-    self.cache.active_entry = nil
-    self.cache.active_diff = nil
-    rebuild_tree(self)
-    rebuild_view(self, self.cache.view_mode_built or "unified", false)
-    return
-  end
-  if not data then
-    self.cache.error_msg = tostring(load_err or "Failed to load repository status")
-    self.cache.repo_data = nil
-    self.cache.active_entry = nil
-    self.cache.active_diff = nil
-    rebuild_tree(self)
-    rebuild_view(self, self.cache.view_mode_built or "unified", false)
-    return
-  end
+  local prev_row = automatic and current_tree_row(self)
+  cancel_pending_load(self)
+  self.cache.error_msg = nil
+  if not automatic then self.cache.status_msg = nil end
   self.cache.repo_data = data
-  self.cache.diff_cache = {}
-  self.cache.diff_cache_order = {}
+  invalidate_previews(self, changed)
   self.cache.filter_base_sig = nil
   self.cache.filter_base_rows = nil
-  syntax.clear_cache()
+  if not automatic then syntax.clear_cache() end
   self.cache.refresh_count = (self.cache.refresh_count or 0) + 1
-  rebuild_tree(self, prev_key)
-  local row = current_tree_row(self)
-  local next_entry = nil
-  if row and row.kind == "file" then
-    next_entry = row.entry
-  elseif data.entries and #data.entries > 0 then
-    next_entry = data.entries[1]
+
+  -- Keep the preview independent from a selected directory/group header.
+  -- A stage/unstage can move the same path to a different section.
+  local selected, same_path
+  for _, entry in ipairs(data.entries) do
+    if entry.key == prev_key then selected = entry break end
+    if prev_entry and entry.path == prev_entry.path then same_path = entry end
   end
-  load_entry_diff(self, next_entry, true, prev_key and next_entry and prev_key == next_entry.key)
-  update_title(self)
+  if automatic and not selected then selected = same_path end
+  local header = prev_row and prev_row.kind ~= "file" and prev_row.key
+  rebuild_tree(self, header or (selected and selected.key) or prev_key)
+  local row = current_tree_row(self)
+  local next_entry = row and row.entry or selected or data.entries[1]
+  local preserve = prev_entry and next_entry and (prev_entry.key == next_entry.key
+    or (automatic and prev_entry.path == next_entry.path))
+  if preserve and prev_entry.key ~= next_entry.key then
+    self.cache.expanded_folds[next_entry.key] = self.cache.expanded_folds[prev_entry.key]
+  end
+  if not preserve or self.cache.diff_cache[next_entry.key] ~= self.cache.active_diff then
+    load_entry_diff(self, next_entry, false, preserve)
+  end
+  if not automatic then update_title(self) end
+  return true
+end
+
+-- Block-bound timers implicitly redraw even on a no-op. Use a Rex timer and
+-- request a frame only on change. Rearm after each pass so polls never overlap.
+local function schedule_refresh(self)
+  local timer
+  timer = rex.after(AUTO_REFRESH_SEC, function()
+    if self.cache.refresh_timer ~= timer then return end
+    local redraw = refresh_repo(self, true)
+    if self.cache.refresh_timer ~= timer then return end
+    if redraw then pcall(function() self:redraw() end) end
+    schedule_refresh(self)
+  end)
+  self.cache.refresh_timer = timer
 end
 
 local function step_file(self, delta)
@@ -2538,8 +2589,12 @@ rex.block_type{
     self.cache.view_ver = 0
     self.cache.refresh_count = 0
     refresh_repo(self)
+    schedule_refresh(self)
   end,
   close = function(self)
+    local timer = self.cache.refresh_timer
+    self.cache.refresh_timer = nil
+    if timer then timer:stop() end
     cancel_pending_load(self)
   end,
   methods = {

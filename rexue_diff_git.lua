@@ -16,6 +16,9 @@ local MAX_UNTRACKED_BYTES = 512 * 1024
 local MAX_UNTRACKED_STAT_COUNT_BYTES = 64 * 1024
 local MAX_REF_FILE_BYTES = 512 * 1024
 local MAX_STATUS_ENTRIES = 2000
+local POLL_BATCH = 512
+local MAX_CONTENT_SAMPLES = 32
+local MAX_SAMPLE_BYTES = 16 * 1024
 local MIN_TIME_LEFT_MS = 80
 local BINARY_SNIFF_BYTES = 8000
 local NO_EOF_TEXT = "⊘ No newline at end of file"
@@ -84,17 +87,9 @@ end
 
 -- Build a safe Git argv array. Never uses a shell.
 -- Always disables pager, pathspec globs/magic, quotepath escaping.
-local function git_argv(repo, ...)
-  local args = { "git", "--no-pager", "--literal-pathspecs", "-c", "core.quotepath=false", "-C", repo }
-  local n = select("#", ...)
-  for i = 1, n do
-    args[#args + 1] = select(i, ...)
-  end
-  return args
-end
-
 local function git_run_args(repo, subargs)
-  local args = { "git", "--no-pager", "--literal-pathspecs", "-c", "core.quotepath=false", "-C", repo }
+  -- Background status checks must not take the index lock or write stat data.
+  local args = { "git", "--no-pager", "--no-optional-locks", "--literal-pathspecs", "-c", "core.quotepath=false", "-C", repo }
   for i = 1, #subargs do
     args[#args + 1] = subargs[i]
   end
@@ -1093,7 +1088,50 @@ local function sort_entries(entries)
   end)
 end
 
+-- Porcelain includes HEAD and index object IDs, but not worktree contents.
+-- Sample before loading patches so a save during a load is visible next tick.
+-- Keep the numeric mtime (tostring loses sub-second precision in Lua 5.1).
+local function sample_file(repo, path, fs, dir_cache, sample_text)
+  local kind, broken, st, target = inspect_path_safety(repo, path, fs, dir_cache)
+  local stamp = { kind = kind, broken = broken, target = target,
+    mtime = st and st.mtime, size = st and st.size }
+  -- Catch timestamp-preserving writes too, within a fixed read budget.
+  if sample_text and kind == "file" and fs.read and stamp.size and stamp.size <= MAX_SAMPLE_BYTES then
+    stamp.text = fs.read(join_path(repo, path))
+  end
+  return stamp
+end
+
+local function worktree_snapshot(repo, records, fs, dir_cache, prev, active_path)
+  local files, changed = {}, {}
+  -- Rotate through large change lists, always checking the visible preview.
+  local first = prev and prev.scan_start or 1
+  local count = 0
+  for _, rec in ipairs(records) do
+    if rec.kind == "?" or rec.kind == "u" or rec.y ~= "." then
+      if count >= MAX_STATUS_ENTRIES then break end
+      count = count + 1
+      local path = rec.path
+      local old = prev and prev.worktree[path]
+      if old and path ~= active_path and (count < first or count >= first + POLL_BATCH) then
+        files[path] = old
+      else
+        local stamp = sample_file(repo, path, fs, dir_cache, count <= MAX_CONTENT_SAMPLES)
+        files[path] = stamp
+        if old and (old.kind ~= stamp.kind or old.broken ~= stamp.broken or old.target ~= stamp.target
+            or old.mtime ~= stamp.mtime or old.size ~= stamp.size or old.text ~= stamp.text) then
+          changed[path] = true
+        end
+      end
+    end
+  end
+  local next_start = prev and first + POLL_BATCH <= count and first + POLL_BATCH or 1
+  return files, changed, next_start
+end
+
 -- Load repository status, branch metadata, groups, and entries.
+-- Pass the previous result to skip unchanged polls. When only worktree
+-- contents changed, the third return value identifies stale file previews.
 -- scope: "grouped" (default) or "combined".
 function M.load_repo(repo, scope, opts)
   scope = (scope == "combined") and "combined" or "grouped"
@@ -1110,9 +1148,21 @@ function M.load_repo(repo, scope, opts)
     return nil, (st_res.stderr and st_res.stderr ~= "") and st_res.stderr or "Git status failed"
   end
 
-  local status = parse_status_v2_z(st_res.stdout)
   local fs = get_fs(opts)
   local dir_cache = { dirs = {}, repo_real = nil }
+  local prev = opts and opts.previous
+  local same_status = prev and prev.worktree and prev.repo == repo and prev.scope == scope
+    and prev.status_raw == st_res.stdout
+  local status = same_status and prev.status or parse_status_v2_z(st_res.stdout)
+  local worktree, changed, scan_start
+  if fs and fs.stat then
+    worktree, changed, scan_start = worktree_snapshot(repo, status.records, fs, dir_cache,
+      same_status and prev, opts and opts.active_path)
+    if same_status and not next(changed) then
+      prev.scan_start = scan_start
+      return prev
+    end
+  end
   local truncated = false
   local count_total = 0
 
@@ -1544,9 +1594,13 @@ function M.load_repo(repo, scope, opts)
     scope = scope,
     truncated = truncated,
     empty_tree = empty_tree,
+    status_raw = st_res.stdout,
+    status = status,
+    worktree = worktree,
+    scan_start = scan_start,
     groups = groups,
     entries = all_entries,
-  }
+  }, nil, same_status and changed or nil
 end
 
 --------------------------------------------------------------------------------
