@@ -129,7 +129,7 @@ Diff checks Git status and the active worktree file about every half second. It 
 ![Rexue Agents live dashboard](docs/agents-board.png)
 
 - **Detection**: Matches `pi`, `agy` (`antigravity` / `antigravity-cli`), `codex`, `claude` (`claude-code`), `opencode`, and `grok` (`grok-<ver>-*`, `grok-build-cli`) via live process tree, using OSC 7501 (`program_status`) with conservative active-viewport terminal-text fallback.
-- **Live step summary**: The **Message** section displays a bounded single-line timeline of recent high-signal steps for the selected agent only (`O(1)` active-viewport polling at 0.5 s + push-captured OSC anchors, with control-sequence sanitization, chrome/spinner/diff suppression, smart path shortening, and in-memory history retained until pane close or dismiss). On compact panes such as `Layout (Dev)`, **Activity** yields rows first so **Message** stays readable.
+- **Live terminal stream & step summary**: The **Message** section defaults to a cropped, read-geometry-preserving live terminal stream (`format(vt)` + adaptive polling, zero target PTY resize) with cursor/bottom follow, defensive escape stripping, 24-bit/256/ANSI color + SGR rendering (`undercurl` degrades to `underline`; `SGR 58` underline color, `OSC 8` hyperlinks, `blink`, and inline Kitty graphics are not supported by `rex.tui`), and optional Interact mode (`i` or click inside **Message**; first click only focuses, subsequent clicks translate coordinates; `Ctrl+]` or clicking outside exits). Press `m` to toggle back to the bounded **Steps** summary timeline (`rexue_agents_steps.lua`). On compact panes such as `Layout (Dev)`, **Activity** yields rows first so **Message** stays readable.
 - **Urgency & lifecycle**: Sorted `blocked > error > working > done > idle > unknown`. Unread `done` and exited `error` rows remain until jumped (`Enter`) or dismissed (`x`); switches to a compact list below 28 columns.
 
 | Key / Input | Action |
@@ -137,7 +137,11 @@ Diff checks Git status and the active worktree file about every half second. It 
 | `←` / `→`, `h` / `l`, `j` / `k` | Select previous / next agent |
 | `↑` / `↓` | Move by card row (or 1 row in compact list) |
 | `Enter` | Recheck live state, clear unread, and focus target pane |
-| Mouse | Click selects, double-click jumps, wheel moves selection |
+| `i` / Click **Message** | Enter Interact mode (first click focuses only; next clicks forward) |
+| `Ctrl+]` / Click outside | Exit Interact mode back to the board |
+| `m` | Toggle **Message** between live terminal stream and **Steps** summary |
+| `H` / `J` / `K` / `L`, `0` | Pan/scroll live **Message** viewport · re-enable cursor/bottom follow |
+| Mouse | Click roster selects, double-click jumps, wheel selects or scrolls **Message** |
 | `d` / `x` / `r` | Toggle details · dismiss unread/exited error · refresh |
 | `?` / `Esc` / `q` | Help overlay · close help → details → floating **Agents (All)** · close pane |
 
@@ -175,6 +179,7 @@ Autosaves after 350 ms and flushes on leaving the editor or closing the pane. If
 ```sh
 python3 tests/acceptance.py
 python3 tests/agents_steps.py
+python3 tests/agents_vt.py
 python3 tests/notes_store.py
 python3 tests/notes_cli.py
 python3 tests/notes_markdown.py
@@ -184,6 +189,6 @@ python3 tests/notes_markdown.py
 
 1. **Projects & Worktrees**: Open a project; create, reuse, and delete a worktree (confirm branch preserved and **← Back** creates nothing).
 2. **Diff**: Scroll down in a patch, focus the adjacent terminal, then save several edits to the same file, including an equal-length replacement. Check that the preview updates without input, flicker, focus changes, or scroll jumps. Verify that `git add` and `git restore` update the list and `r` still works. Check grouped/combined scopes, resize across `104 → 103 → 79 → 40 → 180` cols, `b`/`/`/`v`/`z`, horizontal `◂`/`▸`, drag preview, and overview rail. In `auto`, switch between two dark themes, then two light themes, then back to the original dark theme with Diff open. Check gutters, syntax, word highlights, and conflict markers in unified and side-by-side views. Use `c` to check both built-in themes and return to `auto`.
-3. **Agents**: Open tab/session/floating all scopes; test live **Message** step timeline (including `Layout (Dev)` 20% narrow sidebar, `d` details, switch retention, and spinner stability), `Enter` jump (including renamed tab & cross-session close), mouse click/double-click/wheel, `?`, `Esc`, and optional PNG icons.
+3. **Agents**: Open tab/session/floating all scopes (with and without `rexue_bees.json`) side by side with a live agent pane. Check live **Message** stream fidelity (24-bit colors, CJK alignment, cursor, `undercurl` → `underline`, original agent size unchanged), `i` / first-click focus-only → second-click forwarding / typing / paste / `Ctrl+C` → `Ctrl+]` exit, `m` toggle between **live** and **steps**, `H`/`J`/`K`/`L` pan + `0` follow, `Layout (Dev)` 20% narrow sidebar, `d` details, `Enter` jump (including renamed tab & cross-session close), wheel scrolling, `?`, and `Esc`.
 4. **Notes**: Check floating Page 1 → Page 2 flow, CJK editing/wrapping at narrow widths (`24`, `32`, `40`), delete/undo, `c` light/dark toggle, and `rex notes` reuse.
 5. **Layout (Dev)**: Arrange a split tab while another tab already shows Diff; resize and re-run to verify 20% / 60% / 20% restoration with no duplicates.
