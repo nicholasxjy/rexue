@@ -235,6 +235,17 @@ class Rexue(RexueBase):
                 f'end\n'
             )
             agents_copy.write_text(wrapper + orig_src)
+        elif self._testMethodName == "test_agents_live_vt_size_refresh_without_event_and_cjk_left_crop":
+            agents_copy = self.home / "rexue_agents.lua"
+            orig_src = agents_copy.read_text()
+            wrapper = (
+                'local _orig_rex_on = rex.on\n'
+                'rex.on = function(ev, fn)\n'
+                '  if ev == "terminal.size_changed" then return end\n'
+                '  return _orig_rex_on(ev, fn)\n'
+                'end\n'
+            )
+            agents_copy.write_text(wrapper + orig_src)
 
     def test_projects(self):
         special = self.repo(".config/配置 $x ' (1)")
@@ -2111,6 +2122,7 @@ end
             "time.sleep(60)\n", "live_l1_auth")
 
         panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "set_message_mode", {"mode": "steps"})
         self.agent_call(panel, "resize", {"columns": 80, "rows": 26})
         _, agy_bid = self.open_agent_pane("agy-live", agy_cli)
         _, l3_bid = self.open_agent_pane("codex-tail", l3_cli)
@@ -2242,6 +2254,7 @@ end
             "time.sleep(60)\n", "blk_n34")
 
         panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "set_message_mode", {"mode": "steps"})
         self.agent_call(panel, "resize", {"columns": 80, "rows": 28})
         _, agy_bid = self.open_agent_pane("big-agy", agy_big)
         _, l3_bid = self.open_agent_pane("big-l3", l3_big)
@@ -2464,6 +2477,7 @@ end
             "    time.sleep(0.04)\n", "o1_sel")
 
         panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "set_message_mode", {"mode": "steps"})
         self.agent_call(panel, "resize", {"columns": 80, "rows": 28})
         bg_l1_bids = []
         for i in range(5):
@@ -2478,8 +2492,8 @@ end
                               next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == sel_bid)))
 
         # Reset trace and stats window across ~3.6 live ticks during spinner-only steady churn.
-        trace_file.write_text("")
         s0 = self.agent_call(panel, "snapshot")["stats"]
+        trace_file.write_text("")
         time.sleep(1.8)
         s1 = self.agent_call(panel, "snapshot")["stats"]
         traced_ids = [ln.strip() for ln in trace_file.read_text().splitlines() if ln.strip()]
@@ -2523,6 +2537,732 @@ end
         self.assertLess(after_cache, before_cache)
         self.assertNotIn(sel_bid, after_snap["stats"]["live_format_targets"])
 
+        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_live_vt_fidelity_and_adversarial_isolation(self):
+        # Styled corpus with RGB, 256, ANSI, bold/dim/italic/undercurl/strike/reverse, CJK, emoji, OSC 8, 58;2, and cursor.
+        corpus_cli = self.make_fake_cli("claude",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=claude-code\\x1b\\\\')\n"
+            "lines = [\n"
+            "    '\\x1b[1;38;2;255;100;50mTRUECOLOR\\x1b[0m \\x1b[2;3;4:3;9;48;5;236mDICS\\x1b[0m \\x1b[7mREV\\x1b[0m',\n"
+            "    '\\x1b[32m+ added\\x1b[0m  \\x1b[31m- removed\\x1b[0m  \\x1b[93mbright\\x1b[0m',\n"
+            "    '中文宽度测试ABC🚀END',\n"
+            "    '\\x1b]8;;https://example.com\\x1b\\\\HYPERLINK\\x1b]8;;\\x1b\\\\ \\x1b[58;2;255;0;0;4:3mRED_CURL\\x1b[0m',\n"
+            "]\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H' + '\\r\\n'.join(lines) + '\\x1b[3;5H')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "vt_fid")
+        adv_cli = self.make_fake_cli("codex",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=codex\\x1b\\\\')\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[1;1HATTACK_TOP\\x1b[1;5r\\x1b[6n\\x1b[c')\n"
+            "sys.stdout.write('\\x1b]52;c;ZXZpbA==\\x07\\x1b_Ga=T;AAAA\\x1b\\\\')\n"
+            "sys.stdout.buffer.write(b'\\xe4\\xb8\\r\\n')\n"
+            "sys.stdout.write('ADV_SAFE_MARKER_0123456789中文边界测试\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "vt_adv")
+
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "resize", {"columns": 70, "rows": 20})
+        _, cbid = self.open_agent_pane("vt-fid", corpus_cli)
+        _, abid = self.open_agent_pane("vt-adv", adv_cli)
+        self.rex("api", "call", "block.method", json.dumps({
+            "session_id": self.sid, "block_id": cbid, "method": "resize", "args": {"columns": 100, "rows": 30},
+        }), raw=True)
+
+        self.wait_agents(panel, lambda s: len(s["items"]) == 2)
+        self.agent_call(panel, "select", {"block_id": cbid})
+        self.wait(lambda: "RED_CURL" in self.rex("capture", "-b", panel, "--trim", raw=True))
+        snap = self.agent_call(panel, "snapshot")
+        self.assertEqual(snap["message_mode"], "live")
+        rect = self.agent_call(panel, "image_frame")["msg_rect"]
+        self.assertIsNotNone(rect)
+
+        # Verify target PTY size is completely untouched.
+        sz = json.loads(self.rex("block", "call", "-s", self.sid, "-b", cbid, "size", raw=True))
+        self.assertEqual((sz["columns"], sz["rows"]), (100, 30))
+
+        # Cell-by-cell comparison over the Message viewport rectangle (expect 100% char match, TrueColor/256/undercurl->underline preserved).
+        src_vt = json.loads(self.rex("block", "call", "-s", self.sid, "-b", cbid, "format", json.dumps({
+            "format": "vt",
+            "area": {"from": {"tag": "active", "x": 0, "y": 0}, "to": {"tag": "active", "x": rect["w"] - 1, "y": rect["h"] - 1}, "rectangle": True},
+            "extra_cursor": True,
+        }), raw=True))["content"]
+        dst_vt = json.loads(self.rex("block", "call", "-s", self.sid, "-b", panel, "format", json.dumps({
+            "format": "vt",
+            "area": {"from": {"tag": "active", "x": rect["x1"] - 1, "y": rect["y1"] - 1}, "to": {"tag": "active", "x": rect["x1"] + rect["w"] - 2, "y": rect["y1"] + rect["h"] - 2}, "rectangle": True},
+        }), raw=True))["content"]
+        self.assertIn("38;2;255;100;50mTRUECOLOR", dst_vt)
+        self.assertIn("48;5;236mDICS", dst_vt)
+        self.assertIn("\x1b[4m", dst_vt)  # undercurl degraded to underline
+        self.assertNotIn("https://example.com", dst_vt)
+        self.assertNotIn("58;2;", dst_vt)
+        src_plain = re.sub(r"\x1b\[[0-9;:?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", src_vt)
+        dst_plain = re.sub(r"\x1b\[[0-9;:?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", dst_vt)
+        for line in ("TRUECOLOR", "DICS", "REV", "+ added", "- removed", "中文宽度测试", "HYPERLINK", "RED_CURL"):
+            self.assertIn(line, src_plain)
+            self.assertIn(line, dst_plain)
+
+        # Adversarial frame must not corrupt header/roster/footer or emit U+FFFD.
+        self.agent_call(panel, "select", {"block_id": abid})
+        self.wait(lambda: "ADV_SAFE_MARKER" in self.rex("capture", "-b", panel, "--trim", raw=True))
+        adv_cap = self.rex("capture", "-b", panel, "--trim", raw=True)
+        adv_lines = adv_cap.splitlines()
+        self.assertTrue(adv_lines[0].startswith("Agents"), adv_lines[0])
+        self.assertIn("Roster", adv_cap)
+        self.assertIn("Message", adv_cap)
+        self.assertNotIn("\ufffd", adv_cap)
+        self.assertNotIn("ZXZpbA", adv_cap)
+        self.assertNotIn("_Ga=T", adv_cap)
+        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_live_interact_roundtrip_focus_and_pan(self):
+        rx_log = self.home / "tui_rx.jsonl"
+        tui_cli = self.make_fake_cli("pi",
+            "import sys, os, tty, termios, select, json, time\n"
+            f"log_path = {str(rx_log)!r}\n"
+            "fd = sys.stdin.fileno()\n"
+            "old = termios.tcgetattr(fd)\n"
+            "items = ['Alpha', 'Beta', 'Gamma']\n"
+            "sel, mode, buf = 0, 'menu', ''\n"
+            "def log(o):\n"
+            "    with open(log_path, 'a') as f: f.write(json.dumps(o) + '\\n')\n"
+            "def draw():\n"
+            "    out = ['\\x1b[2J\\x1b[H']\n"
+            "    out.append('TUI_HDR mode=' + mode + ' ' + ('X'*60) + 'RIGHT_EDGE\\r\\n')\n"
+            "    for i, it in enumerate(items):\n"
+            "        out.append((f'\\x1b[7m> {it}\\x1b[0m\\r\\n') if i == sel else (f'  {it}\\r\\n'))\n"
+            "    out.append(f'BUF:{buf}\\r\\n')\n"
+            "    if mode == 'confirm': out.append('Allow? [y/n]\\r\\n')\n"
+            "    elif mode == 'done': out.append('APPROVED\\r\\n')\n"
+            "    elif mode == 'aborted': out.append('ABORTED\\r\\n')\n"
+            "    sys.stdout.write(''.join(out)); sys.stdout.flush()\n"
+            "try:\n"
+            "    tty.setraw(fd)\n"
+            "    sys.stdout.write('\\x1b]7501;state=working:app=pi\\x1b\\\\\\x1b[?1049h\\x1b[?2004h\\x1b[?1000;1006h')\n"
+            "    draw()\n"
+            "    while True:\n"
+            "        r, _, _ = select.select([fd], [], [], 0.05)\n"
+            "        if not r: continue\n"
+            "        d = os.read(fd, 4096)\n"
+            "        if not d: break\n"
+            "        log({'rx': d.decode('utf-8', errors='replace')})\n"
+            "        if d == b'\\x03': mode = 'aborted'; draw()\n"
+            "        elif d == b'\\x1b[B': sel = min(2, sel + 1); draw()\n"
+            "        elif d.startswith(b'\\x1b[<0;') and d.endswith(b'M'):\n"
+            "            cy = int(d[5:-1].decode().split(';')[1])\n"
+            "            if 2 <= cy <= 4: sel = cy - 2; draw()\n"
+            "        elif d.startswith(b'\\x1b[200~') and d.endswith(b'\\x1b[201~'):\n"
+            "            buf += d[6:-6].decode('utf-8', errors='replace').replace('\\n', '|'); draw()\n"
+            "        elif d == b'\\r':\n"
+            "            if mode == 'menu': mode = 'input'\n"
+            "            elif mode == 'input': mode = 'confirm'\n"
+            "            draw()\n"
+            "        elif mode == 'confirm' and d == b'y': mode = 'done'; draw()\n"
+            "        elif mode == 'input': buf += d.decode('utf-8', errors='replace'); draw()\n"
+            "finally:\n"
+            "    sys.stdout.write('\\x1b[?1000;1006l\\x1b[?2004l\\x1b[?1049l'); sys.stdout.flush()\n"
+            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n", "vt_tui")
+
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "resize", {"columns": 50, "rows": 20})
+        wid_t, tbid = self.open_agent_pane("vt-tui", tui_cli)
+        self.rex("api", "call", "block.method", json.dumps({
+            "session_id": self.sid, "block_id": tbid, "method": "resize", "args": {"columns": 100, "rows": 30},
+        }), raw=True)
+
+        self.wait_agents(panel, lambda s: any(it["block_id"] == tbid for it in s["items"]))
+        self.agent_call(panel, "select", {"block_id": tbid})
+        self.wait(lambda: "TUI_HDR" in self.rex("capture", "-b", panel, "--trim", raw=True))
+        rect = self.agent_call(panel, "image_frame")["msg_rect"]
+        self.assertIsNotNone(rect)
+
+        # Pan right with L and re-anchor with 0.
+        self.agent_call(panel, "vt_pan", {"dx": 60})
+        self.wait(lambda: not self.agent_call(panel, "snapshot")["vt_follow"])
+        self.assertIn("· pan", self.rex("capture", "-b", panel, "--trim", raw=True))
+        self.rex("send-key", "-s", self.sid, "-b", panel, "0", raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["vt_follow"])
+
+        # First click full gesture (press + release) inside Message only enters Interact mode (must NOT forward).
+        self.rex("api", "call", "block.event", json.dumps({
+            "session_id": self.sid, "block_id": panel,
+            "event": {"type": "mouse", "payload": {"button": "left", "action": "press", "x": rect["x1"] + 3, "y": rect["y1"] + 1}},
+        }), raw=True)
+        self.rex("api", "call", "block.event", json.dumps({
+            "session_id": self.sid, "block_id": panel,
+            "event": {"type": "mouse", "payload": {"button": "left", "action": "release", "x": rect["x1"] + 3, "y": rect["y1"] + 1}},
+        }), raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["interact"])
+        self.assertFalse(rx_log.exists() and rx_log.read_text().strip(), "first click leaked to target PTY")
+        self.assertIn("[INTERACT]", self.rex("capture", "-b", panel, "--trim", raw=True))
+
+        # Second click full gesture (press + release) inside Message (target row 2 = Beta) forwards M then lowercase m.
+        self.rex("api", "call", "block.event", json.dumps({
+            "session_id": self.sid, "block_id": panel,
+            "event": {"type": "mouse", "payload": {"button": "left", "action": "press", "x": rect["x1"] + 3, "y": rect["y1"] + 1}},
+        }), raw=True)
+        self.rex("api", "call", "block.event", json.dumps({
+            "session_id": self.sid, "block_id": panel,
+            "event": {"type": "mouse", "payload": {"button": "left", "action": "release", "x": rect["x1"] + 3, "y": rect["y1"] + 1}},
+        }), raw=True)
+        self.wait(lambda: rx_log.exists() and "5;3M" in rx_log.read_text() and "5;3m" in rx_log.read_text())
+
+        # Drive arrows, Enter, bracketed paste, confirm, Ctrl+C, then Ctrl+] to exit Interact cleanly.
+        for k in ("down", "enter"):
+            self.rex("send-key", "-s", self.sid, "-b", panel, k, raw=True)
+            time.sleep(0.05)
+        self.rex("api", "call", "block.event", json.dumps({
+            "session_id": self.sid, "block_id": panel,
+            "event": {"type": "paste", "payload": {"text": "hi\n中文"}},
+        }), raw=True)
+        time.sleep(0.05)
+        for k in ("enter", "y", "ctrl+c"):
+            self.rex("send-key", "-s", self.sid, "-b", panel, k, raw=True)
+            time.sleep(0.05)
+        self.wait(lambda: "ABORTED" in self.rex("capture", "-b", panel, "--trim", raw=True))
+        self.assertIn("hi|中文", self.rex("capture", "-b", panel, "--trim", raw=True))
+
+        self.rex("send-key", "-s", self.sid, "-b", panel, "ctrl+]", raw=True)
+        self.wait(lambda: not self.agent_call(panel, "snapshot")["interact"])
+        rx_items = [json.loads(ln)["rx"] for ln in rx_log.read_text().splitlines()]
+        self.assertIn("\x1b[B", rx_items)
+        self.assertIn("\x1b[200~hi\n中文\x1b[201~", rx_items)
+        self.assertIn("\x03", rx_items)
+        self.assertNotIn("\x1d", rx_items)
+
+        # Clicking outside Message exits Interact mode too.
+        self.rex("send-key", "-s", self.sid, "-b", panel, "i", raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["interact"])
+        self.rex("api", "call", "block.event", json.dumps({
+            "session_id": self.sid, "block_id": panel,
+            "event": {"type": "mouse", "payload": {"button": "left", "kind": "press", "x": 1, "y": 1}},
+        }), raw=True)
+        self.wait(lambda: not self.agent_call(panel, "snapshot")["interact"])
+
+        # m toggles live <-> steps cleanly.
+        self.rex("send-key", "-s", self.sid, "-b", panel, "m", raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["message_mode"] == "steps")
+        self.rex("send-key", "-s", self.sid, "-b", panel, "m", raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["message_mode"] == "live")
+
+        # Closing target while interacting forces interact=false without server warnings.
+        self.rex("send-key", "-s", self.sid, "-b", panel, "i", raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["interact"])
+        sz = json.loads(self.rex("block", "call", "-s", self.sid, "-b", tbid, "size", raw=True))
+        self.assertEqual((sz["columns"], sz["rows"]), (100, 30))
+        self.rex("window", "close", "-s", self.sid, wid_t, raw=True)
+        self.wait(lambda: not self.agent_call(panel, "snapshot")["interact"])
+
+        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_live_vt_o1_background_and_kitty_interact(self):
+        self.install_test_bees()
+        bg_cli = self.make_fake_cli("pi",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=pi\\x1b\\\\')\n"
+            "sys.stdout.write('BG_ONLY_LINE\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "vt_bg")
+        echo_cli = self.make_fake_cli("codex",
+            "import sys, os, tty, termios, select, time\n"
+            "fd = sys.stdin.fileno()\n"
+            "old = termios.tcgetattr(fd)\n"
+            "try:\n"
+            "    tty.setraw(fd)\n"
+            "    buf = ''\n"
+            "    sys.stdout.write('\\x1b]7501;state=working:app=codex\\x1b\\\\\\x1b[?1049h\\x1b[2J\\x1b[HECHO_READY\\r\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    while True:\n"
+            "        r, _, _ = select.select([fd], [], [], 0.05)\n"
+            "        if not r: continue\n"
+            "        d = os.read(fd, 1024)\n"
+            "        if not d: break\n"
+            "        if d == b'\\x03': sys.stdout.write('GOT_CTRL_C\\r\\n')\n"
+            "        else:\n"
+            "            buf += d.decode('utf-8', errors='replace')\n"
+            "            sys.stdout.write('\\x1b[2;1HRX:' + buf + '\\r\\n')\n"
+            "        sys.stdout.flush()\n"
+            "finally:\n"
+            "    sys.stdout.write('\\x1b[?1049l'); sys.stdout.flush()\n"
+            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n", "vt_kitty_echo")
+
+        _, bg_bid = self.open_agent_pane("vt-bg", bg_cli)
+        _, echo_bid = self.open_agent_pane("vt-echo", echo_cli)
+        panel = self.invoke(action="agents_session", bid=echo_bid)["created"]
+        host = panel["block_id"]
+        self.wait(lambda: len(self.agents_controllers()) == 1)
+        controller, = self.agents_controllers()
+        self.wait_agents(controller, lambda s: len(s["items"]) == 2)
+        self.agent_call(controller, "select", {"block_id": echo_bid})
+        self.wait(lambda: "ECHO_READY" in self.rex("capture", "-s", self.sid, "-b", host, "--trim", raw=True))
+
+        # Background pane never receives live VT format polling; quiet selected pane triggers 0 redraws.
+        s0 = self.agent_call(controller, "snapshot")["stats"]
+        time.sleep(1.5)
+        s1 = self.agent_call(controller, "snapshot")["stats"]
+        self.assertEqual(s1["live_format_other"], 0)
+        self.assertEqual(s1["live_format_targets"].get(bg_bid, 0) - s0["live_format_targets"].get(bg_bid, 0), 0)
+        self.assertEqual(s1["vt_redraws"] - s0["vt_redraws"], 0)
+
+        # Enter Interact mode via Kitty host, send text + Ctrl+C, exit via Ctrl+], toggle steps via m.
+        self.rex("send-key", "-s", self.sid, "-b", host, "i", raw=True)
+        self.wait(lambda: self.agent_call(controller, "snapshot")["interact"])
+        self.rex("send", "-s", self.sid, "-b", host, "hello", raw=True)
+        self.wait(lambda: "RX:hello" in self.rex("capture", "-s", self.sid, "-b", host, "--trim", raw=True))
+        self.rex("send-key", "-s", self.sid, "-b", host, "ctrl+c", raw=True)
+        self.wait(lambda: "GOT_CTRL_C" in self.rex("capture", "-s", self.sid, "-b", host, "--trim", raw=True))
+        self.rex("send-key", "-s", self.sid, "-b", host, "ctrl+]", raw=True)
+        self.wait(lambda: not self.agent_call(controller, "snapshot")["interact"])
+        self.rex("send-key", "-s", self.sid, "-b", host, "m", raw=True)
+        self.wait(lambda: self.agent_call(controller, "snapshot")["message_mode"] == "steps")
+        self.rex("send-key", "-s", self.sid, "-b", host, "q", raw=True)
+        self.wait(lambda: not self.agents_controllers())
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_live_interact_identity_and_scope_guards(self):
+        # 1. Normal agent child subprocess works; execv() into non-agent immediately blocks forwarding.
+        child_log = self.home / "pi_child.log"
+        recv_log = self.home / "non_agent_recv.log"
+        exec_flag = self.home / "do_exec"
+        recv_py = self.home / "receiver.py"
+        recv_py.write_text(
+            "import sys, os, tty, termios, select, time\n"
+            f"out = {str(recv_log)!r}\n"
+            "fd = sys.stdin.fileno()\n"
+            "old = termios.tcgetattr(fd)\n"
+            "try:\n"
+            "    tty.setraw(fd)\n"
+            "    sys.stdout.write('\\x1b[2J\\x1b[HRECEIVER_READY\\r\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    while True:\n"
+            "        r, _, _ = select.select([fd], [], [], 0.05)\n"
+            "        if not r: continue\n"
+            "        d = os.read(fd, 1024)\n"
+            "        if not d: break\n"
+            "        with open(out, 'ab') as f: f.write(d)\n"
+            "finally:\n"
+            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
+        )
+        child_py = self.home / "agent_child.py"
+        child_py.write_text(
+            "import sys, os, tty, termios, select, time\n"
+            f"out, flag = {str(child_log)!r}, {str(exec_flag)!r}\n"
+            "fd = sys.stdin.fileno()\n"
+            "old = termios.tcgetattr(fd)\n"
+            "try:\n"
+            "    tty.setraw(fd)\n"
+            "    sys.stdout.write('\\x1b[2J\\x1b[HCHILD_READY\\r\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    while not os.path.exists(flag):\n"
+            "        r, _, _ = select.select([fd], [], [], 0.05)\n"
+            "        if not r: continue\n"
+            "        d = os.read(fd, 1024)\n"
+            "        if not d: break\n"
+            "        with open(out, 'ab') as f: f.write(d)\n"
+            "finally:\n"
+            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
+        )
+        pi_cli = self.make_fake_cli("pi",
+            "import os, sys, subprocess\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=pi\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            f"subprocess.call([sys.executable, {str(child_py)!r}])\n"
+            f"os.execv(sys.executable, [sys.executable, {str(recv_py)!r}])\n", "pi_exec_guard")
+
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "resize", {"columns": 60, "rows": 20})
+        wid_pi, pi_bid = self.open_agent_pane("pi-guard", pi_cli)
+        self.wait_agents(panel, lambda s: any(it["block_id"] == pi_bid for it in s["items"]))
+        self.agent_call(panel, "select", {"block_id": pi_bid})
+        self.wait(lambda: "CHILD_READY" in self.rex("capture", "-b", panel, "--trim", raw=True))
+
+        # Enter Interact and verify input reaches normal child subprocess under pi.
+        self.rex("send-key", "-s", self.sid, "-b", panel, "i", raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["interact"])
+        self.rex("send", "-s", self.sid, "-b", panel, "ok", raw=True)
+        self.wait(lambda: child_log.exists() and b"ok" in child_log.read_bytes())
+
+        # Trigger execv into non-agent receiver; immediately send 'y' once RECEIVER_READY appears.
+        exec_flag.write_text("go")
+        self.wait(lambda: "RECEIVER_READY" in self.rex("capture", "-s", self.sid, "-b", pi_bid, "--trim", raw=True))
+        self.rex("send-key", "-s", self.sid, "-b", panel, "y", raw=True)
+        time.sleep(0.2)
+        self.assertFalse(self.agent_call(panel, "snapshot")["interact"])
+        self.assertEqual(recv_log.read_bytes() if recv_log.exists() else b"", b"")
+        self.assertIn("Agent exited", self.rex("capture", "-b", panel, "--trim", raw=True))
+        self.rex("window", "close", "-s", self.sid, wid_pi, raw=True)
+
+        # 2. Tab-scope guard: moving agent pane to another tab while interacting blocks forwarding immediately.
+        scope_log = self.home / "scope_recv.log"
+        codex_cli = self.make_fake_cli("codex",
+            "import sys, os, tty, termios, select\n"
+            f"out = {str(scope_log)!r}\n"
+            "fd = sys.stdin.fileno()\n"
+            "old = termios.tcgetattr(fd)\n"
+            "try:\n"
+            "    tty.setraw(fd)\n"
+            "    sys.stdout.write('\\x1b]7501;state=working:app=codex\\x1b\\\\\\x1b[2J\\x1b[HSCOPE_READY\\r\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    while True:\n"
+            "        r, _, _ = select.select([fd], [], [], 0.05)\n"
+            "        if not r: continue\n"
+            "        d = os.read(fd, 1024)\n"
+            "        if not d: break\n"
+            "        with open(out, 'ab') as f: f.write(d)\n"
+            "finally:\n"
+            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n", "codex_scope")
+        wid_c, c_bid = self.open_agent_pane("codex-tab", codex_cli)
+        tab_panel = self.invoke(action="agents", bid=c_bid)["created"]["block_id"]
+        self.agent_call(tab_panel, "resize", {"columns": 70, "rows": 24})
+        self.wait_agents(tab_panel, lambda s: any(it["block_id"] == c_bid for it in s["items"]))
+        self.agent_call(tab_panel, "select", {"block_id": c_bid})
+        self.wait(lambda: "SCOPE_READY" in self.rex("capture", "-b", tab_panel, "--trim", raw=True))
+        self.rex("send-key", "-s", self.sid, "-b", tab_panel, "i", raw=True)
+        self.wait(lambda: self.agent_call(tab_panel, "snapshot")["interact"])
+        # Move codex block out of tab_panel's tab into self.bid's tab, then immediately send 'z'.
+        self.rex("api", "call", "session.move_block", json.dumps({
+            "session_id": self.sid, "block_id": c_bid, "anchor_block_id": self.bid,
+            "direction": "horizontal", "side": "after",
+        }), raw=True)
+        self.rex("send-key", "-s", self.sid, "-b", tab_panel, "z", raw=True)
+        time.sleep(0.2)
+        self.assertFalse(self.agent_call(tab_panel, "snapshot")["interact"])
+        self.assertEqual(scope_log.read_bytes() if scope_log.exists() else b"", b"")
+        self.rex("block", "close", "-s", self.sid, tab_panel, raw=True)
+        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.rex("block", "close", "-s", self.sid, c_bid, raw=True)
+
+        # 3. Kitty host interact_write / interact_paste also reject execv() into non-agent.
+        self.install_test_bees()
+        k_exec_flag = self.home / "k_do_exec"
+        k_recv_log = self.home / "k_recv.log"
+        k_recv_py = self.home / "k_receiver.py"
+        k_recv_py.write_text(
+            "import sys, os, tty, termios, select\n"
+            f"out = {str(k_recv_log)!r}\n"
+            "fd = sys.stdin.fileno()\n"
+            "old = termios.tcgetattr(fd)\n"
+            "try:\n"
+            "    tty.setraw(fd)\n"
+            "    sys.stdout.write('\\x1b[2J\\x1b[HK_RECV_READY\\r\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    while True:\n"
+            "        r, _, _ = select.select([fd], [], [], 0.05)\n"
+            "        if not r: continue\n"
+            "        d = os.read(fd, 1024)\n"
+            "        if not d: break\n"
+            "        with open(out, 'ab') as f: f.write(d)\n"
+            "finally:\n"
+            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
+        )
+        k_cli = self.make_fake_cli("pi",
+            "import os, sys, time\n"
+            f"flag = {str(k_exec_flag)!r}\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=pi\\x1b\\\\\\x1b[2J\\x1b[HK_PI_READY\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "while not os.path.exists(flag): time.sleep(0.02)\n"
+            f"os.execv(sys.executable, [sys.executable, {str(k_recv_py)!r}])\n", "k_exec_guard")
+        kwid, kbid = self.open_agent_pane("k-guard", k_cli)
+        kpanel = self.invoke(action="agents_session", bid=kbid)["created"]["block_id"]
+        self.wait(lambda: len(self.agents_controllers()) == 1)
+        kctrl, = self.agents_controllers()
+        self.wait_agents(kctrl, lambda s: any(it["block_id"] == kbid for it in s["items"]))
+        self.agent_call(kctrl, "select", {"block_id": kbid})
+        self.wait(lambda: "K_PI_READY" in self.rex("capture", "-s", self.sid, "-b", kpanel, "--trim", raw=True))
+        self.rex("send-key", "-s", self.sid, "-b", kpanel, "i", raw=True)
+        self.wait(lambda: self.agent_call(kctrl, "snapshot")["interact"])
+        k_exec_flag.write_text("go")
+        self.wait(lambda: "K_RECV_READY" in self.rex("capture", "-s", self.sid, "-b", kbid, "--trim", raw=True))
+        self.assertFalse(self.agent_call(kctrl, "interact_write", {"data": "y"})["ok"])
+        self.assertFalse(self.agent_call(kctrl, "interact_paste", {"text": "blocked"})["ok"])
+        self.assertEqual(k_recv_log.read_bytes() if k_recv_log.exists() else b"", b"")
+        self.wait(lambda: "[INTERACT]" not in self.rex("capture", "-s", self.sid, "-b", kpanel, "--trim", raw=True))
+        self.rex("send-key", "-s", self.sid, "-b", kpanel, "q", raw=True)
+        self.wait(lambda: not self.agents_controllers())
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_live_mouse_gesture_action_and_wheel(self):
+        rx_log = self.home / "mouse_rx.jsonl"
+        mouse_cli = self.make_fake_cli("pi",
+            "import sys, os, tty, termios, select, json\n"
+            f"out = {str(rx_log)!r}\n"
+            "fd = sys.stdin.fileno()\n"
+            "old = termios.tcgetattr(fd)\n"
+            "try:\n"
+            "    tty.setraw(fd)\n"
+            "    sys.stdout.write('\\x1b]7501;state=working:app=pi\\x1b\\\\\\x1b[?1049h\\x1b[?1000;1002;1006h\\x1b[2J\\x1b[H')\n"
+            "    for i in range(1, 25): sys.stdout.write(f'ROW_{i:02d}\\r\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    while True:\n"
+            "        r, _, _ = select.select([fd], [], [], 0.05)\n"
+            "        if not r: continue\n"
+            "        d = os.read(fd, 4096)\n"
+            "        if not d: break\n"
+            "        with open(out, 'a') as f: f.write(json.dumps(d.decode('utf-8', errors='replace')) + '\\n')\n"
+            "finally:\n"
+            "    sys.stdout.write('\\x1b[?1006l\\x1b[?1002l\\x1b[?1000l\\x1b[?1049l'); sys.stdout.flush()\n"
+            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n", "mouse_rev69")
+        plain_cli = self.make_fake_cli("codex",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=codex\\x1b\\\\\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "for i in range(1, 30): sys.stdout.write(f'PLAIN_{i:02d}\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "mouse_plain")
+
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "resize", {"columns": 60, "rows": 20})
+        _, mbid = self.open_agent_pane("mouse-on", mouse_cli)
+        _, pbid = self.open_agent_pane("mouse-off", plain_cli)
+        self.rex("api", "call", "block.method", json.dumps({
+            "session_id": self.sid, "block_id": mbid, "method": "resize", "args": {"columns": 80, "rows": 26},
+        }), raw=True)
+        self.wait_agents(panel, lambda s: len(s["items"]) == 2)
+        self.agent_call(panel, "select", {"block_id": mbid})
+        self.wait(lambda: "ROW_24" in self.rex("capture", "-b", panel, "--trim", raw=True))
+        rect = self.agent_call(panel, "image_frame")["msg_rect"]
+        sy = self.agent_call(panel, "snapshot")["vt_pan_y"]
+        cx, cy = rect["x1"] + 2, rect["y1"] + 1  # 0-based event coords
+        expected_tx = (cx - (rect["x1"] - 1)) + 1
+        expected_ty = (cy - (rect["y1"] - 1)) + sy + 1
+
+        # First click full gesture (press -> motion -> release) MUST be swallowed completely.
+        for action, dx in (("press", 0), ("motion", 1), ("release", 1)):
+            self.rex("api", "call", "block.event", json.dumps({
+                "session_id": self.sid, "block_id": panel,
+                "event": {"type": "mouse", "payload": {"action": action, "button": "left", "x": cx + dx, "y": cy}},
+            }), raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["interact"])
+        time.sleep(0.15)
+        self.assertEqual(rx_log.read_text() if rx_log.exists() else "", "", "first-click gesture leaked to target")
+
+        # Second click full gesture MUST deliver uppercase M then lowercase m.
+        for action in ("press", "release"):
+            self.rex("api", "call", "block.event", json.dumps({
+                "session_id": self.sid, "block_id": panel,
+                "event": {"type": "mouse", "payload": {"action": action, "button": "left", "x": cx, "y": cy}},
+            }), raw=True)
+        self.wait(lambda: rx_log.exists() and len(rx_log.read_text().splitlines()) >= 2)
+        got = [json.loads(ln) for ln in rx_log.read_text().splitlines()]
+        self.assertEqual(got[:2], [
+            f"\x1b[<0;{expected_tx};{expected_ty}M",
+            f"\x1b[<0;{expected_tx};{expected_ty}m",
+        ], got)
+
+        # Wheel uses delta_y (SGR 64 up / 65 down).
+        for dy in (-3, 3):
+            self.rex("api", "call", "block.event", json.dumps({
+                "session_id": self.sid, "block_id": panel,
+                "event": {"type": "wheel", "payload": {"x": cx, "y": cy, "delta_y": dy, "delta_x": 0}},
+            }), raw=True)
+        self.wait(lambda: len(rx_log.read_text().splitlines()) >= 4)
+        got = [json.loads(ln) for ln in rx_log.read_text().splitlines()]
+        self.assertIn(f"\x1b[<64;{expected_tx};{expected_ty}M", got)
+        self.assertIn(f"\x1b[<65;{expected_tx};{expected_ty}M", got)
+
+        # Target without mouse reporting scrolls local Message viewport instead.
+        self.agent_call(panel, "select", {"block_id": pbid})
+        self.wait(lambda: "PLAIN_" in self.rex("capture", "-b", panel, "--trim", raw=True))
+        rect2 = self.agent_call(panel, "image_frame")["msg_rect"]
+        self.rex("api", "call", "block.event", json.dumps({
+            "session_id": self.sid, "block_id": panel,
+            "event": {"type": "wheel", "payload": {"x": rect2["x1"] + 1, "y": rect2["y1"] + 1, "delta_y": -3, "delta_x": 0}},
+        }), raw=True)
+        self.wait(lambda: not self.agent_call(panel, "snapshot")["vt_follow"])
+        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_kitty_host_bracketed_paste_and_mouse(self):
+        self.install_test_bees()
+        rx_log = self.home / "kitty_host_rx.jsonl"
+        target_cli = self.make_fake_cli("pi",
+            "import sys, os, tty, termios, select, json\n"
+            f"out = {str(rx_log)!r}\n"
+            "fd = sys.stdin.fileno()\n"
+            "old = termios.tcgetattr(fd)\n"
+            "try:\n"
+            "    tty.setraw(fd)\n"
+            "    sys.stdout.write('\\x1b]7501;state=working:app=pi\\x1b\\\\\\x1b[?1049h\\x1b[?2004h\\x1b[?1000;1002;1006h\\x1b[2J\\x1b[H')\n"
+            "    for i in range(1, 20): sys.stdout.write(f'KROW_{i:02d}\\r\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    while True:\n"
+            "        r, _, _ = select.select([fd], [], [], 0.05)\n"
+            "        if not r: continue\n"
+            "        d = os.read(fd, 4096)\n"
+            "        if not d: break\n"
+            "        with open(out, 'a') as f: f.write(json.dumps(d.decode('utf-8', errors='replace')) + '\\n')\n"
+            "finally:\n"
+            "    sys.stdout.write('\\x1b[?1006l\\x1b[?1002l\\x1b[?1000l\\x1b[?2004l\\x1b[?1049l'); sys.stdout.flush()\n"
+            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n", "kitty_host_pm")
+
+        _, tbid = self.open_agent_pane("k-pm", target_cli)
+        panel = self.invoke(action="agents_session", bid=tbid)["created"]
+        host = panel["block_id"]
+        self.wait(lambda: len(self.agents_controllers()) == 1)
+        ctrl, = self.agents_controllers()
+        self.wait_agents(ctrl, lambda s: any(it["block_id"] == tbid for it in s["items"]))
+        self.agent_call(ctrl, "select", {"block_id": tbid})
+        self.wait(lambda: "KROW_" in self.rex("capture", "-s", self.sid, "-b", host, "--trim", raw=True))
+
+        # Kitty host itself must enable 1000, 1002, 1006, and 2004.
+        modes = json.loads(self.rex("block", "call", "-s", self.sid, "-b", host, "modes", raw=True))["modes"]
+        on_nums = {m["number"] for m in modes if m.get("set")}
+        for num in (1000, 1002, 1006, 2004):
+            self.assertIn(num, on_nums, on_nums)
+
+        # Board-mode paste must be discarded (never quits host or enters interact or hits target).
+        self.rex("api", "call", "block.event", json.dumps({
+            "session_id": self.sid, "block_id": host,
+            "event": {"type": "paste", "payload": {"text": "qix\n"}},
+        }), raw=True)
+        time.sleep(0.2)
+        self.assertFalse(self.agent_call(ctrl, "snapshot")["interact"])
+        self.assertEqual(rx_log.read_text() if rx_log.exists() else "", "")
+
+        # Oversized (>256 KiB) paste in Board mode MUST drain until ESC[201~ and discard completely (no 'i' leak!).
+        oversized_lua = (
+            f'local r, e = rex.call("block.method", {{ session_id = {json.dumps(self.sid)}, '
+            f'block_id = {json.dumps(host)}, method = "input", '
+            'args = { parts = { { paste = string.rep("a", 262144) .. "i\\nTAIL" } } } }); '
+            'assert(r and r.bytes_written and r.bytes_written > 262144, tostring(e)); return r'
+        )
+        res_b = self.rex("do", "-s", self.sid, "-e", oversized_lua)
+        self.assertGreater(res_b["bytes_written"], 262144, res_b)
+        self.wait(lambda: "Paste too large" in self.rex("capture", "-s", self.sid, "-b", host, "--trim", raw=True), timeout=15)
+        self.assertFalse(self.agent_call(ctrl, "snapshot")["interact"])
+        self.assertEqual(rx_log.read_text() if rx_log.exists() else "", "")
+
+        # First click full gesture on Kitty host enters Interact and leaks 0 bytes to target.
+        rect = self.agent_call(ctrl, "image_frame")["msg_rect"]
+        sy = self.agent_call(ctrl, "snapshot")["vt_pan_y"]
+        cx, cy = rect["x1"] + 2, rect["y1"] + 1  # 0-based event coords
+        tx = (cx - (rect["x1"] - 1)) + 1
+        ty = (cy - (rect["y1"] - 1)) + sy + 1
+        for action in ("press", "release"):
+            self.rex("api", "call", "block.event", json.dumps({
+                "session_id": self.sid, "block_id": host,
+                "event": {"type": "mouse", "payload": {"action": action, "button": "left", "x": cx, "y": cy}},
+            }), raw=True)
+        self.wait(lambda: self.agent_call(ctrl, "snapshot")["interact"])
+        self.wait(lambda: "Paste too large" not in self.rex("capture", "-s", self.sid, "-b", host, "--trim", raw=True))
+        time.sleep(0.15)
+        self.assertEqual(rx_log.read_text() if rx_log.exists() else "", "", "Kitty host first click leaked")
+
+        # Oversized (>256 KiB) paste in Interact mode MUST also drain and discard completely (no partial text, no ESC[201~).
+        res_i = self.rex("do", "-s", self.sid, "-e", oversized_lua)
+        self.assertGreater(res_i["bytes_written"], 262144, res_i)
+        self.wait(lambda: "Paste too large" in self.rex("capture", "-s", self.sid, "-b", host, "--trim", raw=True), timeout=15)
+        self.assertTrue(self.agent_call(ctrl, "snapshot")["interact"])
+        self.assertEqual(rx_log.read_text() if rx_log.exists() else "", "", "oversized paste leaked in Interact mode")
+
+        # Subsequent normal multi-line paste in Interact mode preserves exact bracketed paste framing.
+        self.rex("api", "call", "block.event", json.dumps({
+            "session_id": self.sid, "block_id": host,
+            "event": {"type": "paste", "payload": {"text": "Hi\n中文"}},
+        }), raw=True)
+        self.wait(lambda: rx_log.exists() and any(
+            "\x1b[200~Hi\n中文\x1b[201~" in json.loads(ln) for ln in rx_log.read_text().splitlines()
+        ))
+        paste_got = [json.loads(ln) for ln in rx_log.read_text().splitlines()]
+        self.assertIn("\x1b[200~Hi\n中文\x1b[201~", paste_got)
+
+        # Second click full gesture + wheel on Kitty host forward exact SGR M/m and 64M.
+        for action in ("press", "release"):
+            self.rex("api", "call", "block.event", json.dumps({
+                "session_id": self.sid, "block_id": host,
+                "event": {"type": "mouse", "payload": {"action": action, "button": "left", "x": cx, "y": cy}},
+            }), raw=True)
+        self.rex("api", "call", "block.event", json.dumps({
+            "session_id": self.sid, "block_id": host,
+            "event": {"type": "wheel", "payload": {"x": cx, "y": cy, "delta_y": -3, "delta_x": 0}},
+        }), raw=True)
+        self.wait(lambda: len(rx_log.read_text().splitlines()) >= 4)
+        all_got = [json.loads(ln) for ln in rx_log.read_text().splitlines()]
+        self.assertIn(f"\x1b[<0;{tx};{ty}M", all_got)
+        self.assertIn(f"\x1b[<0;{tx};{ty}m", all_got)
+        self.assertIn(f"\x1b[<64;{tx};{ty}M", all_got)
+
+        # Clicking outside Message exits Interact mode via Kitty host.
+        for action in ("press", "release"):
+            self.rex("api", "call", "block.event", json.dumps({
+                "session_id": self.sid, "block_id": host,
+                "event": {"type": "mouse", "payload": {"action": action, "button": "left", "x": 0, "y": 0}},
+            }), raw=True)
+        self.wait(lambda: not self.agent_call(ctrl, "snapshot")["interact"])
+        self.rex("send-key", "-s", self.sid, "-b", host, "q", raw=True)
+        self.wait(lambda: not self.agents_controllers())
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_live_vt_size_refresh_without_event_and_cjk_left_crop(self):
+        rx_log = self.home / "cjk_crop_rx.jsonl"
+        cjk_cli = self.make_fake_cli("pi",
+            "import sys, os, tty, termios, select, json\n"
+            f"out = {str(rx_log)!r}\n"
+            "fd = sys.stdin.fileno()\n"
+            "old = termios.tcgetattr(fd)\n"
+            "try:\n"
+            "    tty.setraw(fd)\n"
+            "    sys.stdout.write('\\x1b]7501;state=working:app=pi\\x1b\\\\\\x1b[?1049h\\x1b[?1000;1006h\\x1b[2J\\x1b[H')\n"
+            "    sys.stdout.write('AAAAAAA测试0123456789\\r\\nBBBBBBBB123456789\\x1b[1;1H')\n"
+            "    sys.stdout.flush()\n"
+            "    while True:\n"
+            "        r, _, _ = select.select([fd], [], [], 0.05)\n"
+            "        if not r: continue\n"
+            "        d = os.read(fd, 4096)\n"
+            "        if not d: break\n"
+            "        with open(out, 'a') as f: f.write(json.dumps(d.decode('utf-8', errors='replace')) + '\\n')\n"
+            "finally:\n"
+            "    sys.stdout.write('\\x1b[?1006l\\x1b[?1000l\\x1b[?1049l'); sys.stdout.flush()\n"
+            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n", "cjk_crop_cli")
+
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "resize", {"columns": 60, "rows": 24})
+        _, tbid = self.open_agent_pane("cjk-crop", cjk_cli)
+        self.rex("api", "call", "block.method", json.dumps({
+            "session_id": self.sid, "block_id": tbid, "method": "resize", "args": {"columns": 80, "rows": 24},
+        }), raw=True)
+        self.wait_agents(panel, lambda s: any(it["block_id"] == tbid for it in s["items"]))
+        self.agent_call(panel, "select", {"block_id": tbid})
+        self.wait(lambda: "BBBBBBBB" in self.rex("capture", "-b", panel, "--trim", raw=True))
+        rect = self.agent_call(panel, "image_frame")["msg_rect"]
+        self.assertIsNotNone(rect)
+
+        # Issue #5: terminal.size_changed is dropped by before_server_start wrapper.
+        # Resize target 80x24 -> 120x40; after >1s polling, vt_pan clamps to real (120-w, 40-h), NOT (80-w, 24-h).
+        self.rex("api", "call", "block.method", json.dumps({
+            "session_id": self.sid, "block_id": tbid, "method": "resize", "args": {"columns": 120, "rows": 40},
+        }), raw=True)
+        time.sleep(1.4)
+        panned = self.agent_call(panel, "vt_pan", {"dx": 999, "dy": 999})
+        self.assertEqual((panned["vt_pan_x"], panned["vt_pan_y"]), (120 - rect["w"], 40 - rect["h"]), panned)
+
+        # Issue #6: pan to exact sx=8, sy=0 so '测' (cols 7..8) straddles the left crop edge.
+        self.agent_call(panel, "vt_pan", {"follow": True})
+        self.rex("send-key", "-s", self.sid, "-b", panel, "shift+l", raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["vt_pan_x"] == 8)
+        cap_lines = self.rex("capture", "-b", panel, "--trim", raw=True).splitlines()
+        row0 = cap_lines[rect["y1"] - 1]
+        row1 = cap_lines[rect["y1"]]
+        self.assertTrue(row0.startswith(" 试0123456789"), f"row0 shifted: {row0!r}")
+        self.assertTrue(row1.startswith("123456789"), f"row1 mismatch: {row1!r}")
+
+        # Enter Interact with 'i', click visible '0' (viewport col 3, row 0) -> target MUST receive SGR col 12 (NOT 13).
+        self.rex("send-key", "-s", self.sid, "-b", panel, "i", raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["interact"])
+        click_x = (rect["x1"] - 1) + 3
+        click_y = rect["y1"] - 1
+        for action in ("press", "release"):
+            self.rex("api", "call", "block.event", json.dumps({
+                "session_id": self.sid, "block_id": panel,
+                "event": {"type": "mouse", "payload": {"action": action, "button": "left", "x": click_x, "y": click_y}},
+            }), raw=True)
+        self.wait(lambda: rx_log.exists() and len(rx_log.read_text().splitlines()) >= 2)
+        got = [json.loads(ln) for ln in rx_log.read_text().splitlines()]
+        self.assertEqual(got[:2], ["\x1b[<0;12;1M", "\x1b[<0;12;1m"], got)
         self.rex("block", "close", "-s", self.sid, panel, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
