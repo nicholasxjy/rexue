@@ -129,7 +129,7 @@ Diff checks Git status and the active worktree file about every half second. It 
 ![Rexue Agents live dashboard](docs/agents-board.png)
 
 - **Detection**: Matches `pi`, `agy` (`antigravity` / `antigravity-cli`), `codex`, `claude` (`claude-code`), `opencode`, and `grok` (`grok-<ver>-*`, `grok-build-cli`) via live process tree, using OSC 7501 (`program_status`) with conservative active-viewport terminal-text fallback.
-- **Live step summary**: The **Message** section displays a bounded single-line timeline of recent high-signal steps for the selected agent only (`O(1)` active-viewport polling at 0.5 s + push-captured OSC anchors, with control-sequence sanitization, chrome/spinner/diff suppression, smart path shortening, and in-memory history retained until pane close or dismiss). On compact panes such as `Layout (Dev)`, **Activity** yields rows first so **Message** stays readable.
+- **Unified Output Stream Message**: The read-only **Message** section adapts each CLI's output into a unified Typed Block Stream (`assistant_reply`, paired `tool_call` + result, `thinking`, multi-option `prompt_card`, `error_block`) rendered with terminal theme colors (automatic Dark/Light ANSI adaptation, zero hardcoded RGB) for the selected agent only (`O(1)` 0.5 s sampling + fail-closed PID-bound Claude JSONL enrichment when available, silent-stall detection, and top-pinned `Enter` / `x Dismiss` handoff cues). On compact panes such as `Layout (Dev)`, **Activity** yields rows first while the urgent blocker and handoff cue stay unclipped.
 - **Urgency & lifecycle**: Sorted `blocked > error > working > done > idle > unknown`. Unread `done` and exited `error` rows remain until jumped (`Enter`) or dismissed (`x`); switches to a compact list below 28 columns.
 
 | Key / Input | Action |
@@ -138,8 +138,9 @@ Diff checks Git status and the active worktree file about every half second. It 
 | `↑` / `↓` | Move by card row (or 1 row in compact list) |
 | `Enter` | Recheck live state, clear unread, and focus target pane |
 | Mouse | Click selects, double-click jumps, wheel moves selection |
+| `[` / `]`, `PgUp` / `PgDn` · `e` | Scroll Message output stream · toggle expanded tool details & replies (read-only) |
 | `d` / `x` / `r` | Toggle details · dismiss unread/exited error · refresh |
-| `?` / `Esc` / `q` | Help overlay · close help → details → floating **Agents (All)** · close pane |
+| `?` / `Esc` / `q` | Help overlay · close help → reset scroll/expand → details → floating **Agents (All)** · close pane |
 
 ### Layout (Dev)
 

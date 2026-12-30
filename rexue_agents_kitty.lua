@@ -15,6 +15,7 @@ local images_enabled = false
 local current_scheme = nil
 local cur_width, cur_height = nil, nil
 local last_detail_open = false
+local last_msg_expanded = false
 local needs_redraw = false
 local ESC, ST = "\27", "\27\\"
 local function apc(command)
@@ -109,6 +110,11 @@ local function open_controller(sid_for_ctrl, wid_for_ctrl)
       session_id = sid_for_ctrl, block_id = bid, method = "toggle_detail",
     })
   end
+  if last_msg_expanded then
+    rex.call("block.method", {
+      session_id = sid_for_ctrl, block_id = bid, method = "toggle_expand",
+    })
+  end
   return bid
 end
 
@@ -130,6 +136,7 @@ local function migrate_controller(new_sid)
           if snap then
             old_selected = snap.selected_id
             if type(snap.detail_open) == "boolean" then last_detail_open = snap.detail_open end
+            if type(snap.msg_expanded) == "boolean" then last_msg_expanded = snap.msg_expanded end
           end
         end
       end
@@ -344,8 +351,12 @@ local function run()
   local function theme(seq)
     local mode = seq:match("%?997;([12])n")
     if mode then
-      current_scheme = mode == "2" and "light" or "dark"
-      controller_method("set_theme", { scheme = current_scheme })
+      local next_scheme = mode == "2" and "light" or "dark"
+      if next_scheme ~= current_scheme then
+        current_scheme = next_scheme
+        controller_method("set_theme", { scheme = current_scheme })
+        needs_redraw = true
+      end
     end
   end
   theme(reply)
@@ -399,7 +410,10 @@ local function run()
         until byte:match("[@-~]") or #seq > 24
         theme(seq)
         local arrow = seq:match("^[%[O]([ABCD])$") or seq:match("^%[1;[0-9:]*([ABCD])$")
-        key = enter_sequence(seq) and "\r" or (arrow and (ESC .. "[" .. arrow))
+        local page = seq:match("^%[([56])~") or seq:match("^%[([56]);[0-9:]*~")
+        key = enter_sequence(seq) and "\r"
+          or (arrow and (ESC .. "[" .. arrow))
+          or (page and (ESC .. "[" .. page .. "~"))
       elseif seq == "_" or seq == "]" or seq == "P" then
         -- Drain APC/OSC/DCS reply body until BEL or ST (ESC \) so bytes don't leak as keys.
         local prev = ""
@@ -418,15 +432,22 @@ local function run()
       last, last_seq, last_draw_seq = nil, nil, nil
     elseif key == "\27" then
       local snap = controller_method("snapshot")
-      if snap and (snap.help_open or snap.detail_open) then
-        if not snap.help_open and snap.detail_open then last_detail_open = false end
+      if snap and (snap.help_open or snap.msg_scrolled or snap.msg_expanded or snap.detail_open) then
+        if not snap.help_open then
+          if snap.msg_scrolled or snap.msg_expanded then
+            last_msg_expanded = false
+          elseif snap.detail_open then
+            last_detail_open = false
+          end
+        end
         controller_method("write", { data = "\27" })
         notice, last, last_seq, last_draw_seq = nil, nil, nil, nil
       elseif (snap and snap.scope == "all") or (not snap and scope == "all") then
         break
       end
-    elseif key and (#key > 1 or key:match("[hjklrdx?]")) then
+    elseif key and (#key > 1 or key:match("[hjklrdxe%[%]?]")) then
       if key == "d" then last_detail_open = not last_detail_open end
+      if key == "e" then last_msg_expanded = not last_msg_expanded end
       controller_method("write", { data = key })
       notice, last, last_seq, last_draw_seq = nil, nil, nil, nil
     end
