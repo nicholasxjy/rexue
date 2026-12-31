@@ -15,6 +15,7 @@ local images_enabled = false
 local current_scheme = nil
 local cur_width, cur_height = nil, nil
 local last_detail_open = false
+local last_msg_expanded = false
 local last_message_mode = "live"
 local is_interact = false
 local needs_redraw = false
@@ -116,6 +117,11 @@ local function open_controller(sid_for_ctrl, wid_for_ctrl)
       session_id = sid_for_ctrl, block_id = bid, method = "set_message_mode", args = { mode = last_message_mode },
     })
   end
+  if last_msg_expanded then
+    rex.call("block.method", {
+      session_id = sid_for_ctrl, block_id = bid, method = "toggle_expand",
+    })
+  end
   return bid
 end
 
@@ -137,6 +143,7 @@ local function migrate_controller(new_sid)
           if snap then
             old_selected = snap.selected_id
             if type(snap.detail_open) == "boolean" then last_detail_open = snap.detail_open end
+            if type(snap.msg_expanded) == "boolean" then last_msg_expanded = snap.msg_expanded end
             if snap.message_mode == "live" or snap.message_mode == "steps" then last_message_mode = snap.message_mode end
           end
         end
@@ -372,8 +379,12 @@ local function run()
   local function theme(seq)
     local mode = seq:match("%?997;([12])n")
     if mode then
-      current_scheme = mode == "2" and "light" or "dark"
-      controller_method("set_theme", { scheme = current_scheme })
+      local next_scheme = mode == "2" and "light" or "dark"
+      if next_scheme ~= current_scheme then
+        current_scheme = next_scheme
+        controller_method("set_theme", { scheme = current_scheme })
+        needs_redraw = true
+      end
     end
   end
   theme(reply)
@@ -614,7 +625,10 @@ local function run()
           key = nil
         else
           local arrow = seq:match("^[%[O]([ABCD])$") or seq:match("^%[1;[0-9:]*([ABCD])$")
-          key = enter_sequence(seq) and "\r" or (arrow and (ESC .. "[" .. arrow))
+          local page = seq:match("^%[([56])~") or seq:match("^%[([56]);[0-9:]*~")
+          key = enter_sequence(seq) and "\r"
+            or (arrow and (ESC .. "[" .. arrow))
+            or (page and (ESC .. "[" .. page .. "~"))
         end
       elseif seq == "_" or seq == "]" or seq == "P" then
         -- Drain APC/OSC/DCS reply body until BEL or ST (ESC \) so bytes don't leak as keys.
@@ -634,8 +648,15 @@ local function run()
       last, last_seq, last_draw_seq = nil, nil, nil
     elseif key == "\27" then
       local snap = controller_method("snapshot")
-      if snap and (snap.help_open or snap.detail_open) then
-        if not snap.help_open and snap.detail_open then last_detail_open = false end
+      local reset_message = snap and snap.message_mode == "steps" and (snap.msg_scrolled or snap.msg_expanded)
+      if snap and (snap.help_open or reset_message or snap.detail_open) then
+        if not snap.help_open then
+          if reset_message then
+            last_msg_expanded = false
+          elseif snap.detail_open then
+            last_detail_open = false
+          end
+        end
         controller_method("write", { data = "\27" })
         notice, last, last_seq, last_draw_seq = nil, nil, nil, nil
       elseif (snap and snap.scope == "all") or (not snap and scope == "all") then
@@ -655,8 +676,10 @@ local function run()
         last_message_mode = next_mode
       end
       notice, last, last_seq, last_draw_seq, next_draw = nil, nil, nil, nil, 0
-    elseif key and (#key > 1 or key:match("[hjklHJKL0rdx?]")) then
+    elseif key and (#key > 1 or key:match("[hjklHJKL0rdxe%[%]?]")) then
+      -- The controller routes board keys using its current mode, which can change between frames.
       if key == "d" then last_detail_open = not last_detail_open end
+      if key == "e" and last_message_mode == "steps" then last_msg_expanded = not last_msg_expanded end
       controller_method("write", { data = key })
       notice, last, last_seq, last_draw_seq = nil, nil, nil, nil
     end

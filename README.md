@@ -129,7 +129,8 @@ Diff checks Git status and the active worktree file about every half second. It 
 ![Rexue Agents live dashboard](docs/agents-board.png)
 
 - **Detection**: Matches `pi`, `agy` (`antigravity` / `antigravity-cli`), `codex`, `claude` (`claude-code`), `opencode`, and `grok` (`grok-<ver>-*`, `grok-build-cli`) via live process tree, using OSC 7501 (`program_status`) with conservative active-viewport terminal-text fallback.
-- **Live terminal stream & step summary**: The **Message** section defaults to a cropped, read-geometry-preserving live terminal stream (`format(vt)` + adaptive polling, zero target PTY resize) with cursor/bottom follow, defensive escape stripping, 24-bit/256/ANSI color + SGR rendering (`undercurl` degrades to `underline`; `SGR 58` underline color, `OSC 8` hyperlinks, `blink`, and inline Kitty graphics are not supported by `rex.tui`), and optional Interact mode (`i` or click inside **Message**; first click only focuses, subsequent clicks translate coordinates; `Ctrl+]` or clicking outside exits). Press `m` to toggle back to the bounded **Steps** summary timeline (`rexue_agents_steps.lua`). On compact panes such as `Layout (Dev)`, **Activity** yields rows first so **Message** stays readable.
+- **Live terminal** opens by default in **Message**. It follows the selected agent's cursor or the bottom of the screen without resizing the target terminal. The view preserves ANSI, 256-color and truecolor text. Undercurl appears as an underline. Underline color, hyperlinks, blink and inline Kitty graphics are unsupported. Press `i` or click inside the live terminal to interact. The first click focuses the terminal and subsequent clicks are forwarded. Press `Ctrl+]` to return to the board.
+- **Steps** is the read-only timeline. Press `m` to switch views. Steps samples the selected pane every half second and shows replies, tool calls with results, thinking, permission prompts and errors in terminal theme colors. For local Claude sessions, it also reads JSONL when it can verify the PID, working directory and session. Prompts and stalled tasks stay visible above the scrolling history. On compact panes, **Activity** gives up rows first to keep **Message** readable.
 - **Urgency & lifecycle**: Sorted `blocked > error > working > done > idle > unknown`. Unread `done` and exited `error` rows remain until jumped (`Enter`) or dismissed (`x`); switches to a compact list below 28 columns.
 
 | Key / Input | Action |
@@ -137,13 +138,14 @@ Diff checks Git status and the active worktree file about every half second. It 
 | `←` / `→`, `h` / `l`, `j` / `k` | Select previous / next agent |
 | `↑` / `↓` | Move by card row (or 1 row in compact list) |
 | `Enter` | Recheck live state, clear unread, and focus target pane |
-| `i` / Click **Message** | Enter Interact mode (first click focuses only; next clicks forward) |
-| `Ctrl+]` / Click outside | Exit Interact mode back to the board |
-| `m` | Toggle **Message** between live terminal stream and **Steps** summary |
-| `H` / `J` / `K` / `L`, `0` | Pan/scroll live **Message** viewport · re-enable cursor/bottom follow |
-| Mouse | Click roster selects, double-click jumps, wheel selects or scrolls **Message** |
+| `m` | Switch between the live terminal and Steps |
+| `i` / Click live terminal | Enter Interact mode |
+| `Ctrl+]` / Click outside | Exit Interact mode and return to the board |
+| `H` / `J` / `K` / `L`, `PgUp` / `PgDn`, `0` | Pan or scroll the live terminal, or resume following with `0` |
+| `[` / `]`, `PgUp` / `PgDn`, `e` | Scroll Steps by line or page, or expand and collapse tool details and replies with `e` |
+| Mouse | Click a card to select, double-click to jump, or use the wheel to move selection or scroll the live terminal |
 | `d` / `x` / `r` | Toggle details · dismiss unread/exited error · refresh |
-| `?` / `Esc` / `q` | Help overlay · close help → details → floating **Agents (All)** · close pane |
+| `?` / `Esc` / `q` | Toggle help · close help → reset Steps scroll and expansion → close details → close floating **Agents (All)** · close pane |
 
 ### Layout (Dev)
 

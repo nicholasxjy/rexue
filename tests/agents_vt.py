@@ -82,6 +82,8 @@ class AgentsVT(RexueBase):
             assert(not joined:find("\239\191\189", 1, true), "unexpected U+FFFD")
             assert(f.stats.stripped_osc >= 4, f.stats.stripped_osc)
             assert(f.stats.stripped_csi >= 5, f.stats.stripped_csi)
+            local decoded = vt.parse("A\239\191\189中文B")
+            assert(decoded.lines[1][1].text == "A 中文B")
         """)
 
     def test_compute_viewport_follow_pan_and_clamp(self):

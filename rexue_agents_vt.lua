@@ -243,6 +243,9 @@ end
 local function safe_text(s)
   if s == "" then return "" end
   local out = s:gsub("[%z\1-\8\11-\31\127]", "")
+  -- Rex may have decoded an incomplete sequence into a one-cell replacement.
+  -- Keep subsequent text and the cursor in their original columns.
+  out = out:gsub("\239\191\189", " ")
   if out == "" or utf8.len(out) then return out end
   local parts = {}
   local pos, len = 1, #out
@@ -255,7 +258,6 @@ local function safe_text(s)
     end
     local seg = out:sub(pos, pos + slen - 1)
     if #seg == slen and utf8.len(seg) then
-      -- Replace any literal U+FFFD codepoint? Keep real valid UTF-8, skip corrupt bytes.
       parts[#parts + 1] = seg
       pos = pos + slen
     else

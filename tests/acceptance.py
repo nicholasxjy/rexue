@@ -235,6 +235,13 @@ class Rexue(RexueBase):
                 f'end\n'
             )
             agents_copy.write_text(wrapper + orig_src)
+        elif self._testMethodName == "test_agents_message_redesign_tiers_themes_stall_and_handoffs":
+            steps_copy = self.home / "rexue_agents_steps.lua"
+            src = steps_copy.read_text()
+            src = src.replace("M.QUIET_SEC = 15", "M.QUIET_SEC = 1", 1)
+            src = src.replace("M.STALL_FROZEN_SEC = 30", "M.STALL_FROZEN_SEC = 2", 1)
+            src = src.replace("M.SILENT_BUCKET_SEC = 15", "M.SILENT_BUCKET_SEC = 1", 1)
+            steps_copy.write_text(src)
         elif self._testMethodName == "test_agents_live_vt_size_refresh_without_event_and_cjk_left_crop":
             agents_copy = self.home / "rexue_agents.lua"
             orig_src = agents_copy.read_text()
@@ -1805,7 +1812,8 @@ end
         self.wait(lambda: self.agent_call(abid, "snapshot")["detail_open"] is True)
         self.rex("send-key", "-s", self.sid, "-b", abid, "escape", raw=True)
         self.wait(lambda: self.agent_call(abid, "snapshot")["detail_open"] is False)
-        self.rex("send-key", "-s", self.sid, "-b", abid, "escape", raw=True)
+        # The press closes the floating board before a release can reach it.
+        self.rex("block", "send-key", "-s", self.sid, "-b", abid, "--action", "press", "escape", raw=True)
         self.wait(lambda: all(b["block_id"] != abid for b in self.agents_session_blocks()))
         self.assertTrue(b1)
         self.assertEqual(self.server_warn_errors(), [])
@@ -1998,6 +2006,17 @@ end
         self.assertGreaterEqual(i_count, 6, sample)
         self.assertEqual(f_count, 0, sample)
 
+        # Live OSC 997 Dark/Light theme switches while idle must trigger a VT redraw.
+        self.rex("api", "call", "block.method", json.dumps({
+            "session_id": self.sid, "block_id": spbid, "method": "write", "args": {"data": "\x1b[?997;2n"},
+        }), raw=True)
+        self.wait(lambda: counts_file.read_text().count("f") >= 1)
+        after_light = counts_file.read_text().count("f")
+        self.rex("api", "call", "block.method", json.dumps({
+            "session_id": self.sid, "block_id": spbid, "method": "write", "args": {"data": "\x1b[?997;1n"},
+        }), raw=True)
+        self.wait(lambda: counts_file.read_text().count("f") > after_light)
+
         self.rex("send-key", "-s", self.sid, "-b", spbid, "q", raw=True)
         self.wait(lambda: not self.agents_controllers())
         self.assertEqual(self.server_warn_errors(), [])
@@ -2142,7 +2161,7 @@ end
                               next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == agy_bid)))
         cap_wide = self.rex("capture", "-b", panel, "--trim", raw=True)
         self.assertIn("Message", cap_wide)
-        self.assertIn("Reading", cap_wide)
+        self.assertIn("Read /Users/example/", cap_wide)
         self.assertIn("Error: assertion failed", cap_wide)
         self.assertNotIn("EVIL_OSC", cap_wide)
         self.assertNotIn("_Ga=T", cap_wide)
@@ -2320,20 +2339,21 @@ end
             self.assertEqual(e_item["state"], "unknown", e_item)
             self.assertEqual(e_item["steps"], ["Reading plan.py"], e_item["steps"])
             e_msg = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
-            self.assertIn("Reading plan.py", e_msg)
+            self.assertIn("Read plan.py", e_msg)
             self.assertNotIn(draft, e_msg)
         self.agent_call(panel, "select", {"block_id": eok_bid})
         eok_msg = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
         self.assertIn("Do you want to allow this? [y/n]", eok_msg)
 
-        # Verify Item B on 34x18 narrow/short panel: blocked permission text stays visible.
+        # Verify Item B on 34x18 narrow/short panel: blocked permission text + Enter handoff stay visible.
         self.agent_call(panel, "select", {"block_id": bn_bid})
-        self.wait(lambda: any("Reading file5.py" in st for st in
+        self.wait(lambda: any("file5.py" in st for st in
                               next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == bn_bid)))
         self.agent_call(panel, "resize", {"columns": 34, "rows": 18})
         cap_bn = self.rex("capture", "-b", panel, "--trim", raw=True)
         bn_msg = cap_bn.split("Message", 1)[1]
         self.assertIn("Allow write to README?", bn_msg, cap_bn)
+        self.assertIn("Enter", bn_msg, cap_bn)
         self.agent_call(panel, "resize", {"columns": 80, "rows": 28})
         self.agent_call(panel, "select", {"block_id": agy_bid})
         self.wait(lambda: any("final_tail_step.lua" in st for st in
@@ -2344,14 +2364,18 @@ end
         self.assertIn("final_tail_step.lua", cap_agy)
 
         self.agent_call(panel, "select", {"block_id": pi_bid})
-        self.wait(lambda: any("read e.lua" in st for st in
-                              next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == pi_bid)))
+        self.wait(lambda: (
+            lambda it: any("e.lua" in st for st in it["steps"]) and it["digest"]["current"]["action"] != "Initial task"
+        )(next(it for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == pi_bid)))
+        # Flush the settled frame before opening the 2.2s steady-spinner live_redraws==0 window.
+        self.agent_call(panel, "refresh")
         s0 = self.agent_call(panel, "snapshot")["stats"]
         time.sleep(2.2)
         snap_pi = self.agent_call(panel, "snapshot")
         pi_item = next(it for it in snap_pi["items"] if it["block_id"] == pi_bid)
-        self.assertLessEqual(len(pi_item["steps"]), 6, pi_item["steps"])
-        self.assertEqual(pi_item["steps"][-1], "read e.lua", pi_item["steps"])
+        # global_fold consolidates the 5 reads into a single rolling read milestone.
+        self.assertLessEqual(len(pi_item["steps"]), 2, pi_item["steps"])
+        self.assertIn("e.lua", pi_item["steps"][-1], pi_item["steps"])
         self.assertEqual(snap_pi["stats"]["live_redraws"] - s0["live_redraws"], 0)
         cap_pi = self.rex("capture", "-b", panel, "--trim", raw=True)
         msg_lines = cap_pi.split("Message", 1)[1].splitlines()
@@ -2406,17 +2430,17 @@ end
         self.assertEqual(sum(1 for st in sub_item["steps"] if "工作区已干净" in st), 1, sub_item["steps"])
         self.wait(lambda: (
             lambda msg: any("✕" in ln and "Skill commit" in ln for ln in msg)
-            and any("✓" in ln and "Ran 2 commands" in ln for ln in msg)
+            and any("✓" in ln and "Bash 2 commands" in ln for ln in msg)
         )(self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1].splitlines()))
 
         # Item 5: generic L1 status deduplicates only against an exact full-title match (never substring).
         l1_cases = (
-            ("error", "AI", "Failed", "AI: Failed", True),
-            ("working", "IT", "Waiting", "IT: Waiting", True),
-            ("working", "Running", "Running", "Running", False),
-            ("working", "AI", "Building auth", "Building auth", False),
+            ("error", "AI", "Failed", "AI: Failed", "step"),
+            ("working", "IT", "Waiting", "IT: Waiting", "action"),
+            ("working", "Running", "Running", "Running", "none"),
+            ("working", "AI", "Building auth", "Building auth", "action"),
         )
-        for idx, (st_name, title, msg_raw, expected, check_step) in enumerate(l1_cases):
+        for idx, (st_name, title, msg_raw, expected, check_mode) in enumerate(l1_cases):
             tb = base64.b64encode(title.encode()).decode()
             mb = base64.b64encode(msg_raw.encode()).decode()
             cli = self.make_fake_cli("pi",
@@ -2425,10 +2449,848 @@ end
                 "sys.stdout.flush()\n"
                 "time.sleep(60)\n", f"l1_fmt_{idx}")
             _, bid = self.open_agent_pane(f"l1-fmt-{idx}", cli)
-            self.wait_agents(panel, lambda s, b=bid, exp=expected, cs=check_step: any(
-                it["block_id"] == b and it["msg"] == exp and (not cs or exp in it["steps"])
+            self.wait_agents(panel, lambda s, b=bid, exp=expected, mode=check_mode: any(
+                it["block_id"] == b and it["msg"] == exp
+                and (mode != "step" or exp in it["steps"])
+                and (mode != "action" or it["digest"]["current"]["action"] == exp)
                 for it in s["items"]
             ))
+
+        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_message_redesign_tiers_themes_stall_and_handoffs(self):
+        # 1. Blocked (permission) + 2. Working with OSC 9;4 progress + 3. Done (unread -> dismissed)
+        # 4. Idle (default & L1 msg) + 5. Unknown (L3-only) + 6. Closed exited error + 7. Silent stall -> live recovery.
+        stall_go = self.home / "stall_resume"
+        wrk_bump = self.home / "wrk_bump"
+        subproc_go = self.home / "subproc_exit"
+        blk_cli = self.make_fake_cli("claude",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('\\x1b]7501;state=blocked:kind=permission:app=claude-code:msg=QWxsb3cgQmFzaDogZ2l0IHB1c2g/\\x1b\\\\')\n"
+            "sys.stdout.write('⏺ Edited rexue_agents.lua\\r\\n')\n"
+            "sys.stdout.write('⏺ Bash(pytest tests/acceptance.py)\\r\\n')\n"
+            "sys.stdout.write('  ⎿  18 passed, 0 failed\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "m_blk")
+        wrk_cli = self.make_fake_cli("agy",
+            "import os, signal, subprocess, sys, time\n"
+            f"bump = {str(wrk_bump)!r}\n"
+            f"sub_go = {str(subproc_go)!r}\n"
+            "signal.signal(signal.SIGTTOU, signal.SIG_IGN)\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=antigravity:progress=45\\x1b\\\\')\n"
+            "sys.stdout.write('▸ Running tests/acceptance.py\\r\\n')\n"
+            "sys.stdout.write('已修复窄屏截断问题并补充了 CJK 宽度测试\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "child = subprocess.Popen(['sleep', '60'], preexec_fn=os.setpgrp)\n"
+            "try:\n"
+            "    os.tcsetpgrp(0, child.pid)\n"
+            "except OSError:\n"
+            "    pass\n"
+            "while not os.path.exists(bump): time.sleep(0.02)\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=antigravity:progress=75:msg=U2Vjb25kIHBoYXNl\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "while not os.path.exists(sub_go): time.sleep(0.02)\n"
+            "child.terminate()\n"
+            "child.wait()\n"
+            "try:\n"
+            "    os.tcsetpgrp(0, os.getpgrp())\n"
+            "except OSError:\n"
+            "    pass\n"
+            "time.sleep(60)\n", "m_wrk")
+        done_cli = self.make_fake_cli("pi",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=done:app=pi:msg=QWxsIDE0IHRlc3RzIE9L\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "m_done")
+        idle_empty_cli = self.make_fake_cli("opencode",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=idle:app=opencode\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "m_idle0")
+        idle_msg_cli = self.make_fake_cli("grok",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=idle:app=grok:msg=QXdhaXRpbmcgaW5wdXQ=\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "m_idle1")
+        unk_cli = self.make_fake_cli("codex",
+            "import sys, time\n"
+            "sys.stdout.write('• Edited notes.md\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "m_unk")
+        err_cli = self.make_fake_cli("codex",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=error:app=codex:msg=RmF0YWwgYnVpbGQgZmFpbHVyZQ==\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "m_err")
+        stall_cli = self.make_fake_cli("claude",
+            "import os, sys, time\n"
+            f"go = {str(stall_go)!r}\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=claude-code\\x1b\\\\')\n"
+            "sys.stdout.write('⏺ Running cargo test --workspace\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "while not os.path.exists(go): time.sleep(0.05)\n"
+            "sys.stdout.write('⏺ Edited src/theme.rs\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "m_stall")
+
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "set_message_mode", {"mode": "steps"})
+        self.agent_call(panel, "resize", {"columns": 80, "rows": 24})
+        _, blk_bid = self.open_agent_pane("m-blk", blk_cli)
+        _, wrk_bid = self.open_agent_pane("m-wrk", wrk_cli)
+        _, done_bid = self.open_agent_pane("m-done", done_cli)
+        _, idle0_bid = self.open_agent_pane("m-idle0", idle_empty_cli)
+        _, idle1_bid = self.open_agent_pane("m-idle1", idle_msg_cli)
+        _, unk_bid = self.open_agent_pane("m-unk", unk_cli)
+        err_wid, err_bid = self.open_agent_pane("m-err", err_cli)
+        _, stall_bid = self.open_agent_pane("m-stall", stall_cli)
+
+        self.wait_agents(panel, lambda s: len(s["items"]) == 8 and all(
+            any(it["block_id"] == b and it["state"] == st for it in s["items"])
+            for b, st in (
+                (blk_bid, "blocked"), (wrk_bid, "working"), (done_bid, "done"),
+                (idle0_bid, "idle"), (idle1_bid, "idle"), (unk_bid, "unknown"),
+                (err_bid, "error"), (stall_bid, "working"),
+            )
+        ))
+
+        def message_vt_region(scheme):
+            self.agent_call(panel, "set_theme", {"scheme": scheme})
+            self.agent_call(panel, "refresh")
+            vt = self.agent_call(panel, "format", {"format": "vt"})["content"]
+            lines = vt.splitlines()
+            msg_idx = next(i for i, ln in enumerate(lines) if "Message" in re.sub(r"\x1b\[[0-9;]*m", "", ln))
+            # Include the divider row directly above "Message", exclude the bottom footer bar row.
+            return "\n".join(lines[max(0, msg_idx - 1):-1])
+
+        hex_re = re.compile(r"\x1b\[[0-9;]*(?:38|48);2;")
+        dark_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;(?:9|10|11|12|13|14)m")
+        light_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;[1-6]m")
+
+        # Responsive tiers + zero hardcoded RGB in Message across Dark & Light.
+        self.agent_call(panel, "select", {"block_id": blk_bid})
+        self.wait(lambda: any("18 passed" in st for st in
+                              next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == blk_bid)))
+        for cols, rows in ((34, 18), (50, 18), (80, 24), (120, 36)):
+            self.agent_call(panel, "resize", {"columns": cols, "rows": rows})
+            cap = self.rex("capture", "-b", panel, "--trim", raw=True)
+            msg = cap.split("Message", 1)[1]
+            self.assertIn("Allow Bash: git push?", msg, f"{cols}x{rows}:\n{cap}")
+            self.assertIn("Enter", msg, f"{cols}x{rows}:\n{cap}")
+            self.assertNotIn("Type a message", msg)
+
+        # Detail toggle `d` at 50x18 keeps BOTH sticky Hero and block_id visible.
+        self.agent_call(panel, "resize", {"columns": 50, "rows": 18})
+        self.agent_call(panel, "toggle_detail")
+        cap_det = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+        self.assertIn("Allow Bash: git push?", cap_det)
+        self.assertIn(blk_bid, cap_det)
+        self.agent_call(panel, "toggle_detail")
+
+        # Zero hardcoded RGB inside Message across states in both Dark and Light themes.
+        self.agent_call(panel, "resize", {"columns": 80, "rows": 24})
+        for bid in (blk_bid, wrk_bid, done_bid, err_bid):
+            self.agent_call(panel, "select", {"block_id": bid})
+            vt_d = message_vt_region("dark")
+            vt_l = message_vt_region("light")
+            self.assertIsNone(hex_re.search(vt_d), f"RGB leaked in dark Message for {bid}: {vt_d!r}")
+            self.assertIsNone(hex_re.search(vt_l), f"RGB leaked in light Message for {bid}: {vt_l!r}")
+            self.assertIsNotNone(dark_ansi_re.search(vt_d), f"missing dark ANSI 9-14 for {bid}: {vt_d!r}")
+            self.assertIsNotNone(light_ansi_re.search(vt_l), f"missing light ANSI 1-6 for {bid}: {vt_l!r}")
+            self.assertNotEqual(vt_d, vt_l)
+
+        # Working with OSC 7501 progress renders meter & %, without polluting milestones.
+        self.agent_call(panel, "select", {"block_id": wrk_bid})
+        self.wait(lambda: (
+            lambda it: it["digest"]["current"].get("progress") is not None and any("tests/acceptance.py" in m["text"] for m in it["digest"]["milestones"])
+        )(next(it for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == wrk_bid)))
+        wrk_snap = next(it for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == wrk_bid)
+        self.assertEqual(wrk_snap["digest"]["current"]["progress"]["pct"], 45)
+        self.assertEqual(wrk_snap.get("subproc"), "sleep")
+        self.assertFalse(any("Progress 45%" in m["text"] for m in wrk_snap["digest"]["milestones"]))
+        cap_wrk = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+        self.assertIn("45%", cap_wrk)
+        self.assertIn("━", cap_wrk)
+
+        # Regression #1: mid-turn OSC 7501 working update (bare invalidation event) must NOT wipe milestones.
+        wrk_bump.write_text("go")
+        self.wait(lambda: next(it["digest"]["current"].get("progress", {}).get("pct") for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == wrk_bid) == 75)
+        wrk_snap2 = next(it for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == wrk_bid)
+        self.assertTrue(any("tests/acceptance.py" in m["text"] for m in wrk_snap2["digest"]["milestones"]), wrk_snap2["digest"]["milestones"])
+
+        # Regression #3: child subprocess detail clears once child exits.
+        subproc_go.write_text("go")
+        self.wait(lambda: next(it.get("subproc") for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == wrk_bid) is None)
+        wrk_snap3 = next(it for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == wrk_bid)
+        self.assertIsNone(wrk_snap3["digest"]["current"].get("detail"))
+
+        # Done unread -> review cue; after dismiss -> calm without unread cue.
+        self.agent_call(panel, "select", {"block_id": done_bid})
+        cap_done_u = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+        self.assertIn("DONE · unread", cap_done_u)
+        self.assertIn("Enter ↵ review", cap_done_u)
+        self.assertTrue(self.agent_call(panel, "dismiss", {"block_id": done_bid})["ok"])
+        cap_done_r = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+        self.assertNotIn("unread", cap_done_r)
+        self.assertNotIn("Enter ↵ review", cap_done_r)
+
+        # Idle (empty & L1 msg) and Unknown edge states.
+        self.agent_call(panel, "select", {"block_id": idle0_bid})
+        cap_idle0 = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+        self.assertIn("○ IDLE", cap_idle0)
+        self.assertIn("Ready — waiting for prompt", cap_idle0)
+        self.assertNotIn("Completed · 0", cap_idle0)
+
+        self.agent_call(panel, "select", {"block_id": idle1_bid})
+        cap_idle1 = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+        self.assertIn("○ IDLE", cap_idle1)
+        self.assertIn("Awaiting input", cap_idle1)
+
+        self.agent_call(panel, "select", {"block_id": unk_bid})
+        self.wait(lambda: any("notes.md" in st for st in
+                              next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == unk_bid)))
+        cap_unk = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+        self.assertIn("? UNKNOWN", cap_unk)
+        self.assertIn("notes.md", cap_unk)
+
+        # Closed-pane retained exited error shows `x Dismiss` instead of `↵ Enter`.
+        self.rex("window", "close", "-s", self.sid, err_wid, raw=True)
+        self.wait_agents(panel, lambda s: any(
+            it["block_id"] == err_bid and it["exited"] and not it["pane_alive"] for it in s["items"]
+        ))
+        self.agent_call(panel, "select", {"block_id": err_bid})
+        err_item = next(it for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == err_bid)
+        self.assertEqual(err_item["digest"]["attention"]["handoff"], "dismiss")
+        cap_err = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+        self.assertIn("x Dismiss", cap_err)
+        self.assertNotIn("↵ Enter", cap_err)
+
+        # Real silent-stall detection on live timer (fast 1s quiet / 2s stall in this test) + 0s recovery.
+        self.agent_call(panel, "select", {"block_id": stall_bid})
+        self.wait(lambda: next(it["digest"]["freshness"]["status"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == stall_bid) == "stalled", timeout=8)
+        cap_stall = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+        self.assertIn("STALLED ·", cap_stall)
+        self.assertIn("No output for", cap_stall)
+        self.assertIn("Enter", cap_stall)
+        stall_go.write_text("go")
+        self.wait(lambda: next(it["digest"]["freshness"]["status"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == stall_bid) == "live", timeout=6)
+
+        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_cross_cli_structural_equivalence_and_zero_cli_branches(self):
+        # 1. Static guard: render_message in rexue_agents.lua must contain ZERO per-CLI name branches.
+        agents_src = (ROOT / "rexue_agents.lua").read_text()
+        m = re.search(r"local function render_message\(.*?\nend\n\nlocal function render_help\(", agents_src, re.S)
+        self.assertIsNotNone(m, "render_message function not found")
+        rm_body = m.group(0)
+        for cli_name in ("claude", "codex", "agy", "pi", "opencode", "grok"):
+            self.assertIsNone(re.search(rf'["\']{cli_name}["\']', rm_body), f"per-CLI branch {cli_name!r} found in render_message")
+
+        # 2. All 6 CLIs emit the SAME canonical trajectory in their own native terminal formats.
+        # Masking header agent/tab/source + HH:MM timestamps must produce 100% identical Message skeletons!
+        q_b64 = base64.b64encode(b"Allow Bash: git push origin main?").decode()
+        native_frames = {
+            "claude": (
+                "╭─ Claude Code v2.1 ────────────────────────╮\r\n"
+                "│ ~/projects/app                            │\r\n"
+                "╰───────────────────────────────────────────╯\r\n"
+                "⏺ Bash(pytest tests/acceptance.py)\r\n"
+                "  ⎿  18 passed, 0 failed\r\n"
+                "All tests are green. 已验证所有变更。\r\n"
+                "Allow Bash: git push origin main?\r\n"
+                "1. Allow once\r\n2. Allow session\r\n3. Deny\r\n"
+                "────────────────────────────────────────────\r\n> \r\n"
+                "? for shortcuts · shift+tab · ctrl+c\r\n"
+            ),
+            "codex": (
+                "• Ran pytest tests/acceptance.py\r\n"
+                "  └ 18 passed, 0 failed\r\n"
+                "All tests are green. 已验证所有变更。\r\n"
+                "Allow Bash: git push origin main?\r\n"
+                "1. Allow once\r\n2. Allow session\r\n3. Deny\r\n"
+                "› Ask Codex to do anything\r\n"
+                "tab to queue · 100% context left\r\n"
+            ),
+            "agy": (
+                "▸ Running command: pytest tests/acceptance.py\r\n"
+                "  18 passed, 0 failed\r\n"
+                "All tests are green. 已验证所有变更。\r\n"
+                "Allow Bash: git push origin main?\r\n"
+                "1. Allow once\r\n2. Allow session\r\n3. Deny\r\n"
+                "────────────────────────────────────────────\r\n"
+                "> \r\n"
+                "──── ctx 29% ────\r\n"
+                "● Swarm(3 working)\r\n"
+                "● Agent(verifier)\r\n"
+                "󰉋 ~/projects/app | main | ● working\r\n"
+            ),
+            "pi": (
+                "  ▎ run tests\r\n"
+                "  ┃ ✓ bash\r\n"
+                "  ┃ $ pytest tests/acceptance.py\r\n"
+                "  ┃ 18 passed, 0 failed\r\n"
+                "  All tests are green. 已验证所有变更。\r\n"
+                "  Allow Bash: git push origin main?\r\n"
+                "  1. Allow once\r\n  2. Allow session\r\n  3. Deny\r\n"
+                "────────────────────────────────────────────\r\n  ❯\r\n"
+                "  GPT-6.3 Astra · ChatGPT | In:0 | Out:0\r\n"
+            ),
+            "opencode": (
+                "┃ Bash pytest tests/acceptance.py\r\n"
+                "  18 passed, 0 failed\r\n"
+                "All tests are green. 已验证所有变更。\r\n"
+                "Allow Bash: git push origin main?\r\n"
+                "1. Allow once\r\n2. Allow session\r\n3. Deny\r\n"
+                "┃ Ask anything…\r\n"
+                "⊙ 3 MCP /mcps\r\n"
+            ),
+            "grok": (
+                "$ pytest tests/acceptance.py\r\n"
+                "18 passed, 0 failed\r\n"
+                "All tests are green. 已验证所有变更。\r\n"
+                "Allow Bash: git push origin main?\r\n"
+                "1. Allow once\r\n2. Allow session\r\n3. Deny\r\n"
+                "grok-1.0.116 · build auto · ctrl+c\r\n"
+            ),
+        }
+
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "set_message_mode", {"mode": "steps"})
+        bids = {}
+        for cli_name, frame in native_frames.items():
+            script = self.make_fake_cli(
+                cli_name,
+                "import sys, time\n"
+                "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+                f"sys.stdout.write('\\x1b]7501;state=blocked:kind=permission:app={cli_name}:msg={q_b64}\\x1b\\\\')\n"
+                f"sys.stdout.write({frame!r})\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(60)\n",
+                f"eq_{cli_name}",
+            )
+            _, bids[cli_name] = self.open_agent_pane(f"eq-{cli_name}", script)
+
+        self.wait_agents(panel, lambda s: len(s["items"]) == 6 and all(it["source"] == "L1" for it in s["items"]))
+
+        def masked_message_body(cli_name, cols, rows):
+            self.agent_call(panel, "resize", {"columns": cols, "rows": rows})
+            self.agent_call(panel, "select", {"block_id": bids[cli_name]})
+            self.wait(lambda: any(
+                b.get("type") == "assistant_reply" and "已验证所有变更" in b.get("text", "")
+                for b in next(it["digest"]["blocks"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == bids[cli_name])
+            ))
+            cap = self.rex("capture", "-b", panel, "--trim", raw=True)
+            lines = cap.split("Message", 1)[1].splitlines()[1:-1]  # strip header (has #N <cli>) and footer
+            # Mask HH:MM timestamps & right-aligned age (incl. variable padding between "just now" and "1s ago")
+            cleaned = [re.sub(r"\b\d{2}:\d{2}\b", "HH:MM", re.sub(r"\s+(?:just now|\d+[smhd] ago)\s*$", " AGE", ln)).rstrip() for ln in lines]
+            return "\n".join(cleaned)
+
+        for cols, rows in ((50, 18), (80, 24), (120, 36)):
+            rendered = {cli: masked_message_body(cli, cols, rows) for cli in native_frames}
+            ref = rendered["claude"]
+            self.assertIn("Allow Bash: git push origin main?", ref)
+            self.assertIn("Enter", ref)
+            self.assertNotIn("Swarm", ref)
+            for cli, body in rendered.items():
+                self.assertEqual(body, ref, f"Cross-CLI mismatch for {cli} @ {cols}x{rows}:\n--- {cli} ---\n{body}\n--- claude ---\n{ref}")
+
+        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_same_cwd_two_pane_isolation_and_read_only_scroll_expand(self):
+        # 1. Same-CWD 2-pane isolation: 2 claude panes in self.main; only pane A has PID+CWD session file.
+        def enc_cwd(p):
+            return re.sub(r"[^A-Za-z0-9]", "-", str(p))
+
+        cli_a = self.make_fake_cli("claude",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=claude-code\\x1b\\\\')\n"
+            "sys.stdout.write('⏺ Reading a1.lua\\r\\n⏺ Reading a2.lua\\r\\n⏺ Reading a3.lua\\r\\n')\n"
+            "sys.stdout.write('⏺ Editing step1.lua\\r\\n⏺ Editing step2.lua\\r\\n⏺ Editing step3.lua\\r\\n')\n"
+            "sys.stdout.write('⏺ Editing alpha.lua\\r\\n')\n"
+            "sys.stdout.write('⏺ Bash(pytest tests/alpha.py)\\r\\n  ⎿  6 passed\\r\\n')\n"
+            "sys.stdout.write('Alpha pane finished checking all files. 已完成第一部分验证。\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "iso_a")
+        cli_b = self.make_fake_cli("claude",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=claude-code\\x1b\\\\')\n"
+            "sys.stdout.write('⏺ Editing beta.lua\\r\\n')\n"
+            "sys.stdout.write('Beta pane working independently. 独立任务运行中。\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "iso_b")
+
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "set_message_mode", {"mode": "steps"})
+        self.agent_call(panel, "resize", {"columns": 80, "rows": 24})
+        _, bid_a = self.open_agent_pane("iso-a", cli_a, cwd=self.main)
+        _, bid_b = self.open_agent_pane("iso-b", cli_b, cwd=self.main)
+        snap = self.wait_agents(panel, lambda s: len(s["items"]) == 2 and all(it["source"] == "L1" for it in s["items"]))
+        pid_a = next(it["pid"] for it in snap["items"] if it["block_id"] == bid_a)
+
+        # Create PID-bound JSONL store ONLY for pane A, plus a decoy JSONL in the same project dir.
+        proj_dir = self.home / ".claude" / "projects" / enc_cwd(self.main)
+        sess_dir = self.home / ".claude" / "sessions"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        sess_dir.mkdir(parents=True, exist_ok=True)
+        (sess_dir / f"{pid_a}.json").write_text(json.dumps({
+            "pid": pid_a, "sessionId": "sess-alpha-1", "cwd": str(self.main),
+        }))
+        (proj_dir / "sess-alpha-1.jsonl").write_text(
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Edit", "input": {"file_path": "from_jsonl_alpha.lua"}}]}} ) + "\n"
+        )
+        (proj_dir / "decoy-sess.jsonl").write_text(
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t9", "name": "Edit", "input": {"file_path": "DECOY_LEAK.lua"}}]}} ) + "\n"
+        )
+
+        # Select A -> binds hybrid_jsonl, sees from_jsonl_alpha.lua + alpha.lua, zero beta/DECOY.
+        self.agent_call(panel, "select", {"block_id": bid_a})
+        self.wait(lambda: next(it["digest"]["meta"]["stream_source"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == bid_a) == "hybrid_jsonl")
+        snap_a = next(it for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == bid_a)
+        a_blob = json.dumps(snap_a["digest"]["blocks"])
+        self.assertIn("from_jsonl_alpha.lua", a_blob)
+        self.assertIn("alpha.lua", a_blob)
+        self.assertNotIn("beta.lua", a_blob)
+        self.assertNotIn("DECOY_LEAK.lua", a_blob)
+
+        # Select B (no PID session file) -> strict fail-closed to TUI, zero alpha/DECOY leakage.
+        self.agent_call(panel, "select", {"block_id": bid_b})
+        self.wait(lambda: any("beta.lua" in json.dumps(b) for b in next(it["digest"]["blocks"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == bid_b)))
+        snap_b = next(it for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == bid_b)
+        self.assertEqual(snap_b["digest"]["meta"]["stream_source"], "tui")
+        b_blob = json.dumps(snap_b["digest"]["blocks"])
+        self.assertIn("beta.lua", b_blob)
+        self.assertNotIn("from_jsonl_alpha.lua", b_blob)
+        self.assertNotIn("DECOY_LEAK.lua", b_blob)
+        self.assertNotIn("alpha.lua", b_blob)
+
+        # 2. Read-only scroll (`[`, `]`, PgUp, PgDn), expand (`e`), and Esc cascade in text mode.
+        self.agent_call(panel, "select", {"block_id": bid_a})
+        self.agent_call(panel, "resize", {"columns": 76, "rows": 13})
+        self.wait(lambda: (
+            self.rex("capture", "-b", panel, "--trim", raw=True),
+            self.agent_call(panel, "snapshot")["msg_max_scroll"] > 0,
+        )[1])
+        self.rex("send-key", "-b", panel, "e", raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["msg_expanded"] is True)
+        cap_exp = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+        self.assertIn("DETAIL", cap_exp)
+
+        self.rex("send-key", "-b", panel, "[", raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["msg_scrolled"] is True)
+        cap_scr = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+        self.assertIn("SCROLL", cap_scr)
+        self.rex("send-key", "-b", panel, "]", raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["msg_scrolled"] is False)
+        self.rex("send-key", "-b", panel, "[", raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["msg_scrolled"] is True)
+
+        # Esc resets scroll + expand first (without closing detail or panel).
+        self.rex("send-key", "-b", panel, "Escape", raw=True)
+        self.wait(lambda: (lambda s: not s["msg_scrolled"] and not s["msg_expanded"])(self.agent_call(panel, "snapshot")))
+
+        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+
+        # 3. Kitty terminal floating Agents (All) forwards `e`, `[`, `]`, PgUp/PgDn and Esc cascade!
+        self.install_test_bees()
+        kpanel = self.invoke(action="agents_all", bid=self.bid)["created"]
+        kpbid = kpanel["block_id"]
+        self.wait(lambda: len(self.agents_controllers()) == 1)
+        ctrl = self.agents_controllers()[0]
+        self.agent_call(ctrl, "set_message_mode", {"mode": "steps"})
+        self.wait(lambda: len(self.agent_call(ctrl, "snapshot")["items"]) == 2)
+        self.agent_call(ctrl, "select", {"block_id": bid_a})
+        self.rex("api", "call", "block.method", json.dumps({
+            "session_id": self.sid, "block_id": kpbid, "method": "resize", "args": {"columns": 76, "rows": 13},
+        }), raw=True)
+        self.wait(lambda: self.agent_call(ctrl, "snapshot")["height"] == 13)
+        self.rex("send-key", "-s", self.sid, "-b", kpbid, "e", raw=True)
+        self.wait(lambda: (lambda s: s["msg_expanded"] is True and s["msg_max_scroll"] > 0)(self.agent_call(ctrl, "snapshot")))
+        self.rex("api", "call", "block.method", json.dumps({
+            "session_id": self.sid, "block_id": kpbid, "method": "write", "args": {"data": "\x1b[5~"},
+        }), raw=True)
+        self.wait(lambda: self.agent_call(ctrl, "snapshot")["msg_scrolled"] is True)
+        # First Esc in Kitty floating Agents (All) resets scroll/expand and MUST keep float open!
+        self.rex("send-key", "-s", self.sid, "-b", kpbid, "Escape", raw=True)
+        self.wait(lambda: (lambda s: not s["msg_scrolled"] and not s["msg_expanded"])(self.agent_call(ctrl, "snapshot")))
+        self.assertEqual(len(self.agents_controllers()), 1)
+        # Second Esc closes floating Agents (All) cleanly.
+        self.rex("send-key", "-s", self.sid, "-b", kpbid, "Escape", raw=True)
+        self.wait(lambda: not self.agents_controllers())
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_message_progress_follows_the_active_tool(self):
+        cli = self.make_fake_cli("pi",
+            "import sys\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=pi:progress=45\\x1b\\\\')\n"
+            "print('  │ ● Bash make setup\\n  │ ● Bash make test', flush=True)\n"
+            "sys.stdin.readline()\n")
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "set_message_mode", {"mode": "steps"})
+        self.agent_call(panel, "resize", {"columns": 80, "rows": 30})
+        _, bid = self.open_agent_pane("parallel", cli)
+        self.wait_agents(panel, lambda s: any(it["block_id"] == bid for it in s["items"]))
+        self.agent_call(panel, "select", {"block_id": bid})
+
+        def message():
+            return self.rex("capture", "-b", panel, "--trim", raw=True).partition("Message")[2]
+
+        self.wait(lambda: "make test" in message() and "45%" in message())
+        rows = message().splitlines()
+        setup = next(i for i, row in enumerate(rows) if "make setup" in row)
+        test = next(i for i, row in enumerate(rows) if "make test" in row)
+        self.assertEqual(test, setup + 1, rows)
+        self.assertNotIn("45%", rows[setup])
+        self.assertIn("45%", rows[test])
+        self.assertIn("━", rows[test + 1])
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_message_distinguishes_paired_standalone_and_pinned_errors(self):
+        prefix = "Error: unable to finish processing output for "
+        pinned, independent = prefix + "first.txt", prefix + "second.txt"
+        cli = self.make_fake_cli("codex",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            f"sys.stdout.write('{self.osc7501('done', app='codex')}')\n"
+            "print('• Ran make\\n  └ Error: build failed\\n• Edited main.c\\n• Ran make\\n  └ 10 passed', flush=True)\n"
+            "sys.stdin.readline()\n"
+            f"sys.stdout.write('{self.osc7501('error', app='codex', msg=pinned)}')\n"
+            f"print('{pinned}\\n{independent}', flush=True)\n"
+            "time.sleep(60)\n")
+        _, bid = self.open_agent_pane("paired-errors", cli)
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "set_message_mode", {"mode": "steps"})
+
+        def message():
+            return self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+
+        self.wait_agents(panel, lambda s: any(it["block_id"] == bid and it["state"] == "done"
+                                              and len(it["digest"]["blocks"]) >= 4 for it in s["items"]))
+        for columns in (50, 54, 80):
+            self.agent_call(panel, "resize", {"columns": columns, "rows": 38})
+            cap = message()
+            self.assertEqual(cap.count("Error: build failed"), 1, cap)
+            self.assertEqual(cap.count("Bash make"), 2, cap)
+            self.assertIn("Edit main.c", cap)
+        # Error IDs are derived from a short prefix. A different suffix must stay visible.
+        self.rex("send-key", "-b", bid, "Enter", raw=True)
+        self.wait_agents(panel, lambda s: any(it["block_id"] == bid and it["state"] == "error"
+                                              and any(b.get("title") == independent for b in it["digest"]["blocks"])
+                                              for it in s["items"]))
+        cap = message()
+        self.assertIn("┃ " + pinned, cap)
+        self.assertEqual(cap.count(pinned), 1, cap)
+        self.assertEqual(cap.count(independent), 1, cap)
+        self.assertEqual(cap.count("Error: build failed"), 1, cap)
+        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_review_regressions_isolation_prompts_order_errors_scroll_and_width(self):
+        # Covers review items #1, #4, #6, #7, #8, #9, #10 end-to-end on private Rex server.
+        def enc_cwd(p):
+            return re.sub(r"[^A-Za-z0-9]", "-", str(p))
+
+        # --- #1: Claude session repoint (A -> B), normal switch, same-block PID change, CLI switch (claude -> codex) ---
+        sw_flag = self.home / "p1_switch"
+        codex_target = self.make_fake_cli("codex",
+            "import os, sys, time\n"
+            f"sw = {str(sw_flag)!r}\n"
+            "while open(sw).read().strip() != 'repaint': time.sleep(0.03)\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=codex\\x1b\\\\')\n"
+            "sys.stdout.write('• Editing switched_codex.lua\\r\\n')\n"
+            "sys.stdout.write('Codex took over this pane cleanly.\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "r1_codex")
+        claude_v2 = self.make_fake_cli("claude",
+            "import os, sys, time\n"
+            f"sw = {str(sw_flag)!r}\n"
+            f"codex_bin = {str(codex_target)!r}\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=claude-code:msg=Q2xhdWRlIHN0YXR1cw==\\x1b\\\\')\n"
+            "sys.stdout.write('⏺ Editing new_pid_file.lua\\r\\n')\n"
+            "sys.stdout.write('Fresh Claude PID reply.\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "while not os.path.exists(sw) or open(sw).read().strip() != 'codex': time.sleep(0.03)\n"
+            "os.execv(codex_bin, [codex_bin])\n", "r1_claude2")
+        # Launch claude_v1 directly; on 'pid2' it hands the TTY foreground pgrp to child claude_v2 (direct PID swap
+        # with no intermediate shell tick!), and on 'codex' claude_v2 execs codex (direct CLI swap!).
+        claude_v1 = self.make_fake_cli("claude",
+            "import os, signal, subprocess, sys, time\n"
+            f"sw = {str(sw_flag)!r}\n"
+            f"v2 = {str(claude_v2)!r}\n"
+            "signal.signal(signal.SIGTTOU, signal.SIG_IGN)\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=claude-code\\x1b\\\\')\n"
+            "sys.stdout.write('⏺ Editing initial_a.lua\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "while not os.path.exists(sw) or open(sw).read().strip() != 'clear': time.sleep(0.03)\n"
+            "sys.stdout.write('\\x1b[2J\\x1b[H⏺ Editing later.lua\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.stdin.readline()\n"
+            "print('\\x1b[2J\\x1b[H⏺ Editing fresh_b.lua', flush=True)\n"
+            "while open(sw).read().strip() != 'pid2': time.sleep(0.03)\n"
+            "p = subprocess.Popen([v2], preexec_fn=os.setpgrp)\n"
+            "try:\n"
+            "    os.tcsetpgrp(0, p.pid)\n"
+            "except OSError:\n"
+            "    pass\n"
+            "p.wait()\n", "r1_claude1")
+        _, p1_bid = self.open_agent_pane("r1-pane", claude_v1, cwd=self.main)
+        p2_cli = self.make_fake_cli("pi",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=idle:app=pi\\x1b\\\\')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "r1_other")
+        _, p2_bid = self.open_agent_pane("r1-other", p2_cli)
+
+        # --- #4: Pure L3 permission prompt (no OSC 7501) ---
+        l3_perm_cli = self.make_fake_cli("codex",
+            "import sys, time\n"
+            "sys.stdout.write('Do you want to allow this command?\\n1. Yes\\n2. Allow always\\n3. No\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "r4_l3_perm")
+        _, l3p_bid = self.open_agent_pane("r4-l3p", l3_perm_cli)
+
+        # --- #6: Repeated same-name/same-target calls (make fail -> Edit main.c -> make ok) ---
+        rep_go = self.home / "r6_step"
+        rep_cli = self.make_fake_cli("claude",
+            "import os, sys, time\n"
+            f"go = {str(rep_go)!r}\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=claude-code\\x1b\\\\')\n"
+            "sys.stdout.write('⏺ Bash(make)\\r\\n  ⎿  Error: build failed\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "while not os.path.exists(go): time.sleep(0.02)\n"
+            "sys.stdout.write('⏺ Editing main.c\\r\\n⏺ Bash(make)\\r\\n  ⎿  All 8 tests passed\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "r6_rep")
+        _, rep_bid = self.open_agent_pane("r6-rep", rep_cli)
+
+        # --- #7: Non-pinned independent error_block under L1 done ---
+        err_done_cli = self.make_fake_cli("claude",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('\\x1b]7501;state=done:app=claude-code:msg=Q29uZmlnIHVwZGF0ZWQ=\\x1b\\\\')\n"
+            "sys.stdout.write('⏺ Editing config.lua\\r\\nUpdated config safely.\\r\\nError: out of disk space\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "r7_done_err")
+        _, ed_bid = self.open_agent_pane("r7-ed", err_done_cli)
+
+        # --- #8: Default dwell must not let same-frame tool+result overtake pending reply ---
+        ord_cli = self.make_fake_cli("claude",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=claude-code\\x1b\\\\')\n"
+            "sys.stdout.write('I will now run the test suite.\\r\\n⏺ Bash(pytest)\\r\\n  ⎿  12 passed\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "r8_ord")
+        _, ord_bid = self.open_agent_pane("r8-ord", ord_cli)
+
+        # --- #9: Expanded 8-line reply in exact 3-row viewport (offsets 0..5, line 8/8 reachable & monotonic) ---
+        # 7 long tokens + FINAL_TAIL_MARKER wrap cleanly into exactly 8 lines at 47-col wrap width.
+        long_reply = " ".join(f"SEG{i:02d}_alpha_beta_gamma_delta_word" for i in range(1, 8)) + " FINAL_TAIL_MARKER_LINE8"
+        long_cli = self.make_fake_cli("claude",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('\\x1b]7501;state=done:app=claude-code\\x1b\\\\')\n"
+            f"sys.stdout.write({(long_reply + '\\r\\n')!r})\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "r9_long")
+        _, long_bid = self.open_agent_pane("r9-long", long_cli)
+
+        # --- #10: 54-col panel with 53-col ASCII and wide CJK tool result ---
+        ascii53 = "RES_" + ("X" * 49)  # 53 cols
+        cjk_long = "中文超长结果输出校验无覆盖" * 3
+        w54_cli = self.make_fake_cli("claude",
+            "import sys, time\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            "sys.stdout.write('\\x1b]7501;state=working:app=claude-code\\x1b\\\\')\n"
+            f"sys.stdout.write('⏺ Bash(make test)\\r\\n  ⎿  {ascii53}\\r\\n')\n"
+            f"sys.stdout.write('⏺ Bash(check cjk)\\r\\n  ⎿  {cjk_long}\\r\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n", "r10_w54")
+        _, w54_bid = self.open_agent_pane("r10-w54", w54_cli)
+
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "set_message_mode", {"mode": "steps"})
+        self.agent_call(panel, "resize", {"columns": 80, "rows": 24})
+        snap = self.wait_agents(panel, lambda s: len(s["items"]) == 8 and any(
+            it["block_id"] == p1_bid and it["agent"] == "claude" and it["source"] == "L1" for it in s["items"]
+        ) and any(
+            it["block_id"] == l3p_bid and it["state"] == "blocked" and it["source"] == "L3" for it in s["items"]
+        ))
+        pid1 = next(it["pid"] for it in snap["items"] if it["block_id"] == p1_bid)
+
+        def item(bid):
+            return next(it for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == bid)
+
+        def blocks(bid):
+            return item(bid)["digest"]["blocks"]
+
+        def message():
+            return self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+
+        # Verify #1: session repoint A -> B, normal switch, PID change, CLI switch.
+        proj_dir = self.home / ".claude" / "projects" / enc_cwd(self.main)
+        sess_dir = self.home / ".claude" / "sessions"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        sess_dir.mkdir(parents=True, exist_ok=True)
+        (proj_dir / "sess-A.jsonl").write_text(
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Private reply from Session A"}]}}) + "\n"
+        )
+        (proj_dir / "sess-B.jsonl").write_text(
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Private reply from Session B"}]}}) + "\n"
+        )
+        (sess_dir / f"{pid1}.json").write_text(json.dumps({"pid": pid1, "sessionId": "sess-A", "cwd": str(self.main)}))
+
+        def pane_messages():
+            return [b.get("text") or b.get("target") for b in blocks(p1_bid)]
+
+        self.agent_call(panel, "select", {"block_id": p1_bid})
+        self.wait(lambda: "Private reply from Session A" in pane_messages())
+        # The first edit will no longer be on screen or in JSONL when we switch back.
+        self.wait(lambda: "initial_a.lua" in pane_messages())
+        sw_flag.write_text("clear")
+        self.wait(lambda: "later.lua" in pane_messages())
+        self.agent_call(panel, "select", {"block_id": p2_bid})
+        self.agent_call(panel, "select", {"block_id": p1_bid})
+        self.assertIn("initial_a.lua", pane_messages())
+
+        # Repoint A -> B for the same PID/cwd. Drop both JSONL and off-screen history.
+        (sess_dir / f"{pid1}.json").write_text(json.dumps({"pid": pid1, "sessionId": "sess-B", "cwd": str(self.main)}))
+        self.wait(lambda: "Private reply from Session B" in pane_messages())
+        bound = item(p1_bid)["digest"]
+        self.assertEqual(bound["meta"]["bound_session_id"], "sess-B")
+        self.assertNotIn("Private reply from Session A", json.dumps(bound))
+        self.assertNotIn("initial_a.lua", json.dumps(bound))
+        self.assertNotIn("later.lua", json.dumps(bound))
+        self.agent_call(panel, "select", {"block_id": p2_bid})
+        self.agent_call(panel, "select", {"block_id": p1_bid})
+        self.assertEqual(pane_messages(), ["Private reply from Session B"])
+
+        # Revoke the binding and repaint while unselected. On return the same sample
+        # must discard Session B and keep the newly visible fallback frame.
+        self.agent_call(panel, "select", {"block_id": p2_bid})
+        session_path = sess_dir / f"{pid1}.json"
+        session_path.unlink()
+        self.rex("send-key", "-b", p1_bid, "Enter", raw=True)
+        self.wait(lambda: "fresh_b.lua" in self.rex("capture", "-b", p1_bid, "--trim", raw=True))
+        self.agent_call(panel, "select", {"block_id": p1_bid})
+        self.assertEqual(pane_messages(), ["fresh_b.lua"])
+        session_path.write_text(json.dumps({"pid": pid1, "sessionId": "sess-B", "cwd": str(self.main)}))
+        self.wait(lambda: "Private reply from Session B" in pane_messages())
+
+        # Replace the matched process without an intervening shell scan.
+        sw_flag.write_text("pid2")
+        self.wait_agents(panel, lambda s: any(
+            it["block_id"] == p1_bid and it["agent"] == "claude" and it["pid"] != pid1
+            and it["msg"] == "Claude status" for it in s["items"]
+        ))
+        self.wait(lambda: "Fresh Claude PID reply." in pane_messages())
+        second = item(p1_bid)
+        self.assertIsNone(second["digest"]["meta"].get("bound_session_id"))
+        self.assertNotIn("Private reply from Session B", json.dumps(second))
+        self.assertNotIn("fresh_b.lua", json.dumps(second))
+
+        # exec keeps the PID. Force a sample before Codex repaints Claude's screen.
+        sw_flag.write_text("codex")
+        self.wait_agents(panel, lambda s: any(
+            it["block_id"] == p1_bid and it["agent"] == "codex" and it["pid"] == second["pid"] for it in s["items"]
+        ))
+        before_repaint = item(p1_bid)
+        self.assertEqual(before_repaint["digest"]["blocks"], [])
+        self.assertNotIn("Claude status", json.dumps(before_repaint))
+        sw_flag.write_text("repaint")
+        self.wait(lambda: "Codex took over this pane cleanly." in pane_messages())
+        codex = json.dumps(item(p1_bid))
+        self.assertIn("switched_codex.lua", codex)
+        self.assertNotIn("Fresh Claude PID reply.", codex)
+        self.assertNotIn("new_pid_file.lua", codex)
+        self.assertNotIn("Private reply from Session B", codex)
+
+        # Verify #4: pure L3 permission prompt shows real question, not "2. Allow always".
+        self.agent_call(panel, "select", {"block_id": l3p_bid})
+        question = "Do you want to allow this command?"
+        self.wait(lambda: question in message())
+        prompt = item(l3p_bid)
+        self.assertEqual(prompt["msg"], question)
+        self.assertEqual(prompt["digest"]["attention"]["card"]["question"], question)
+        self.assertEqual(prompt["digest"]["attention"]["card"]["options"], ["1. Yes", "2. Allow always", "3. No"])
+        self.assertEqual(next(ln.strip() for ln in message().splitlines() if ln.strip().startswith("┃")), "┃ " + question)
+
+        # Verify #6: repeated make fail -> Edit main.c -> make ok in both the digest and Message.
+        self.agent_call(panel, "select", {"block_id": rep_bid})
+        self.wait(lambda: any(b["type"] == "tool_call" and b["target"] == "make" and b["status"] == "fail"
+                              for b in blocks(rep_bid)))
+        rep_go.write_text("go")
+        self.wait(lambda: sum(b["type"] == "tool_call" for b in blocks(rep_bid)) >= 3)
+        rep_tools = [b for b in blocks(rep_bid) if b["type"] == "tool_call"]
+        self.assertEqual([(b["name"], b["target"], b["status"]) for b in rep_tools],
+                         [("Bash", "make", "fail"), ("Edit", "main.c", "ok"), ("Bash", "make", "ok")])
+        cap_rep = message().splitlines()
+        i_fail = next(i for i, ln in enumerate(cap_rep) if "✕" in ln and "Bash make" in ln)
+        i_edit = next(i for i, ln in enumerate(cap_rep) if "✓" in ln and "Edit main.c" in ln)
+        i_ok = next(i for i, ln in enumerate(cap_rep) if "✓" in ln and "Bash make" in ln)
+        self.assertLess(i_fail, i_edit)
+        self.assertLess(i_edit, i_ok)
+
+        # Verify #7: non-pinned independent error_block renders in Message under L1 done.
+        self.agent_call(panel, "select", {"block_id": ed_bid})
+        self.wait(lambda: any(b["type"] == "error_block" and "out of disk space" in b["title"] for b in blocks(ed_bid)))
+        cap_ed = message()
+        self.assertIn("Error: out of disk space", cap_ed)
+        self.assertIn("Updated config safely.", cap_ed)
+
+        # Verify #8: default dwell renders the reply before the subsequent tool and result.
+        self.agent_call(panel, "select", {"block_id": ord_bid})
+        self.wait(lambda: any(b["type"] == "tool_call" and b["target"] == "pytest" for b in blocks(ord_bid)))
+        self.assertEqual([b["type"] for b in blocks(ord_bid)], ["assistant_reply", "tool_call"])
+        cap_ord = message()
+        self.assertLess(cap_ord.index("I will now run the test suite."), cap_ord.index("Bash pytest"), cap_ord)
+        self.assertIn("12 passed", cap_ord)
+
+        # Verify #9: expanded 8-line reply in 3-row viewport reaches final line (8/8) & scrolls monotonically to line 1.
+        self.agent_call(panel, "select", {"block_id": long_bid})
+        self.agent_call(panel, "dismiss", {"block_id": long_bid})  # clear unread so full 3 rows go to stream
+        self.wait(lambda: "FINAL_TAIL_MARKER" in json.dumps(blocks(long_bid)))
+        # 50x11 gives board=10, header=2, roster=3 and three stream rows.
+        self.agent_call(panel, "resize", {"columns": 50, "rows": 11})
+        self.agent_call(panel, "toggle_expand")
+        self.assertIn("FINAL_TAIL_MARKER", message())
+        self.assertEqual(self.agent_call(panel, "snapshot")["msg_max_scroll"], 5)
+        for offset in range(6):
+            cap = message()
+            reply_lines = [ln for ln in cap.splitlines() if "│ " in ln]
+            self.assertEqual(len(reply_lines), 3, cap)
+            self.assertIn(f"SEG{6 - offset:02d}", reply_lines[0], cap)
+            if offset < 5:
+                self.agent_call(panel, "scroll_message", {"delta": 1})
+        self.agent_call(panel, "scroll_message", {"delta": -5})
+        self.assertIn("FINAL_TAIL_MARKER", message())
+        # Reflowing the same reply past eight lines must keep its last line accessible.
+        self.agent_call(panel, "resize", {"columns": 34, "rows": 11})
+        self.assertIn("LINE8", message())
+        self.assertGreater(self.agent_call(panel, "snapshot")["msg_max_scroll"], 5)
+        self.agent_call(panel, "toggle_expand")
+
+        # Verify #10: 54-col panel with 53-col ASCII & wide CJK tool result never overwrites status/verb/target.
+        self.agent_call(panel, "resize", {"columns": 54, "rows": 24})
+        self.agent_call(panel, "select", {"block_id": w54_bid})
+        self.wait(lambda: any(b["type"] == "tool_call" and b["target"] == "check cjk" for b in blocks(w54_bid)))
+        cap_w54 = message()
+        self.assertNotIn("\ufffd", cap_w54)
+        make_ln = next(ln for ln in cap_w54.splitlines() if "make test" in ln)
+        cjk_ln = next(ln for ln in cap_w54.splitlines() if "check cjk" in ln)
+        self.assertRegex(make_ln, r"^\s*✓\s+Bash\s+make test\s+RES_X+…$", make_ln)
+        self.assertRegex(cjk_ln, r"^\s*✓\s+Bash\s+check cjk\s+中文.+…$", cjk_ln)
 
         self.rex("block", "close", "-s", self.sid, panel, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
@@ -2491,12 +3353,12 @@ end
         self.wait(lambda: any("steady_step.lua" in st for st in
                               next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == sel_bid)))
 
-        # Reset trace and stats window across ~3.6 live ticks during spinner-only steady churn.
+        # Keep the spinner-only trace inside the stats window so every traced call is counted.
         s0 = self.agent_call(panel, "snapshot")["stats"]
         trace_file.write_text("")
         time.sleep(1.8)
-        s1 = self.agent_call(panel, "snapshot")["stats"]
         traced_ids = [ln.strip() for ln in trace_file.read_text().splitlines() if ln.strip()]
+        s1 = self.agent_call(panel, "snapshot")["stats"]
         self.assertEqual(s1["live_format_other"], 0)
         self.assertGreaterEqual(s1["live_format_selected"] - s0["live_format_selected"], 2)
         self.assertGreaterEqual(traced_ids.count(sel_bid), 2, traced_ids)
@@ -2537,6 +3399,74 @@ end
         self.assertLess(after_cache, before_cache)
         self.assertNotIn(sel_bid, after_snap["stats"]["live_format_targets"])
 
+        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_agents_steps_scroll_and_live_input_routing(self):
+        rx = self.home / "message_input.bin"
+        reply = " ".join(f"SEG{i:02d}_alpha_beta_gamma_delta_word" for i in range(1, 9))
+        cli = self.make_fake_cli("claude",
+            "import os, sys, tty\n"
+            "tty.setraw(0)\n"
+            "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[H')\n"
+            f"sys.stdout.write('{self.osc7501('working', app='claude-code')}')\n"
+            f"print({reply!r}, end='\\r\\n', flush=True)\n"
+            f"with open({str(rx)!r}, 'wb', buffering=0) as log:\n"
+            "    while data := os.read(0, 4096): log.write(data)\n")
+        panel = self.invoke(action="agents_session")["created"]["block_id"]
+        self.agent_call(panel, "resize", {"columns": 50, "rows": 11})
+        _, bid = self.open_agent_pane("message-routing", cli)
+        self.wait_agents(panel, lambda s: any(it["block_id"] == bid and it["source"] == "L1" for it in s["items"]))
+        self.agent_call(panel, "select", {"block_id": bid})
+
+        def press(key):
+            self.rex("send-key", "-b", panel, key, raw=True)
+
+        def snapshot():
+            return self.agent_call(panel, "snapshot")
+
+        def screen():
+            return self.rex("capture", "-b", panel, "--trim", raw=True)
+
+        self.assertEqual(snapshot()["message_mode"], "live")
+        press("pageup")
+        self.wait(lambda: not snapshot()["vt_follow"])
+        self.assertEqual(snapshot()["msg_scroll"], 0)
+        press("0")
+        self.wait(lambda: snapshot()["vt_follow"])
+        press("m")
+        self.wait(lambda: snapshot()["message_mode"] == "steps")
+        press("e")
+        self.wait(lambda: "SEG08" in screen() and snapshot()["msg_max_scroll"] >= 3)
+
+        # A click on the expanded reply must keep the board in read-only steps mode.
+        y = next(i for i, line in enumerate(screen().splitlines()) if "SEG08" in line)
+        for action in ("press", "release"):
+            self.rex("api", "call", "block.event", json.dumps({
+                "session_id": self.sid, "block_id": panel,
+                "event": {"type": "mouse", "payload": {"action": action, "button": "left", "x": 5, "y": y}},
+            }), raw=True)
+        self.assertFalse(snapshot()["interact"])
+        for key, offset in (("[", 1), ("]", 0), ("pageup", 3), ("pagedown", 0), ("[", 1)):
+            press(key)
+            self.wait(lambda: snapshot()["msg_scroll"] == offset)
+        self.assertTrue(snapshot()["vt_follow"])
+        press("Escape")
+        self.wait(lambda: not snapshot()["msg_expanded"] and not snapshot()["msg_scrolled"])
+        self.assertEqual(snapshot()["message_mode"], "steps")
+        self.assertEqual(rx.read_bytes(), b"")
+
+        # Only explicit Interact forwards these same keys, including the mode toggle.
+        press("i")
+        self.wait(lambda: snapshot()["interact"])
+        self.assertEqual(snapshot()["message_mode"], "live")
+        for key in "e[]m":
+            press(key)
+        self.wait(lambda: rx.read_bytes() == b"e[]m")
+        press("ctrl+]")
+        self.wait(lambda: not snapshot()["interact"])
+        self.assertEqual(snapshot()["message_mode"], "live")
+        self.assertEqual(rx.read_bytes(), b"e[]m")
         self.rex("block", "close", "-s", self.sid, panel, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
@@ -3380,7 +4310,8 @@ class RexueNotes(RexueBase):
         self.assertEqual(self.info()["mode"], "edit")
         self.keys("x", "escape")
         self.assertEqual(self.info()["mode"], "preview")
-        self.keys("q")
+        # The press closes the pane, so sending a release can race its removal.
+        self.rex("block", "send-key", "-s", self.sid, "-b", self.pane, "--action", "press", "q", raw=True)
         self.wait(lambda: self.focus() == self.original)
         self.saved("axb")
         restored, = self.snapshot()["windows"]
