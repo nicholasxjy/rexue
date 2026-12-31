@@ -1,17 +1,31 @@
 -- Rexue Agents block plugin: live view of coding agents across a tab, session, or all Rex sessions.
 local steps_mod = dofile(rex.fs.script_dir() .. "/rexue_agents_steps.lua")
 local HOME = rex.fs.home_dir()
+local vt_mod = dofile(rex.fs.script_dir() .. "/rexue_agents_vt.lua")
 local TERMINAL = "com.superlogical.terminal"
 local FLAVOR = "rexue.agents.view"
-local MAX_EXITED_ERRORS = 20
-local MAX_CLOSED_STATS = 64
-local MAX_SHARED_VIEW_CACHE = 64
-local MAX_SHARED_PROC_CACHE = 256
-local MAX_L3_CACHE = 256
-local MAX_LIVE_STEP_PANES = 64
+local MAX = {
+  EXITED_ERRORS = 20,
+  CLOSED_STATS = 64,
+  SHARED_VIEW_CACHE = 64,
+  SHARED_PROC_CACHE = 256,
+  L3_CACHE = 256,
+  LIVE_STEP_PANES = 64,
+}
 local DEBOUNCE_SEC = 0.1
 local FALLBACK_SEC = 2.0
 local LIVE_SAMPLE_SEC = 0.5
+local VT = {
+  TICK_SEC = 0.05,
+  INTERACT_POLL_SEC = 0.05,
+  INTERACT_IDLE_SEC = 0.15,
+  ACTIVE_POLL_SEC = 0.08,
+  QUIET_POLL_SEC = 0.25,
+  IDLE_POLL_SEC = 0.5,
+  FORMAT_MAX_BYTES = 32768,
+  BLOB_MAX_PAGES = 16,
+  FOLLOWUP_SEC = 0.025,
+}
 local L3_COOLDOWN_SEC = 1.5
 local PROBE_CACHE_SEC = 0.15
 local ANIM_SEC = 0.5
@@ -724,9 +738,9 @@ local function prune_cache_table(tbl, now_m, ttl, max_entries)
 end
 
 local function prune_shared_caches(now_m)
-  prune_cache_table(shared_view_cache, now_m, PROBE_CACHE_SEC, MAX_SHARED_VIEW_CACHE)
-  prune_cache_table(shared_proc_cache, now_m, PROBE_CACHE_SEC, MAX_SHARED_PROC_CACHE)
-  prune_cache_table(l3_cache, now_m, L3_COOLDOWN_SEC, MAX_L3_CACHE)
+  prune_cache_table(shared_view_cache, now_m, PROBE_CACHE_SEC, MAX.SHARED_VIEW_CACHE)
+  prune_cache_table(shared_proc_cache, now_m, PROBE_CACHE_SEC, MAX.SHARED_PROC_CACHE)
+  prune_cache_table(l3_cache, now_m, L3_COOLDOWN_SEC, MAX.L3_CACHE)
 end
 
 local function mono_now()
@@ -819,6 +833,20 @@ local function get_or_init_instance(b)
     live_steps = {},
     live_order = {},
     last_live_fp = "",
+    message_mode = "live",
+    interact = false,
+    interact_target = nil,
+    swallow_mouse_gesture = nil,
+    msg_rect = nil,
+    vt_pan_x = 0,
+    vt_pan_y = 0,
+    vt_follow = true,
+    vt_cache = {},
+    vt_order = {},
+    vt_next_poll = 0,
+    vt_poll_interval = VT.ACTIVE_POLL_SEC,
+    vt_last_change = 0,
+    vt_followup_timer = nil,
     last_refresh_ok = false,
     init_scheduled = false,
     dirty = false,
@@ -826,6 +854,7 @@ local function get_or_init_instance(b)
     debounce_timer = nil,
     fallback_timer = nil,
     live_timer = nil,
+    live_timer_mode = nil,
     anim_timer = nil,
     anim_frame = 0,
     closed = false,
@@ -840,6 +869,9 @@ local function get_or_init_instance(b)
       l3_format_calls = 0,
       live_samples = 0,
       live_redraws = 0,
+      vt_format_calls = 0,
+      vt_blob_reads = 0,
+      vt_redraws = 0,
     },
   }
   instances[b.id] = inst
@@ -857,7 +889,7 @@ local function get_live_state(inst, bid, create)
   st = steps_mod.new_state()
   inst.live_steps[bid] = st
   inst.live_order[#inst.live_order + 1] = bid
-  while #inst.live_order > MAX_LIVE_STEP_PANES do
+  while #inst.live_order > MAX.LIVE_STEP_PANES do
     local oldest = table.remove(inst.live_order, 1)
     if oldest and oldest ~= inst.selected_id then
       inst.live_steps[oldest] = nil
@@ -870,9 +902,34 @@ local function get_live_state(inst, bid, create)
   return st
 end
 
+local function drop_vt_state(inst, bid)
+  if not bid or not inst.vt_cache[bid] then return end
+  inst.vt_cache[bid] = nil
+  for i = #inst.vt_order, 1, -1 do
+    if inst.vt_order[i] == bid then table.remove(inst.vt_order, i) end
+  end
+end
+
+local function touch_vt_order(inst, bid)
+  for i = #inst.vt_order, 1, -1 do
+    if inst.vt_order[i] == bid then table.remove(inst.vt_order, i) end
+  end
+  inst.vt_order[#inst.vt_order + 1] = bid
+  while #inst.vt_order > MAX.LIVE_STEP_PANES do
+    local oldest = table.remove(inst.vt_order, 1)
+    if oldest and oldest ~= inst.selected_id then
+      inst.vt_cache[oldest] = nil
+    elseif oldest then
+      inst.vt_order[#inst.vt_order + 1] = oldest
+      break
+    end
+  end
+end
+
 local function drop_live_state(inst, bid)
   if not bid then return end
   inst.stats.live_format_targets[bid] = nil
+  drop_vt_state(inst, bid)
   if not inst.live_steps[bid] then return end
   inst.live_steps[bid] = nil
   for i = #inst.live_order, 1, -1 do
@@ -888,8 +945,185 @@ local function find_item_by_id(inst, bid)
   return nil
 end
 
--- O(1) selected-pane active-viewport sampling; never reads unselected background panes.
+local function exit_interact(inst, notice)
+  local changed = inst.interact == true
+  inst.interact = false
+  inst.interact_target = nil
+  inst.swallow_mouse_gesture = nil
+  inst.vt_poll_interval = VT.ACTIVE_POLL_SEC
+  if notice then inst.notice = notice; changed = true end
+  if changed then
+    inst.render_seq = inst.render_seq + 1
+  end
+  return changed
+end
+
+local function estimate_msg_size(inst)
+  if inst.msg_rect and inst.msg_rect.w and inst.msg_rect.h and inst.msg_rect.w >= 1 and inst.msg_rect.h >= 1 then
+    return inst.msg_rect.w, inst.msg_rect.h
+  end
+  local mw = math.max(1, inst.width or 80)
+  local mh = math.max(4, math.floor(((inst.height or 24) - 4) * 0.45))
+  return mw, mh
+end
+
+-- Read a cropped active-screen VT rectangle via format(vt) + bounded blob_read pagination.
+local function read_vt_rect(inst, sid, bid, sx, sy, ex, ey)
+  local res = rex.call("block.method", {
+    session_id = sid,
+    block_id = bid,
+    method = "format",
+    args = {
+      format = "vt",
+      area = {
+        from = { tag = "active", x = sx, y = sy },
+        to = { tag = "active", x = ex, y = ey },
+        rectangle = true,
+      },
+      extra_cursor = true,
+      extra_modes = true,
+      max_bytes = VT.FORMAT_MAX_BYTES,
+    },
+  })
+  if bid == inst.selected_id then
+    inst.stats.live_format_selected = inst.stats.live_format_selected + 1
+  else
+    inst.stats.live_format_other = inst.stats.live_format_other + 1
+  end
+  inst.stats.live_format_targets[bid] = (inst.stats.live_format_targets[bid] or 0) + 1
+  inst.stats.live_samples = inst.stats.live_samples + 1
+  inst.stats.vt_format_calls = inst.stats.vt_format_calls + 1
+  if not res or type(res.content) ~= "string" then return nil end
+  local raw = res.content
+  if res.id ~= nil then
+    local chunks = { raw }
+    local off = #raw
+    for _ = 1, VT.BLOB_MAX_PAGES do
+      inst.stats.vt_blob_reads = inst.stats.vt_blob_reads + 1
+      local br = rex.call("block.method", {
+        session_id = sid,
+        block_id = bid,
+        method = "blob_read",
+        args = { id = res.id, offset = off, max_bytes = 49152 },
+      })
+      if not br or type(br.data) ~= "string" or br.data == "" then break end
+      chunks[#chunks + 1] = br.data
+      off = off + #br.data
+      if br.eof then break end
+    end
+    raw = table.concat(chunks)
+  end
+  return raw
+end
+
+-- O(1) selected-pane active-viewport VT sampling; never resizes target or polls background panes.
 local find_block_in_view, schedule_refresh
+local function sample_selected_vt(inst, trigger_redraw)
+  if inst.closed then return false end
+  local bid = inst.selected_id
+  local item = find_item_by_id(inst, bid)
+  if not item or item.exited or not item.session_id or item.session_id == "" then
+    if exit_interact(inst) and trigger_redraw then inst.block:redraw() end
+    return false
+  end
+  local target_bid = item.block_id
+  local v = session_view(item.session_id, true)
+  if not v or not find_block_in_view(v, target_bid) then
+    if exit_interact(inst, "Pane closed") and trigger_redraw then inst.block:redraw() end
+    return false
+  end
+  local prev = inst.vt_cache[target_bid]
+  local now_m = mono_now()
+  local tcols = prev and prev.target_cols or nil
+  local trows = prev and prev.target_rows or nil
+  local sz_t = prev and prev.sz_t or nil
+  if not tcols or not trows or not sz_t or (now_m - sz_t) >= 1.0 then
+    local sz = rex.call("block.method", {
+      session_id = item.session_id,
+      block_id = target_bid,
+      method = "size",
+    })
+    if not sz or not sz.columns or not sz.rows then
+      if exit_interact(inst, "Pane closed") and trigger_redraw then inst.block:redraw() end
+      return false
+    end
+    tcols, trows = sz.columns, sz.rows
+    sz_t = now_m
+    v = session_view(item.session_id, true)
+    if not v or not find_block_in_view(v, target_bid) then
+      if exit_interact(inst, "Pane closed") and trigger_redraw then inst.block:redraw() end
+      return false
+    end
+  end
+  local mw, mh = estimate_msg_size(inst)
+  local prev_cur_c = prev and prev.frame and prev.frame.cursor_col or nil
+  local prev_cur_r = prev and prev.frame and prev.frame.cursor_row or nil
+  local sx, sy, ex, ey, max_x, max_y = vt_mod.compute_viewport(
+    tcols, trows, mw, mh, prev_cur_c, prev_cur_r, inst.vt_pan_x, inst.vt_pan_y, inst.vt_follow
+  )
+  -- Fetch from column 0 so wide CJK chars straddling sx are sliced cleanly by exact cell column.
+  local raw = read_vt_rect(inst, item.session_id, target_bid, 0, sy, ex, ey)
+  if type(raw) ~= "string" then return false end
+  local frame = vt_mod.parse(raw)
+  -- If follow mode jumped cursor outside the initially guessed window, re-frame once immediately.
+  if inst.vt_follow and frame.cursor_row and frame.cursor_col then
+    if frame.cursor_row < sy + 1 or frame.cursor_row > ey + 1 or frame.cursor_col < sx + 1 or frame.cursor_col > ex + 1 then
+      local sx2, sy2, ex2, ey2 = vt_mod.compute_viewport(
+        tcols, trows, mw, mh, frame.cursor_col, frame.cursor_row, inst.vt_pan_x, inst.vt_pan_y, true
+      )
+      if sx2 ~= sx or sy2 ~= sy or ex2 ~= ex or ey2 ~= ey then
+        local raw2 = read_vt_rect(inst, item.session_id, target_bid, 0, sy2, ex2, ey2)
+        if type(raw2) == "string" then
+          sx, sy, ex, ey = sx2, sy2, ex2, ey2
+          raw = raw2
+          frame = vt_mod.parse(raw2)
+        end
+      end
+    end
+  end
+  inst.vt_pan_x, inst.vt_pan_y = sx, sy
+  local key = table.concat({ sx, sy, mw, mh, tcols, trows }, ":") .. "\0" .. raw
+  local changed = (not prev) or (prev.key ~= key)
+  inst.vt_cache[target_bid] = {
+    key = key,
+    frame = frame,
+    sx = sx,
+    sy = sy,
+    ex = ex,
+    ey = ey,
+    mw = mw,
+    mh = mh,
+    target_cols = tcols,
+    target_rows = trows,
+    sz_t = sz_t,
+    max_x = max_x,
+    max_y = max_y,
+  }
+  touch_vt_order(inst, target_bid)
+  if changed then
+    inst.vt_last_change = now_m
+    inst.vt_poll_interval = inst.interact and VT.INTERACT_POLL_SEC or VT.ACTIVE_POLL_SEC
+    if trigger_redraw then
+      inst.render_seq = inst.render_seq + 1
+      inst.stats.live_redraws = inst.stats.live_redraws + 1
+      inst.stats.vt_redraws = inst.stats.vt_redraws + 1
+      inst.block:redraw()
+    end
+    return true
+  end
+  -- Adaptive idle backoff keeps quiet panes near-zero overhead.
+  local quiet = now_m - (inst.vt_last_change or 0)
+  if inst.interact then
+    inst.vt_poll_interval = (quiet > 2.0) and VT.INTERACT_IDLE_SEC or VT.INTERACT_POLL_SEC
+  elseif quiet > 1.5 then
+    inst.vt_poll_interval = VT.IDLE_POLL_SEC
+  elseif quiet > 0.5 then
+    inst.vt_poll_interval = VT.QUIET_POLL_SEC
+  end
+  return false
+end
+
+-- Steps samples only the selected pane and never sends it input.
 local function sample_selected_live(inst, trigger_redraw)
   if inst.closed then return false end
   local bid = inst.selected_id
@@ -947,6 +1181,24 @@ local function sample_selected_live(inst, trigger_redraw)
   return false
 end
 
+local function sample_selected_active(inst, trigger_redraw)
+  if inst.message_mode == "live" then
+    return sample_selected_vt(inst, trigger_redraw)
+  end
+  return sample_selected_live(inst, trigger_redraw)
+end
+
+local function schedule_vt_followup(inst)
+  if inst.closed or inst.message_mode ~= "live" then return end
+  inst.vt_next_poll = 0
+  if inst.vt_followup_timer then return end
+  inst.vt_followup_timer = inst.block:after(VT.FOLLOWUP_SEC, function()
+    inst.vt_followup_timer = nil
+    if inst.closed or inst.message_mode ~= "live" then return end
+    sample_selected_vt(inst, true)
+  end)
+end
+
 local function sync_live_timer(inst)
   local item = not inst.closed and find_item_by_id(inst, inst.selected_id) or nil
   local active = item ~= nil and not item.exited
@@ -954,24 +1206,57 @@ local function sync_live_timer(inst)
     if inst.live_timer then
       cancel_timer(inst.live_timer)
       inst.live_timer = nil
+      inst.live_timer_mode = nil
     end
     return
   end
-  if inst.live_timer then return end
-  inst.live_timer = inst.block:every(LIVE_SAMPLE_SEC, function()
-    if inst.closed then
-      cancel_timer(inst.live_timer)
-      inst.live_timer = nil
-      return
-    end
-    local cur = find_item_by_id(inst, inst.selected_id)
-    if not cur or cur.exited then
-      cancel_timer(inst.live_timer)
-      inst.live_timer = nil
-      return
-    end
-    sample_selected_live(inst, true)
-  end)
+  local want_mode = inst.message_mode == "live" and "live" or "steps"
+  if inst.live_timer and inst.live_timer_mode == want_mode then return end
+  if inst.live_timer then
+    cancel_timer(inst.live_timer)
+    inst.live_timer = nil
+  end
+  inst.live_timer_mode = want_mode
+  if want_mode == "live" then
+    inst.live_timer = inst.block:every(VT.TICK_SEC, function()
+      if inst.closed or inst.message_mode ~= "live" then
+        cancel_timer(inst.live_timer)
+        inst.live_timer = nil
+        inst.live_timer_mode = nil
+        return
+      end
+      local cur = find_item_by_id(inst, inst.selected_id)
+      if not cur or cur.exited then
+        cancel_timer(inst.live_timer)
+        inst.live_timer = nil
+        inst.live_timer_mode = nil
+        if exit_interact(inst) then inst.block:redraw() end
+        return
+      end
+      local now_m = mono_now()
+      if now_m >= (inst.vt_next_poll or 0) then
+        sample_selected_vt(inst, true)
+        inst.vt_next_poll = now_m + (inst.vt_poll_interval or VT.ACTIVE_POLL_SEC)
+      end
+    end)
+  else
+    inst.live_timer = inst.block:every(LIVE_SAMPLE_SEC, function()
+      if inst.closed or inst.message_mode ~= "steps" then
+        cancel_timer(inst.live_timer)
+        inst.live_timer = nil
+        inst.live_timer_mode = nil
+        return
+      end
+      local cur = find_item_by_id(inst, inst.selected_id)
+      if not cur or cur.exited then
+        cancel_timer(inst.live_timer)
+        inst.live_timer = nil
+        inst.live_timer_mode = nil
+        return
+      end
+      sample_selected_live(inst, true)
+    end)
+  end
 end
 
 local function sync_anim_timer(inst)
@@ -1015,7 +1300,7 @@ local function add_retained_error(inst, entry)
   end
   inst.retained_errors[bid] = entry
   inst.retained_order[#inst.retained_order + 1] = bid
-  while #inst.retained_order > MAX_EXITED_ERRORS do
+  while #inst.retained_order > MAX.EXITED_ERRORS do
     local oldest = table.remove(inst.retained_order, 1)
     inst.retained_errors[oldest] = nil
   end
@@ -1106,6 +1391,9 @@ local function scan_window(inst, target_sid, session_label, w, now_sec, live_ite
           inst.dismissed_done[bid] = nil
           prev = nil  -- The previous process's timestamp and unread state do not apply.
           if bid == inst.selected_id then
+            if inst.interact then exit_interact(inst, "Agent changed") end
+            inst.vt_follow, inst.vt_pan_x, inst.vt_pan_y = true, 0, 0
+            inst.msg_rect = nil
             inst.msg_scroll, inst.msg_max_scroll = 0, 0
             inst.last_live_fp = ""
           end
@@ -1274,6 +1562,11 @@ local function clear_scope_state(inst)
   inst.dismissed_done = {}
   inst.live_steps = {}
   inst.live_order = {}
+  inst.vt_cache, inst.vt_order = {}, {}
+  cancel_timer(inst.vt_followup_timer)
+  inst.vt_followup_timer = nil
+  inst.msg_rect = nil
+  exit_interact(inst)
   inst.last_live_fp = ""
   inst.stats.live_format_targets = {}
   inst.selected_id = nil
@@ -1484,7 +1777,7 @@ local function refresh_instance(inst, force_probe)
   inst.last_refresh_ok = true
   inst.force_l3 = false
   sync_selection(inst)
-  -- Prune step histories only for panes no longer tracked or retained (keeps history across switches/done).
+  -- Prune step/vt histories only for panes no longer tracked or retained (keeps history across switches/done).
   for i = #inst.live_order, 1, -1 do
     local bid = inst.live_order[i]
     if not inst.tracked[bid] and not inst.retained_errors[bid] then
@@ -1493,25 +1786,38 @@ local function refresh_instance(inst, force_probe)
       table.remove(inst.live_order, i)
     end
   end
+  for i = #inst.vt_order, 1, -1 do
+    local bid = inst.vt_order[i]
+    if not inst.tracked[bid] and not inst.retained_errors[bid] then
+      inst.vt_cache[bid] = nil
+      table.remove(inst.vt_order, i)
+    end
+  end
   for bid in pairs(inst.stats.live_format_targets) do
     if not inst.tracked[bid] and not inst.retained_errors[bid] then
       inst.stats.live_format_targets[bid] = nil
     end
   end
   local sel_item = find_item_by_id(inst, inst.selected_id)
+  local selected_changed = inst.selected_id ~= prev_selected
+  if inst.interact and (not sel_item or sel_item.exited or selected_changed) then
+    exit_interact(inst)
+  end
+  if selected_changed then
+    inst.msg_scroll, inst.msg_max_scroll = 0, 0
+    inst.vt_follow, inst.vt_pan_x, inst.vt_pan_y = true, 0, 0
+    inst.vt_next_poll = 0
+  end
   if sel_item and not sel_item.exited then
-    local sel_st = get_live_state(inst, inst.selected_id, false)
-    if inst.selected_id ~= prev_selected then
-      inst.msg_scroll = 0
-      inst.msg_max_scroll = 0
-      steps_mod.on_select(get_live_state(inst, inst.selected_id, true), now_sec)
+    local sample = selected_changed or force_probe
+    if inst.message_mode == "live" then
+      sample = sample or not inst.vt_cache[inst.selected_id]
+    else
+      local st = get_live_state(inst, inst.selected_id, true)
+      if selected_changed then steps_mod.on_select(st, now_sec) end
+      sample = sample or st.last_raw == nil
     end
-    if inst.selected_id ~= prev_selected or not sel_st or sel_st.last_raw == nil or force_probe then
-      sample_selected_live(inst, false)
-    end
-  elseif inst.selected_id ~= prev_selected then
-    inst.msg_scroll = 0
-    inst.msg_max_scroll = 0
+    if sample then sample_selected_active(inst, false) end
   end
   sync_live_timer(inst)
   sync_anim_timer(inst)
@@ -1519,7 +1825,10 @@ local function refresh_instance(inst, force_probe)
 
   -- Lightweight fingerprint covering all display-affecting fields to skip redundant redraws on idle ticks.
   local sel_st_now = inst.selected_id and inst.live_steps[inst.selected_id] or nil
-  local sel_live_fp = sel_item and steps_mod.fingerprint(sel_st_now, sel_item, now_sec) or ""
+  local sel_live_fp = inst.message_mode == "steps" and sel_item
+    and steps_mod.fingerprint(sel_st_now, sel_item, now_sec) or ""
+  local sel_vt_key = (inst.message_mode == "live" and inst.selected_id and inst.vt_cache[inst.selected_id])
+    and inst.vt_cache[inst.selected_id].key or ""
   inst.last_live_fp = sel_live_fp
   local parts = {
     inst.scope,
@@ -1527,7 +1836,10 @@ local function refresh_instance(inst, force_probe)
     tostring(inst.notice or ""),
     tostring(inst.window_label or ""),
     tostring(inst.session_label or ""),
+    inst.message_mode,
+    inst.interact and "1" or "0",
     sel_live_fp,
+    sel_vt_key,
   }
   for _, it in ipairs(live_items) do
     parts[#parts + 1] = table.concat({
@@ -1603,6 +1915,11 @@ local function make_snapshot(inst)
     width = inst.width,
     height = inst.height,
     mode = inst.mode,
+    message_mode = inst.message_mode,
+    interact = inst.interact == true,
+    vt_follow = inst.vt_follow == true,
+    vt_pan_x = inst.vt_pan_x,
+    vt_pan_y = inst.vt_pan_y,
     detail_open = inst.detail_open,
     help_open = inst.help_open == true,
     msg_scroll = inst.msg_scroll or 0,
@@ -1625,11 +1942,15 @@ local function make_snapshot(inst)
       l3_format_calls = inst.stats.l3_format_calls,
       live_samples = inst.stats.live_samples,
       live_redraws = inst.stats.live_redraws,
+      vt_format_calls = inst.stats.vt_format_calls,
+      vt_blob_reads = inst.stats.vt_blob_reads,
+      vt_redraws = inst.stats.vt_redraws,
       cache_sizes = {
         view = table_count(shared_view_cache),
         proc = table_count(shared_proc_cache),
         l3 = table_count(l3_cache),
         live_steps = table_count(inst.live_steps),
+        vt_cache = table_count(inst.vt_cache),
       },
     },
   }
@@ -1675,6 +1996,25 @@ local function is_compact_board(inst)
   return (inst.width or 80) < MIN_CARD_WIDTH or available < CARD_ROWS
 end
 
+-- Apply the same mode and selection rules to keys, mouse and controller calls.
+local function select_agent(inst, bid)
+  exit_interact(inst)
+  if inst.selected_id ~= bid then
+    inst.msg_scroll, inst.msg_max_scroll = 0, 0
+    inst.msg_rect = nil
+    inst.selected_id = bid
+  end
+  inst.vt_follow, inst.vt_pan_x, inst.vt_pan_y = true, 0, 0
+  inst.vt_next_poll = 0
+  inst.notice = nil
+  if inst.message_mode == "steps" then
+    steps_mod.on_select(get_live_state(inst, bid, true), os.time())
+  end
+  sample_selected_active(inst, false)
+  sync_live_timer(inst)
+  inst.render_seq = inst.render_seq + 1
+end
+
 local function move_selection(inst, delta, by_row)
   if #inst.items == 0 then return end
   local cur = sync_selection(inst)
@@ -1683,14 +2023,7 @@ local function move_selection(inst, delta, by_row)
   local row = math.floor((cur - 1) / columns) + delta
   if row < 0 or row * columns >= #inst.items then return end
   local next_i = math.min(#inst.items, cur + delta * columns)
-  inst.selected_id = inst.items[next_i].block_id
-  inst.msg_scroll = 0
-  inst.msg_max_scroll = 0
-  inst.notice = nil
-  steps_mod.on_select(get_live_state(inst, inst.selected_id, true), os.time())
-  sample_selected_live(inst, false)
-  sync_live_timer(inst)
-  inst.render_seq = inst.render_seq + 1
+  select_agent(inst, inst.items[next_i].block_id)
   inst.block:redraw()
 end
 
@@ -1698,6 +2031,7 @@ local function dismiss_item(inst, bid)
   local target_id = bid or inst.selected_id
   if not target_id then return { ok = false, reason = "no_selection" } end
   if remove_retained_error(inst, target_id) then
+    if target_id == inst.selected_id then exit_interact(inst) end
     drop_live_state(inst, target_id)
     refresh_instance(inst)
     inst.notice = nil
@@ -2174,6 +2508,60 @@ local function cap_word(s)
   return s:sub(1, 1):upper() .. s:sub(2)
 end
 
+local function render_live_message(inst, ui, y, index)
+  local it, w = inst.items[index], ui.width
+  if inst.interact then
+    ui:print(1, y, cached_style(ACCENT, nil, true, false)(string.rep("━", w)))
+  else
+    divider(ui, y)
+  end
+  local loc = item_location(inst, it)
+  local heading = inst.interact and "Message [INTERACT]" or "Message"
+  local heading_style = inst.interact and cached_style(ACCENT, nil, true, false) or bold
+  local vt_entry = inst.vt_cache[it.block_id]
+  local pan_tag = (vt_entry and not inst.vt_follow) and " · pan" or ""
+  local source = " · live" .. pan_tag .. " · " .. (it.source or "?")
+  local caption = " · #" .. index .. " " .. it.agent .. (loc ~= "" and " · " .. loc or "")
+  local cap_room = math.max(0, w - rex.text.width(heading) - rex.text.width(source))
+  ui:print(1, y + 1, heading_style(heading), muted(fit(caption, cap_room) .. source))
+  local line = y + 2
+  local function write_meta(text, style)
+    if line > ui.height then return end
+    ui:print(3, line, style(steps_mod.shorten_path_in_text(text, math.max(1, w - 2), HOME)))
+    line = line + 1
+  end
+  if inst.detail_open then
+    local status = it.exited and "exit " .. tostring(it.exit_code or "?") or it.state
+    write_meta(status .. (it.kind and " · " .. it.kind or "") .. " · pid " .. tostring(it.pid or "-"), muted)
+    local id_line = (inst.scope == "all") and (it.block_id .. " · " .. (it.session_id or "-")) or it.block_id
+    write_meta(id_line, muted)
+    write_meta(it.cwd ~= "" and it.cwd or "-", muted)
+  elseif it.cwd ~= "" and line < ui.height then
+    local dir_text = "Directory · " .. display_directory(it.cwd)
+    ui:print(3, line, muted(trunc(dir_text, math.max(1, w - 2))))
+    line = line + 1
+  end
+  local avail_rows = ui.height - line + 1
+  if avail_rows <= 0 then
+    inst.msg_rect = nil
+    return
+  end
+
+  inst.msg_rect = { x1 = 1, y1 = line, w = w, h = avail_rows }
+  if vt_entry and vt_entry.frame and vt_entry.frame.has_visible_text then
+    vt_mod.render(ui, vt_entry.frame, inst.msg_rect, vt_entry.sx, vt_entry.sy, { show_cursor = true })
+  else
+    local clean_msg = steps_mod.strip_controls(it.msg)
+    if clean_msg ~= "" then
+      write_meta(clean_msg, muted)
+    else
+      local status = it.kind or it.state
+      local time = it.updated_at_sec and os.date("%H:%M:%S", it.updated_at_sec)
+      write_meta(status .. (time and " · updated " .. time or ""), dim)
+    end
+  end
+end
+
 local function msg_progress_bar(pct, width, state)
   if type(pct) ~= "number" or width < 4 then return nil end
   local clamped = math.max(0, math.min(100, pct))
@@ -2399,6 +2787,10 @@ end
 local function render_message(inst, ui, y, index)
   local it, w, h = inst.items[index], ui.width, ui.height
   if not it or y > h then return end
+  if inst.message_mode == "live" and not it.exited then
+    return render_live_message(inst, ui, y, index)
+  end
+  inst.msg_rect = nil
   local now_sec = os.time()
   local st = inst.live_steps[it.block_id]
   local d = steps_mod.build_digest(st, it, now_sec)
@@ -2802,15 +3194,14 @@ local function render_help(ui)
     { "←→ / h l / j k", "Select previous / next agent" },
     { "↑ / ↓", "Move between card rows" },
     { "Enter / Dbl-click", "Jump to target pane" },
-    { "Click / Wheel", "Select agent / move selection" },
-    { "[ ] / PgUp PgDn", "Scroll Message output stream" },
-    { "e", "Expand / collapse tool details & replies" },
-    { "d", "Toggle pane metadata details" },
-    { "x", "Dismiss unread done or exited error" },
-    { "r", "Refresh agent status" },
-    { "?", "Toggle this help overlay" },
-    { "Esc", "Close help, reset scroll/expand, details, or float" },
-    { "q", "Close Agents pane" },
+    { "m", "Switch between live terminal and Steps" },
+    { "i / Click live", "Interact with live terminal" },
+    { "Ctrl+]", "Exit Interact back to board" },
+    { "H J K L / 0", "Pan live view / resume follow" },
+    { "[ ] / PgUp PgDn", "Scroll Steps by line / page" },
+    { "e", "Expand / collapse Steps details" },
+    { "d / x / r", "Details / dismiss / refresh" },
+    { "? / Esc / q", "Help / back / close pane" },
   }
   ui:print(1, 1, accent("Agents — Shortcuts"))
   divider(ui, 2)
@@ -2829,13 +3220,14 @@ end
 local function render_board(inst, ui, sel_idx)
   local h, w = ui.height, ui.width
   inst.hit_rows = {}
-  if h <= 0 or w <= 0 then return end
+  if h <= 0 or w <= 0 then inst.msg_rect = nil; return end
   if inst.help_open then
+    inst.msg_rect = nil
     render_help(ui)
     return
   end
   local total = #inst.items
-  if total == 0 then render_header(inst, ui) return end
+  if total == 0 then inst.msg_rect = nil; render_header(inst, ui); return end
   local now = os.time()
   local y = h >= 5 and render_header(inst, ui) + 1 or 1
   if h < 5 and inst.notice then
@@ -2844,6 +3236,7 @@ local function render_board(inst, ui, sel_idx)
   end
   local available = h - y + 1
   if w < MIN_CARD_WIDTH or available < CARD_ROWS then
+    inst.msg_rect = nil
     local first = math.max(1, sel_idx - available + 1)
     for i = first, math.min(total, first + available - 1) do
       local item = inst.items[i]
@@ -2857,7 +3250,7 @@ local function render_board(inst, ui, sel_idx)
   end
 
   -- Always fit one complete card row. On compact/narrow panes compress Activity first
-  -- so Message retains room for the live step timeline.
+  -- so Message retains room for the live terminal stream or step timeline.
   local desired_reserve = inst.detail_open and 9 or 7
   local min_reserve = inst.detail_open and 7 or 4
   local reserve = 0
@@ -2872,23 +3265,40 @@ local function render_board(inst, ui, sel_idx)
   if activity_rows > 0 and w >= 28 then
     y = render_activity(inst, ui, y, activity_rows, sel_idx)
   end
-  if h - y + 1 >= 3 then render_message(inst, ui, y, sel_idx) end
+  if h - y + 1 >= 3 then
+    render_message(inst, ui, y, sel_idx)
+  else
+    inst.msg_rect = nil
+  end
 end
 
 local function render_footer(inst, ftr, w)
   ftr:fill(bar_bg)
+  if inst.interact then
+    local sel = find_item_by_id(inst, inst.selected_id)
+    local target_name = sel and sel.agent or "agent"
+    ftr:hints({
+      { key = "Ctrl+]", label = "exit" },
+      { key = "Live", label = target_name },
+    })
+    return
+  end
   local hints = {
     { key = w < 56 and "↑↓" or "←→↑↓", label = "move" },
     { key = "Enter", label = "jump" },
-    { key = "d", label = inst.detail_open and "less" or "info" },
   }
-  if w >= 86 then
-    hints[#hints + 1] = { key = "[]", label = "scroll" }
-    hints[#hints + 1] = { key = "e", label = inst.msg_expanded and "compact" or "expand" }
+  if inst.message_mode == "live" then
+    hints[#hints + 1] = { key = "i", label = "interact" }
+    if w >= 48 then hints[#hints + 1] = { key = "m", label = "steps" } end
+  else
+    hints[#hints + 1] = { key = "m", label = "live" }
+    if w >= 48 then hints[#hints + 1] = { key = "[]", label = "scroll" } end
+    if w >= 58 then hints[#hints + 1] = { key = "e", label = inst.msg_expanded and "compact" or "expand" } end
   end
-  if w >= 54 then hints[#hints + 1] = { key = "x", label = "clear" } end
-  if w >= 70 then hints[#hints + 1] = { key = "r", label = "refresh" } end
-  if w >= 62 then hints[#hints + 1] = { key = "?", label = "help" } end
+  if w >= 58 then hints[#hints + 1] = { key = "d", label = inst.detail_open and "less" or "info" } end
+  if w >= 68 then hints[#hints + 1] = { key = "x", label = "clear" } end
+  if w >= 80 then hints[#hints + 1] = { key = "r", label = "refresh" } end
+  if w >= 74 then hints[#hints + 1] = { key = "?", label = "help" } end
   hints[#hints + 1] = { key = "q", label = "quit" }
   ftr:hints(hints)
 end
@@ -2911,6 +3321,7 @@ local NOISE_EVENTS = {
   ["terminal.bell"] = true,
   ["terminal.progress_report"] = true,
   ["terminal.desktop_notification"] = true,
+  ["terminal.size_changed"] = true,
 }
 local WATCHED_EVENTS = {
   "terminal.program_status_changed",
@@ -2922,6 +3333,7 @@ local WATCHED_EVENTS = {
   "terminal.title_changed",
   "terminal.progress_report",
   "terminal.desktop_notification",
+  "terminal.size_changed",
   "block_created",
   "block_closed",
   "window_created",
@@ -2972,7 +3384,7 @@ local function capture_push_anchor(inst, ev_name, ev_bid, payload)
     st = get_live_state(inst, ev_bid, true)
     changed = steps_mod.ingest_event(st, ev_name, payload, now_sec)
   end
-  if st and ev_bid == inst.selected_id then
+  if st and ev_bid == inst.selected_id and inst.message_mode == "steps" then
     local sel_item = find_item_by_id(inst, ev_bid)
     local fp = steps_mod.fingerprint(st, sel_item, now_sec)
     if changed or fp ~= inst.last_live_fp then
@@ -3002,12 +3414,33 @@ for _, ev_name in ipairs(WATCHED_EVENTS) do
     end
     for _, inst in pairs(instances) do
       if not inst.closed then
-        if ev_name == "block_closed" and ev_bid and ev_bid == inst.selected_id and inst.live_timer then
-          cancel_timer(inst.live_timer)
-          inst.live_timer = nil
-        elseif (ev_name == "window_closed" or ev_name == "session_closed" or ev_name == "session_destroyed") and inst.live_timer then
-          cancel_timer(inst.live_timer)
-          inst.live_timer = nil
+        if ev_name == "terminal.size_changed" and ev_bid and inst.vt_cache[ev_bid] then
+          inst.vt_cache[ev_bid].sz_t = 0
+          if ev_bid == inst.selected_id then inst.vt_next_poll = 0 end
+        elseif ev_name == "block_closed" and ev_bid then
+          drop_vt_state(inst, ev_bid)
+          if ev_bid == inst.selected_id then
+            if inst.live_timer then
+              cancel_timer(inst.live_timer)
+              inst.live_timer = nil
+              inst.live_timer_mode = nil
+            end
+            if inst.vt_followup_timer then
+              cancel_timer(inst.vt_followup_timer)
+              inst.vt_followup_timer = nil
+            end
+            exit_interact(inst)
+          end
+        elseif (ev_name == "window_closed" or ev_name == "session_closed" or ev_name == "session_destroyed") then
+          if inst.live_timer then
+            cancel_timer(inst.live_timer)
+            inst.live_timer = nil
+            inst.live_timer_mode = nil
+          end
+          if inst.vt_followup_timer then
+            cancel_timer(inst.vt_followup_timer)
+            inst.vt_followup_timer = nil
+          end
         end
         local scope_match = (inst.scope == "all") or not ev_sid or ev_sid == inst.session_id
         if scope_match then
@@ -3025,10 +3458,357 @@ for _, ev_name in ipairs(WATCHED_EVENTS) do
   end)
 end
 
+-- Verify live scope membership and uncached process-tree agent identity before any input forwarding.
+local function verify_live_agent_target(inst, expected_bind)
+  local bind = expected_bind or inst.interact_target
+  if not bind then
+    local item = find_item_by_id(inst, inst.selected_id)
+    if not item or item.exited or not item.session_id or item.session_id == "" then
+      return nil, "no_live_target"
+    end
+    bind = {
+      block_id = item.block_id,
+      session_id = item.session_id,
+      agent = item.agent,
+      pid = item.pid,
+    }
+  end
+  local bid = bind.block_id
+  if not bid or bid == "" then return nil, "no_live_target" end
+
+  local live_sid
+  if inst.scope == "tab" then
+    local host_sid, _, host_w = locate_host(inst, true)
+    if not host_sid or not host_w then return nil, "out_of_scope" end
+    local in_tab = false
+    for _, blk in ipairs(list_window_blocks(host_w)) do
+      if blk.block_id == bid then
+        in_tab = true
+        break
+      end
+    end
+    if not in_tab then return nil, "out_of_scope" end
+    live_sid = host_sid
+  elseif inst.scope == "session" then
+    local host_sid, host_view = locate_host(inst, true)
+    if not host_sid or not host_view then return nil, "out_of_scope" end
+    if not find_block_in_view(host_view, bid) then return nil, "out_of_scope" end
+    live_sid = host_sid
+  else
+    if bind.session_id and bind.session_id ~= "" then
+      local view = session_view(bind.session_id, true)
+      if find_block_in_view(view, bid) then
+        live_sid = bind.session_id
+      end
+    end
+    if not live_sid then
+      local st, resolved_sid = resolve_block_session(bid)
+      if st == "resolved" and resolved_sid then
+        ensure_attached_all()
+        local view = session_view(resolved_sid, true)
+        if find_block_in_view(view, bid) then
+          live_sid = resolved_sid
+        end
+      end
+    end
+    if not live_sid then return nil, "pane_closed" end
+  end
+
+  -- Always read live uncached process tree to catch execv() / shell exit / agent swap immediately.
+  local proc_info = rex.call("block.method", {
+    session_id = live_sid,
+    block_id = bid,
+    method = "process",
+  })
+  if not proc_info then
+    shared_proc_cache[bid] = nil
+    return nil, "pane_closed"
+  end
+  local live_agent, matched_proc, tree_pids = identify_agent(proc_info)
+  if not live_agent then
+    shared_proc_cache[bid] = nil
+    return nil, "agent_gone"
+  end
+  if bind.agent and live_agent ~= bind.agent then
+    shared_proc_cache[bid] = nil
+    return nil, "agent_changed"
+  end
+  -- Require bound agent PID to remain present in the live process tree (allows normal child subprocesses).
+  if bind.pid and not ((matched_proc and matched_proc.pid == bind.pid) or tree_pids[bind.pid] == true) then
+    shared_proc_cache[bid] = nil
+    return nil, "agent_changed"
+  end
+  shared_proc_cache[bid] = { t = mono_now(), v = proc_info }
+  return {
+    block_id = bid,
+    session_id = live_sid,
+    agent = live_agent,
+    pid = (matched_proc and matched_proc.pid) or bind.pid,
+  }, nil
+end
+
+local function fail_interact(inst, b, reason)
+  local notice = "Pane closed"
+  if reason == "out_of_scope" then
+    notice = "Pane moved out of scope"
+  elseif reason == "agent_gone" then
+    notice = "Agent exited"
+  elseif reason == "agent_changed" then
+    notice = "Agent changed"
+  elseif reason == "no_live_target" then
+    notice = "Select a live agent to interact"
+  end
+  exit_interact(inst, notice)
+  if reason ~= "no_live_target" then
+    schedule_refresh(inst)
+  end
+  if b then b:redraw() end
+  return notice
+end
+
+local function set_message_mode(inst, mode)
+  if mode ~= "live" and mode ~= "steps" then return { ok = false, message_mode = inst.message_mode } end
+  if inst.message_mode == mode then return { ok = true, message_mode = inst.message_mode } end
+  inst.message_mode = mode
+  inst.msg_rect = nil
+  if mode == "steps" then
+    exit_interact(inst)
+    steps_mod.on_select(get_live_state(inst, inst.selected_id, true), os.time())
+  end
+  inst.vt_next_poll = 0
+  sample_selected_active(inst, false)
+  sync_live_timer(inst)
+  inst.render_seq = inst.render_seq + 1
+  inst.block:redraw()
+  return { ok = true, message_mode = inst.message_mode, interact = inst.interact }
+end
+
+local function set_interact(inst, enabled)
+  if not enabled then
+    if exit_interact(inst) then inst.block:redraw() end
+    return { ok = true, interact = false, message_mode = inst.message_mode }
+  end
+  if inst.help_open then inst.help_open = false end
+  local target, reason = verify_live_agent_target(inst, nil)
+  if not target then
+    fail_interact(inst, inst.block, reason)
+    return { ok = false, interact = false, reason = reason }
+  end
+  if inst.message_mode ~= "live" then
+    inst.message_mode = "live"
+  end
+  inst.interact = true
+  inst.interact_target = target
+  inst.notice = nil
+  inst.vt_poll_interval = VT.INTERACT_POLL_SEC
+  inst.vt_next_poll = 0
+  sample_selected_vt(inst, false)
+  sync_live_timer(inst)
+  inst.render_seq = inst.render_seq + 1
+  inst.block:redraw()
+  return { ok = true, interact = true, message_mode = inst.message_mode }
+end
+
+local function pan_vt(inst, dx, dy, follow)
+  if inst.message_mode ~= "live" then return false end
+  if follow == true then
+    inst.vt_follow = true
+    inst.vt_pan_x, inst.vt_pan_y = 0, 0
+  else
+    local ent = inst.selected_id and inst.vt_cache[inst.selected_id]
+    local max_x = ent and ent.max_x or 0
+    local max_y = ent and ent.max_y or 0
+    inst.vt_follow = false
+    inst.vt_pan_x = math.max(0, math.min(max_x, (inst.vt_pan_x or 0) + math.floor(dx or 0)))
+    inst.vt_pan_y = math.max(0, math.min(max_y, (inst.vt_pan_y or 0) + math.floor(dy or 0)))
+  end
+  inst.vt_next_poll = 0
+  sample_selected_vt(inst, false)
+  inst.render_seq = inst.render_seq + 1
+  inst.block:redraw()
+  return true
+end
+
+local function forward_key_to_target(inst, ev)
+  local target, reason = verify_live_agent_target(inst, inst.interact_target)
+  if not target then
+    fail_interact(inst, inst.block, reason)
+    return false
+  end
+  local k = type(ev.key) == "string" and ev.key or ""
+  local txt = type(ev.text) == "string" and ev.text or ""
+  local has_mod = k:find("ctrl+", 1, true) or k:find("alt+", 1, true)
+    or k:find("super+", 1, true) or k:find("cmd+", 1, true)
+  local part
+  if txt ~= "" and not has_mod then
+    part = { text = txt }
+  elseif k ~= "" then
+    part = { key = (k == "esc" and "escape" or k) }
+  else
+    return false
+  end
+  local res = rex.call("block.method", {
+    session_id = target.session_id,
+    block_id = target.block_id,
+    method = "input",
+    args = { parts = { part } },
+  })
+  if not res then
+    fail_interact(inst, inst.block, "pane_closed")
+    return false
+  end
+  inst.vt_follow = true
+  schedule_vt_followup(inst)
+  return true
+end
+
+local function scroll_message(inst, delta)
+  local max_s = inst.msg_max_scroll or 0
+  local cur = inst.msg_scroll or 0
+  local nxt = math.max(0, math.min(max_s, cur + delta))
+  if nxt ~= cur then
+    inst.msg_scroll = nxt
+    inst.render_seq = inst.render_seq + 1
+    inst.block:redraw()
+  end
+  return { msg_scroll = inst.msg_scroll, msg_max_scroll = max_s }
+end
+
+local function toggle_expand(inst)
+  inst.msg_expanded = not inst.msg_expanded
+  inst.msg_scroll = 0
+  inst.render_seq = inst.render_seq + 1
+  inst.block:redraw()
+end
+
+local function handle_key(b, ev)
+  if type(ev) ~= "table" then return false end
+  local inst = get_or_init_instance(b)
+  local k = type(ev.key) == "string" and ev.key or ""
+  local ch = type(ev.text) == "string" and ev.text or ""
+  local k_low = k:lower()
+
+  if inst.interact then
+    if k_low == "ctrl+]" or k_low == "ctrl+bracketright" then
+      set_interact(inst, false)
+      return true
+    end
+    forward_key_to_target(inst, ev)
+    return true
+  end
+
+  if inst.message_mode == "steps" then
+    if k_low == "e" then
+      toggle_expand(inst)
+      return true
+    elseif k == "[" or ch == "[" or k_low == "pageup" then
+      scroll_message(inst, k_low == "pageup" and 3 or 1)
+      return true
+    elseif k == "]" or ch == "]" or k_low == "pagedown" then
+      scroll_message(inst, k_low == "pagedown" and -3 or -1)
+      return true
+    end
+  end
+
+  if k_low == "j" or k_low == "right" or k_low == "l" then
+    if ch == "J" or ch == "L" or k_low == "shift+j" or k_low == "shift+l" then
+      if inst.message_mode == "live" then
+        pan_vt(inst, (ch == "L" or k_low == "shift+l") and 8 or 0, (ch == "J" or k_low == "shift+j") and 3 or 0, false)
+        return true
+      end
+    end
+    move_selection(inst, 1)
+    return true
+  elseif k_low == "k" or k_low == "left" or k_low == "h" then
+    if ch == "K" or ch == "H" or k_low == "shift+k" or k_low == "shift+h" then
+      if inst.message_mode == "live" then
+        pan_vt(inst, (ch == "H" or k_low == "shift+h") and -8 or 0, (ch == "K" or k_low == "shift+k") and -3 or 0, false)
+        return true
+      end
+    end
+    move_selection(inst, -1)
+    return true
+  elseif k_low == "shift+j" then
+    return pan_vt(inst, 0, 3, false)
+  elseif k_low == "shift+k" then
+    return pan_vt(inst, 0, -3, false)
+  elseif k_low == "shift+h" then
+    return pan_vt(inst, -8, 0, false)
+  elseif k_low == "shift+l" then
+    return pan_vt(inst, 8, 0, false)
+  elseif k_low == "pagedown" then
+    local _, mh = estimate_msg_size(inst)
+    return pan_vt(inst, 0, math.max(1, math.floor(mh / 2)), false)
+  elseif k_low == "pageup" then
+    local _, mh = estimate_msg_size(inst)
+    return pan_vt(inst, 0, -math.max(1, math.floor(mh / 2)), false)
+  elseif k == "0" or ch == "0" then
+    return pan_vt(inst, 0, 0, true)
+  elseif k_low == "down" then
+    move_selection(inst, 1, true)
+    return true
+  elseif k_low == "up" then
+    move_selection(inst, -1, true)
+    return true
+  elseif k_low == "enter" then
+    local result = jump_to_item(inst)
+    if result.ok and result.board_layer_id and not inst.image_target then b:close() end
+    return true
+  elseif k_low == "i" and ch ~= "I" then
+    set_interact(inst, true)
+    return true
+  elseif k_low == "m" and ch ~= "M" then
+    set_message_mode(inst, inst.message_mode == "live" and "steps" or "live")
+    return true
+  elseif k_low == "d" then
+    inst.detail_open = not inst.detail_open
+    inst.render_seq = inst.render_seq + 1
+    b:redraw()
+    return true
+  elseif k == "?" or ch == "?" then
+    inst.help_open = not inst.help_open
+    inst.render_seq = inst.render_seq + 1
+    b:redraw()
+    return true
+  elseif k_low == "esc" or k_low == "escape" then
+    if inst.help_open then
+      inst.help_open = false
+      inst.render_seq = inst.render_seq + 1
+      b:redraw()
+    elseif inst.message_mode == "steps" and (inst.msg_scroll > 0 or inst.msg_expanded) then
+      inst.msg_scroll = 0
+      inst.msg_expanded = false
+      inst.render_seq = inst.render_seq + 1
+      b:redraw()
+    elseif inst.detail_open then
+      inst.detail_open = false
+      inst.render_seq = inst.render_seq + 1
+      b:redraw()
+    elseif inst.scope == "all" and not inst.image_target then
+      b:close()
+    end
+    return true
+  elseif k_low == "x" then
+    dismiss_item(inst)
+    return true
+  elseif k_low == "r" then
+    inst.notice = nil
+    refresh_instance(inst, true)
+    inst.render_seq = inst.render_seq + 1
+    b:redraw()
+    return true
+  elseif k_low == "q" then
+    b:close()
+    return true
+  end
+  return false
+end
+
 local bt = rex.block_type{
   name = FLAVOR,
   title = "Agents",
   description = "Live status of coding agents across a tab, session, or all Rex sessions",
+  key = handle_key,
   draw = function(b, ui)
     local inst = get_or_init_instance(b)
     if inst.width ~= ui.width or inst.height ~= ui.height then
@@ -3060,22 +3840,31 @@ local bt = rex.block_type{
     local inst = instances[b.id]
     if not inst then return end
     inst.closed = true
+    inst.interact = false
+    inst.interact_target = nil
+    inst.swallow_mouse_gesture = nil
     inst.stats.closed = inst.stats.closed + 1
     cancel_timer(inst.debounce_timer)
     cancel_timer(inst.fallback_timer)
     cancel_timer(inst.live_timer)
+    cancel_timer(inst.vt_followup_timer)
     cancel_timer(inst.anim_timer)
     inst.debounce_timer = nil
     inst.fallback_timer = nil
     inst.live_timer = nil
+    inst.live_timer_mode = nil
+    inst.vt_followup_timer = nil
     inst.anim_timer = nil
     inst.debounce_armed = false
     inst.live_steps = {}
     inst.live_order = {}
+    inst.vt_cache = {}
+    inst.vt_order = {}
+    inst.msg_rect = nil
     inst.stats.live_format_targets = {}
     last_closed_stats[b.id] = inst.stats
     last_closed_order[#last_closed_order + 1] = b.id
-    if #last_closed_order > MAX_CLOSED_STATS then
+    if #last_closed_order > MAX.CLOSED_STATS then
       local old_id = table.remove(last_closed_order, 1)
       if old_id then last_closed_stats[old_id] = nil end
     end
@@ -3095,8 +3884,78 @@ bt.on.resize = function(b, ev)
     if ev.height then inst.height = ev.height end
     inst.mode = (inst.width < 60) and "narrow" or "wide"
   end
+  inst.vt_next_poll = 0
   inst.render_seq = inst.render_seq + 1
   b:redraw()
+end
+
+bt.on.paste = function(b, ev)
+  local inst = get_or_init_instance(b)
+  if not inst.interact or type(ev) ~= "table" or type(ev.text) ~= "string" then
+    return false
+  end
+  local target, reason = verify_live_agent_target(inst, inst.interact_target)
+  if not target then
+    fail_interact(inst, b, reason)
+    return true
+  end
+  local res = rex.call("block.method", {
+    session_id = target.session_id,
+    block_id = target.block_id,
+    method = "input",
+    args = { parts = { { paste = ev.text } } },
+  })
+  if not res then
+    fail_interact(inst, b, "pane_closed")
+    return true
+  end
+  inst.vt_follow = true
+  schedule_vt_followup(inst)
+  return true
+end
+
+local function target_mouse_reporting(sid, bid)
+  local res = rex.call("block.method", { session_id = sid, block_id = bid, method = "modes" })
+  if not res or type(res.modes) ~= "table" then return false end
+  for _, m in ipairs(res.modes) do
+    if m.set and (m.number == 1000 or m.number == 1002 or m.number == 1003) then
+      return true
+    end
+  end
+  return false
+end
+
+local function forward_wheel_event(inst, b, x, y, dx, dy, mods)
+  local r = inst.msg_rect
+  local in_msg = (inst.message_mode == "live" and r and x and y
+    and x >= r.x1 and x <= r.x1 + r.w - 1
+    and y >= r.y1 and y <= r.y1 + r.h - 1)
+  if not in_msg then return false, "out_of_msg" end
+  if not inst.interact then
+    pan_vt(inst, dx ~= 0 and (dx > 0 and 4 or -4) or 0, dy ~= 0 and (dy > 0 and 3 or -3) or 0, false)
+    return true, nil
+  end
+  local target, reason = verify_live_agent_target(inst, inst.interact_target)
+  if not target then
+    fail_interact(inst, b, reason)
+    return false, reason
+  end
+  local ent = inst.vt_cache[target.block_id]
+  local tx0 = math.floor(x - r.x1) + (ent and ent.sx or 0)
+  local ty0 = math.floor(y - r.y1) + (ent and ent.sy or 0)
+  if target_mouse_reporting(target.session_id, target.block_id) then
+    local payload = { x = tx0, y = ty0, delta_y = dy, delta_x = dx }
+    if type(mods) == "string" and mods ~= "" then payload.mods = mods end
+    rex.call("block.event", {
+      session_id = target.session_id,
+      block_id = target.block_id,
+      event = { type = "wheel", payload = payload },
+    })
+    schedule_vt_followup(inst)
+  else
+    pan_vt(inst, dx ~= 0 and (dx > 0 and 4 or -4) or 0, dy ~= 0 and (dy > 0 and 3 or -3) or 0, false)
+  end
+  return true, nil
 end
 
 bt.on.mouse = function(b, ev)
@@ -3112,6 +3971,83 @@ bt.on.mouse = function(b, ev)
     end
     return false
   end
+
+  -- Swallow the remainder (motion/release) of the click gesture that entered Interact mode.
+  if inst.swallow_mouse_gesture then
+    if kind == "move" or kind == "motion" or kind == "drag" then
+      return true
+    elseif kind == "release" then
+      inst.swallow_mouse_gesture = nil
+      return true
+    elseif kind == "press" then
+      inst.swallow_mouse_gesture = nil
+    end
+  end
+
+  local r = inst.msg_rect
+  local in_msg = (inst.message_mode == "live" and r and x and y
+    and x >= r.x1 and x <= r.x1 + r.w - 1
+    and y >= r.y1 and y <= r.y1 + r.h - 1)
+
+  if in_msg then
+    if not inst.interact then
+      if kind == "press" and ev.button == "left" then
+        -- First click focuses into Interact mode without forwarding (swallows full gesture).
+        local res = set_interact(inst, true)
+        if res and res.interact then
+          inst.swallow_mouse_gesture = { button = ev.button or "left" }
+        end
+        return true
+      elseif kind == "wheel" then
+        local dy = tonumber(ev.dy) or 0
+        local dx = tonumber(ev.dx) or 0
+        if dy ~= 0 or dx ~= 0 then
+          pan_vt(inst, dx ~= 0 and (dx > 0 and 4 or -4) or 0, dy ~= 0 and (dy > 0 and 3 or -3) or 0, false)
+          return true
+        end
+      end
+    else
+      local target, reason = verify_live_agent_target(inst, inst.interact_target)
+      if not target then
+        fail_interact(inst, b, reason)
+        return true
+      end
+      local ent = inst.vt_cache[target.block_id]
+      local sx = ent and ent.sx or 0
+      local sy = ent and ent.sy or 0
+      local tx0 = math.floor(x - r.x1) + sx
+      local ty0 = math.floor(y - r.y1) + sy
+      if kind == "wheel" then
+        local dy = tonumber(ev.dy) or 0
+        local dx = tonumber(ev.dx) or 0
+        if dy ~= 0 or dx ~= 0 then
+          forward_wheel_event(inst, b, x, y, dx, dy, ev.mods)
+        end
+        return true
+      else
+        local action
+        if kind == "press" then
+          action = "press"
+        elseif kind == "release" then
+          action = "release"
+        elseif kind == "move" or kind == "motion" or kind == "drag" then
+          action = "motion"
+        end
+        if action then
+          local payload = { action = action, button = ev.button or "left", x = tx0, y = ty0 }
+          if type(ev.mods) == "string" and ev.mods ~= "" then payload.mods = ev.mods end
+          rex.call("block.event", {
+            session_id = target.session_id,
+            block_id = target.block_id,
+            event = { type = "mouse", payload = payload },
+          })
+          schedule_vt_followup(inst)
+        end
+        return true
+      end
+    end
+  end
+
   if kind == "wheel" then
     local dy = tonumber(ev.dy)
     if dy and dy ~= 0 then
@@ -3120,23 +4056,21 @@ bt.on.mouse = function(b, ev)
     end
     return false
   end
+  if kind == "release" and inst.interact then
+    return true
+  end
   if kind == "press" and ev.button == "left" and x and y then
+    local exited = false
+    if inst.interact then
+      exited = exit_interact(inst)
+    end
     for _, h in ipairs(inst.hit_rows or {}) do
       if x >= h.x1 and x <= h.x2 and y >= h.y1 and y <= h.y2 then
         local now_m = mono_now()
         local is_double = (inst.last_click_id == h.block_id) and (now_m - inst.last_click_t <= DOUBLE_CLICK_SEC)
-        if inst.selected_id ~= h.block_id then
-          inst.msg_scroll = 0
-          inst.msg_max_scroll = 0
-        end
-        inst.selected_id = h.block_id
         inst.last_click_id = h.block_id
         inst.last_click_t = now_m
-        inst.notice = nil
-        steps_mod.on_select(get_live_state(inst, inst.selected_id, true), os.time())
-        sample_selected_live(inst, false)
-        sync_live_timer(inst)
-        inst.render_seq = inst.render_seq + 1
+        select_agent(inst, h.block_id)
         if is_double then
           local result = jump_to_item(inst, h.block_id)
           if result.ok and result.board_layer_id and not inst.image_target then b:close() end
@@ -3146,98 +4080,126 @@ bt.on.mouse = function(b, ev)
         return true
       end
     end
+    if exited then
+      b:redraw()
+      return true
+    end
   end
   return false
 end
 
-bt.keys["j"] = function(b) move_selection(get_or_init_instance(b), 1) end
-bt.keys["k"] = function(b) move_selection(get_or_init_instance(b), -1) end
-bt.keys["right"] = bt.keys["j"]
-bt.keys["left"] = bt.keys["k"]
-bt.keys["l"] = bt.keys["right"]
-bt.keys["h"] = bt.keys["left"]
-bt.keys["down"] = function(b) move_selection(get_or_init_instance(b), 1, true) end
-bt.keys["up"] = function(b) move_selection(get_or_init_instance(b), -1, true) end
-bt.keys["enter"] = function(b)
-  local inst = get_or_init_instance(b)
-  local result = jump_to_item(inst)
-  if result.ok and result.board_layer_id and not inst.image_target then b:close() end
-end
-local function scroll_message(inst, delta)
-  local max_s = inst.msg_max_scroll or 0
-  local cur = inst.msg_scroll or 0
-  local nxt = math.max(0, math.min(max_s, cur + delta))
-  if nxt ~= cur then
-    inst.msg_scroll = nxt
-    inst.render_seq = inst.render_seq + 1
-    inst.block:redraw()
-  end
-  return { msg_scroll = inst.msg_scroll, msg_max_scroll = max_s }
-end
-
-bt.keys["["] = function(b) scroll_message(get_or_init_instance(b), 1) end
-bt.keys["]"] = function(b) scroll_message(get_or_init_instance(b), -1) end
-bt.keys["pageup"] = function(b) scroll_message(get_or_init_instance(b), 3) end
-bt.keys["pagedown"] = function(b) scroll_message(get_or_init_instance(b), -3) end
-bt.keys["e"] = function(b)
-  local inst = get_or_init_instance(b)
-  inst.msg_expanded = not inst.msg_expanded
-  inst.msg_scroll = 0
-  inst.render_seq = inst.render_seq + 1
-  b:redraw()
-end
-bt.keys["d"] = function(b)
-  local inst = get_or_init_instance(b)
-  inst.detail_open = not inst.detail_open
-  inst.render_seq = inst.render_seq + 1
-  b:redraw()
-end
-bt.keys["?"] = function(b)
-  local inst = get_or_init_instance(b)
-  inst.help_open = not inst.help_open
-  inst.render_seq = inst.render_seq + 1
-  b:redraw()
-end
-bt.keys["escape"] = function(b)
-  local inst = get_or_init_instance(b)
-  if inst.help_open then
-    inst.help_open = false
-    inst.render_seq = inst.render_seq + 1
-    b:redraw()
-  elseif (inst.msg_scroll or 0) > 0 or inst.msg_expanded then
-    inst.msg_scroll = 0
-    inst.msg_expanded = false
-    inst.render_seq = inst.render_seq + 1
-    b:redraw()
-  elseif inst.detail_open then
-    inst.detail_open = false
-    inst.render_seq = inst.render_seq + 1
-    b:redraw()
-  elseif inst.scope == "all" and not inst.image_target then
-    b:close()
-  end
-end
-bt.keys["x"] = function(b) dismiss_item(get_or_init_instance(b)) end
-bt.keys["r"] = function(b)
-  local inst = get_or_init_instance(b)
-  inst.notice = nil
-  refresh_instance(inst, true)
-  inst.render_seq = inst.render_seq + 1
-  b:redraw()
-end
-bt.keys["q"] = function(b) b:close() end
-
 -- Report the image slots reserved during the latest draw.
 bt.methods["image_frame"] = {
-  description = "Return the presentation block ID and the current PNG placements.",
+  description = "Return the presentation block ID, interact state, and current PNG placements.",
   run = function(b)
     local inst = get_or_init_instance(b)
     return {
       target = inst.image_target,
       seq = inst.render_seq,
       draw_seq = inst.draw_seq,
+      interact = inst.interact == true,
+      message_mode = inst.message_mode,
+      msg_rect = inst.msg_rect,
       images = rex.json.array(inst.images or {}),
     }
+  end,
+}
+
+bt.methods["set_message_mode"] = {
+  description = "Switch Message panel between live terminal stream and steps summary.",
+  args = { mode = "string" },
+  run = function(b, args)
+    return set_message_mode(get_or_init_instance(b), args.mode)
+  end,
+}
+
+bt.methods["set_interact"] = {
+  description = "Enter or exit Interact mode for the selected live agent.",
+  args = { enabled = "boolean" },
+  run = function(b, args)
+    return set_interact(get_or_init_instance(b), args.enabled == true)
+  end,
+}
+
+bt.methods["vt_pan"] = {
+  description = "Pan or scroll the live terminal Message viewport, or re-enable follow mode.",
+  args = { dx = "number?", dy = "number?", follow = "boolean?" },
+  run = function(b, args)
+    local inst = get_or_init_instance(b)
+    local ok = pan_vt(inst, args.dx, args.dy, args.follow)
+    return {
+      ok = ok,
+      vt_follow = inst.vt_follow == true,
+      vt_pan_x = inst.vt_pan_x,
+      vt_pan_y = inst.vt_pan_y,
+    }
+  end,
+}
+
+bt.methods["interact_write"] = {
+  description = "Forward raw terminal bytes to the bound live agent while in Interact mode.",
+  args = { data = "string" },
+  run = function(b, args)
+    local inst = get_or_init_instance(b)
+    if not inst.interact then return { ok = false, reason = "not_interacting" } end
+    local target, reason = verify_live_agent_target(inst, inst.interact_target)
+    if not target then
+      fail_interact(inst, b, reason)
+      return { ok = false, reason = reason }
+    end
+    local res = rex.call("block.method", {
+      session_id = target.session_id,
+      block_id = target.block_id,
+      method = "write",
+      args = { data = args.data or "" },
+    })
+    if not res then
+      fail_interact(inst, b, "pane_closed")
+      return { ok = false, reason = "write_failed" }
+    end
+    inst.vt_follow = true
+    schedule_vt_followup(inst)
+    return { ok = true, bytes_written = res.bytes_written }
+  end,
+}
+
+bt.methods["interact_paste"] = {
+  description = "Forward a bracketed-paste-aware paste payload to the bound live agent.",
+  args = { text = "string" },
+  run = function(b, args)
+    local inst = get_or_init_instance(b)
+    if not inst.interact then return { ok = false, reason = "not_interacting" } end
+    local target, reason = verify_live_agent_target(inst, inst.interact_target)
+    if not target then
+      fail_interact(inst, b, reason)
+      return { ok = false, reason = reason }
+    end
+    local res = rex.call("block.method", {
+      session_id = target.session_id,
+      block_id = target.block_id,
+      method = "input",
+      args = { parts = { { paste = args.text or "" } } },
+    })
+    if not res then
+      fail_interact(inst, b, "pane_closed")
+      return { ok = false, reason = "paste_failed" }
+    end
+    inst.vt_follow = true
+    schedule_vt_followup(inst)
+    return { ok = true, bytes_written = res.bytes_written }
+  end,
+}
+
+bt.methods["interact_wheel"] = {
+  description = "Forward horizontal or vertical wheel input at 1-based viewport coordinates.",
+  args = { x = "number", y = "number", delta_x = "number?", delta_y = "number?", mods = "string?" },
+  run = function(b, args)
+    local inst = get_or_init_instance(b)
+    local ok, reason = forward_wheel_event(
+      inst, b, tonumber(args.x), tonumber(args.y),
+      tonumber(args.delta_x) or 0, tonumber(args.delta_y) or 0, args.mods
+    )
+    return { ok = ok, reason = reason }
   end,
 }
 
@@ -3265,43 +4227,16 @@ bt.methods["select"] = {
   args = { block_id = "string?", index = "number?" },
   run = function(b, args)
     local inst = get_or_init_instance(b)
+    local item
     if args.block_id and args.block_id ~= "" then
-      for _, it in ipairs(inst.items) do
-        if it.block_id == args.block_id then
-          if inst.selected_id ~= it.block_id then
-            inst.msg_scroll = 0
-            inst.msg_max_scroll = 0
-          end
-          inst.selected_id = it.block_id
-          steps_mod.on_select(get_live_state(inst, inst.selected_id, true), os.time())
-          sample_selected_live(inst, false)
-          sync_live_timer(inst)
-          inst.render_seq = inst.render_seq + 1
-          b:redraw()
-          return { ok = true, selected_id = inst.selected_id }
-        end
-      end
-      return { ok = false, selected_id = inst.selected_id }
+      item = find_item_by_id(inst, args.block_id)
+    elseif args.index then
+      item = inst.items[math.floor(args.index)]
     end
-    if args.index then
-      local idx = math.floor(args.index)
-      if idx >= 1 and idx <= #inst.items then
-        local target_id = inst.items[idx].block_id
-        if inst.selected_id ~= target_id then
-          inst.msg_scroll = 0
-          inst.msg_max_scroll = 0
-        end
-        inst.selected_id = target_id
-        steps_mod.on_select(get_live_state(inst, inst.selected_id, true), os.time())
-        sample_selected_live(inst, false)
-        sync_live_timer(inst)
-        inst.render_seq = inst.render_seq + 1
-        b:redraw()
-        return { ok = true, selected_id = inst.selected_id }
-      end
-      return { ok = false, selected_id = inst.selected_id }
-    end
-    return { ok = false, selected_id = inst.selected_id }
+    if not item then return { ok = false, selected_id = inst.selected_id } end
+    select_agent(inst, item.block_id)
+    b:redraw()
+    return { ok = true, selected_id = inst.selected_id }
   end,
 }
 
@@ -3320,10 +4255,7 @@ bt.methods["toggle_expand"] = {
   description = "Toggle expanded tool details and replies in Message.",
   run = function(b)
     local inst = get_or_init_instance(b)
-    inst.msg_expanded = not inst.msg_expanded
-    inst.msg_scroll = 0
-    inst.render_seq = inst.render_seq + 1
-    b:redraw()
+    toggle_expand(inst)
     return { msg_expanded = inst.msg_expanded }
   end,
 }
