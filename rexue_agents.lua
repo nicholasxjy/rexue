@@ -58,17 +58,6 @@ local VALID_KINDS = {
   auth = true,
 }
 
-local SEL_BG_COLOR = { light = "#e2e8f0", dark = "#1f2937" }
-local BAR_BG_COLOR = { light = "#f3f4f6", dark = "#111827" }
-local MUTED_COLOR = { light = "#64748b", dark = "#94a3b8" }
-local UNREAD_COLOR = { light = "#0284c7", dark = "#38bdf8" }
-local WORKING_FG = { light = "#15803d", dark = "#22c55e" }
-local WORKING_SPARK_FG = { light = "#16a34a", dark = "#4ade80" }
-local BLOCKED_FG = { light = "#b45309", dark = "#f59e0b" }
-local BLOCKED_ALERT_FG = { light = "#dc2626", dark = "#ef4444" }
-local ERROR_FG = { light = "#b91c1c", dark = "#ef4444" }
-local DONE_FG = { light = "#0369a1", dark = "#38bdf8" }
-
 -- Memoized style cache so redraws and animation frames never allocate new style objects.
 local style_cache = {}
 local function color_key(c)
@@ -92,23 +81,17 @@ local function cached_style(fg, bg, is_bold, is_dim)
   return st
 end
 
-local bold = cached_style(nil, nil, true, false)
-local dim = cached_style(nil, nil, false, true)
-local bar_bg = cached_style(nil, BAR_BG_COLOR, false, false)
-local sel_bg = cached_style(nil, SEL_BG_COLOR, false, false)
-local muted = cached_style(MUTED_COLOR, nil, false, false)
-
--- Symbolic terminal-theme palette for the Message section (zero hardcoded RGB).
+-- Unified symbolic terminal-theme palette for all Agents panels (zero hardcoded RGB).
 -- Mirrors rexue_diff.lua's build_terminal_palette(): Rex resolves "default" and
 -- { light = i, dark = i + 8 } dynamically on OSC 997 / set_theme switches.
-local function build_message_palette()
+local function build_ui_palette()
   local S = rex.tui.style
   local function ansi(index)
     return { light = index, dark = index + 8 }
   end
   local red, green, yellow = ansi(1), ansi(2), ansi(3)
   local blue, magenta, cyan = ansi(4), ansi(5), ansi(6)
-  return {
+  local p = {
     plain        = S{},
     strong       = S{ bold = true },
     dim          = S{ dim = true },
@@ -126,13 +109,14 @@ local function build_message_palette()
     tool_verb    = S{ fg = magenta, bold = true },
     tool_verb_d  = S{ fg = magenta },
 
-    badge_action = S{ fg = yellow, reverse = true, bold = true },
-    badge_err    = S{ fg = red, reverse = true, bold = true },
-    badge_stale  = S{ fg = yellow, reverse = true },
-    badge_work   = S{ fg = green, bold = true },
-    badge_done   = S{ fg = cyan, bold = true },
-    badge_idle   = S{ dim = true },
-    badge_scroll = S{ fg = blue, reverse = true },
+    badge_action   = S{ fg = yellow, reverse = true, bold = true },
+    badge_err      = S{ fg = red, reverse = true, bold = true },
+    badge_stale    = S{ fg = yellow, reverse = true },
+    badge_work     = S{ fg = green, bold = true },
+    badge_done     = S{ fg = cyan, bold = true },
+    badge_idle     = S{ dim = true },
+    badge_scroll   = S{ fg = blue, reverse = true },
+    badge_interact = S{ fg = blue, reverse = true, bold = true },
 
     cue_action   = S{ fg = yellow, reverse = true, bold = true },
     cue_err      = S{ fg = red, reverse = true, bold = true },
@@ -151,36 +135,60 @@ local function build_message_palette()
     bar_err      = S{ fg = red },
     bar_empty    = S{ dim = true },
     bar_stale    = S{ fg = yellow },
+
+    sel_row      = S{ reverse = true },
+    sel_row_bold = S{ reverse = true, bold = true },
+    sel_marks = {
+      working_hi  = S{ fg = green, reverse = true, bold = true },
+      working_lo  = S{ fg = green, reverse = true },
+      blocked_hi  = S{ fg = red, reverse = true, bold = true },
+      blocked_lo  = S{ fg = yellow, reverse = true, bold = true },
+      error       = S{ fg = red, reverse = true, bold = true },
+      done_unread = S{ fg = cyan, reverse = true, bold = true },
+      done        = S{ fg = cyan, reverse = true },
+      muted       = S{ reverse = true },
+    },
+    agent = {},
   }
+  p.state = {
+    blocked = p.warn_plain,
+    error   = p.err_plain,
+    working = p.working_dim,
+    done    = p.done_dim,
+    idle    = p.dim,
+    unknown = p.dim,
+  }
+  p.state_sel = {
+    blocked = p.warn,
+    error   = p.err,
+    working = p.working,
+    done    = p.done,
+    idle    = p.plain,
+    unknown = p.plain,
+  }
+  for i = 1, 6 do
+    local c = ansi(i)
+    p.agent[i] = {
+      normal    = S{ fg = c, bold = true },
+      underline = S{ fg = c, bold = true, underline = true },
+      pill      = S{ fg = c, reverse = true, bold = true },
+    }
+  end
+  return p
 end
-local MSG_P = build_message_palette()
+local P = build_ui_palette()
+local MSG_P = P
 
-local pill_style = cached_style(
-  { light = "#92400e", dark = "#fde68a" },
-  { light = "#fef3c7", dark = "#451a03" },
-  true,
-  false
-)
-
-local STATE_FG = {
-  blocked = BLOCKED_FG,
-  error = ERROR_FG,
-  working = WORKING_FG,
-  done = DONE_FG,
-  idle = MUTED_COLOR,
-  unknown = MUTED_COLOR,
+-- Keep the same CLI ANSI slots in the roster, activity feed, and Dev strip.
+local AGENT_ANSI = {
+  grok     = 1,
+  codex    = 2,
+  agy      = 3,
+  claude   = 4,
+  opencode = 5,
+  pi       = 6,
 }
-
--- Keep the same CLI colors in the roster and activity feed.
-local AGENT_HUE = {
-  agy = 46,
-  claude = 28,
-  codex = 150,
-  pi = 196,
-  opencode = 262,
-  grok = 350,
-}
-local FALLBACK_HUES = { 12, 150, 262, 330, 196, 228, 96, 28, 290, 175, 350, 60 }
+local FALLBACK_ANSI = { 4, 2, 5, 6, 3, 1 }
 
 local function hash_name(s)
   local h = 7
@@ -190,37 +198,16 @@ local function hash_name(s)
   return h
 end
 
-local function hue_for_agent(agent, state)
-  if state == "error" then return 4 end
-  if state == "unknown" then return 215 end
-  local h = AGENT_HUE[agent]
-  if h then return h end
-  return FALLBACK_HUES[(hash_name(tostring(agent or "agent")) % #FALLBACK_HUES) + 1]
+local function agent_ansi_index(agent, state)
+  if state == "error" then return 1 end
+  if state == "unknown" then return 4 end
+  local idx = AGENT_ANSI[agent]
+  if idx then return idx end
+  return FALLBACK_ANSI[(hash_name(tostring(agent or "agent")) % #FALLBACK_ANSI) + 1]
 end
 
-local function shift_hue(h, target, amt)
-  local d = ((target - h + 540.0) % 360.0) - 180.0
-  return h + d * amt
-end
-
-local function hsl_to_rgb(h, s, l)
-  h = ((h % 360.0) + 360.0) % 360.0
-  s = s / 100.0
-  l = l / 100.0
-  local a = s * math.min(l, 1.0 - l)
-  local function f(n)
-    local k = (n + h / 30.0) % 12.0
-    return l - a * math.max(-1.0, math.min(k - 3.0, math.min(9.0 - k, 1.0)))
-  end
-  return {
-    math.floor(f(0) * 255 + 0.5),
-    math.floor(f(8) * 255 + 0.5),
-    math.floor(f(4) * 255 + 0.5),
-  }
-end
-
-local function rgb_hex(rgb)
-  return string.format("#%02x%02x%02x", rgb[1], rgb[2], rgb[3])
+local function agent_style(agent, variant)
+  return P.agent[agent_ansi_index(agent)][variant or "normal"]
 end
 
 -- In agy the queen occupies 12×6 terminal cells and each member occupies 6×3.
@@ -228,19 +215,6 @@ end
 local QUEEN_WIDTH, QUEEN_ROWS = 12, 6
 local BEE_WIDTH, CARD_ROWS, MIN_CARD_WIDTH = 6, 3, 28
 local CARD_TEXT = 2 + BEE_WIDTH + 1
-local ACCENT = { light = "#2563a8", dark = "#89baff" }
-local RULE_COLOR = { light = "#c3cbd6", dark = "#465367" }
-local accent = cached_style(ACCENT, nil, true, false)
-local rule = cached_style(RULE_COLOR, nil, false, false)
-local live = cached_style(WORKING_FG, nil, false, false)
-
-local function hue_color(h, s, l)
-  return rgb_hex(hsl_to_rgb(h, s, l))
-end
-
-local function agent_color(h, s, light, dark)
-  return { light = hue_color(h, s, light), dark = hue_color(h, s, dark) }
-end
 
 -- One character represents one pixel. Two adjacent scanlines share a cell.
 local QUEEN = {
@@ -257,13 +231,22 @@ local QUEEN = {
   "....oooo....",
   "............",
 }
-local QUEEN_COLORS = {
-  g = "#ffe08a", c = "#e5a429", r = "#ed5875",
-  h = "#ffdc67", H = "#fff0b4", m = "#f9bd3c", s = "#cf7730",
-  k = "#483238", o = "#723d2a", E = "#191520", b = "#f38b84",
-  w = { light = "#d9eeff", dark = "#dceaff" },
-  e = { light = "#8ba4bf", dark = "#93accb" },
-}
+local QUEEN_COLORS = (function()
+  local gold_adapt = { light = 3, dark = 11 }
+  local gold = 3
+  local gold_hi = 11
+  local ruby = { light = 1, dark = 9 }
+  local blush = { light = 5, dark = 13 }
+  local ink = 0
+  local wing = { light = 6, dark = 14 }
+  local edge = { light = 4, dark = 6 }
+  return {
+    g = gold_adapt, c = gold, r = ruby,
+    h = gold, H = gold_hi, m = gold, s = gold,
+    k = ink, o = ink, E = ink, b = blush,
+    w = wing, e = edge,
+  }
+end)()
 
 -- Short Dev strips need a whole crown, not a crop of the six-row queen.
 local queen_sprites = {
@@ -288,7 +271,7 @@ local function ensure_queen_cells(rows)
       local a = QUEEN_COLORS[upper:sub(col, col)]
       local b = QUEEN_COLORS[lower:sub(col, col)]
       if a or b then
-        local ch = a == b and "█" or (a and "▀" or "▄")
+        local ch = color_key(a) == color_key(b) and "█" or (a and "▀" or "▄")
         cells[#cells + 1] = { col - 1, row - 1, cached_style(a or b, a and b or nil, false, false)(ch) }
       end
     end
@@ -312,51 +295,45 @@ end
 -- Quadrants keep the antennae, wing tips, eye and stinger distinct at six columns.
 -- Each pose is built once. Only the top row changes between the two flight frames.
 local bee_cache = {}
-local function member_bee(agent, state, frame, selected)
+local function member_bee(agent, state, frame)
   local flying = state == "working" or state == "blocked"
   local down = flying and frame == 1
-  local key = table.concat({agent, state, down and "1" or "0", selected and "1" or "0"}, "|")
+  local key = table.concat({ agent, state, down and "1" or "0" }, "|")
   if bee_cache[key] then return bee_cache[key] end
 
-  local hue = hue_for_agent(agent, state)
+  local idx = agent_ansi_index(agent, state)
   local quiet = state == "idle" or state == "unknown"
-  local bg = selected and SEL_BG_COLOR or nil
-  local body = agent_color(hue, quiet and 44 or 81, 54, 62)
-  local hi = agent_color(shift_hue(hue, 55, 0.16), quiet and 52 or 90, 70, 76)
-  local shadow = agent_color(hue, quiet and 36 or 72, 43, 48)
-  local ink = agent_color(hue, 22, 17, 15)
-  local tip = agent_color(hue, 46, 23, 54)
-  local wing = { light = "#add5fa", dark = "#c9e4ff" }
-  local edge = { light = "#7399c5", dark = "#879fbd" }
-  local function cell(ch, fg, back)
-    return cached_style(fg, back or bg, false, false)(ch)
+  local body = idx
+  local hi = quiet and idx or (idx + 8)
+  local ink = 0
+  local wing = { light = 6, dark = 14 }
+  local edge = { light = 4, dark = 6 }
+  local function cell(ch, fg, back, is_dim)
+    return cached_style(fg, back, false, is_dim)(ch)
   end
   local blank = cell(" ")
-  local top = { blank, cell("▖", tip), cell("▖", tip), cell("▟", wing), cell("▜", edge), blank }
+  local tip_l = cell("▖", nil, nil, true)
+  local top = { blank, tip_l, tip_l, cell("▟", wing), cell("▜", edge), blank }
   if down then
     top[4], top[5], top[6] = cell("▄", wing), cell("▄", edge), cell("▖", edge)
   elseif not flying and state ~= "error" then
     top[4], top[5] = cell("▄", edge), cell("▄", wing)
   end
   local face = state == "idle" and "▄" or "▖"
-  if state == "idle" then top[1] = cell("z", MUTED_COLOR) end
+  if state == "idle" then top[1] = cell("z", nil, nil, true) end
   local middle = {
-    cell("▗", body), cell(face, ink, hi), cell("▘", hi, body),
-    cell("█", ink, ink), cell("█", body, body), cell("▖", tip),
+    cell("▗", body, nil, quiet), cell(face, ink, hi), cell("▘", hi, body),
+    cell("█", ink, ink), cell("█", body, body, quiet), cell("▖", nil, nil, true),
   }
-  local bottom = { blank, cell("▀", shadow), cell("▀", shadow), cell("▀", ink), cell("▀", shadow), blank }
+  local bottom = { blank, cell("▀", body, nil, true), cell("▀", body, nil, true), cell("▀", ink), cell("▀", body, nil, true), blank }
   if state == "error" then
-    top = { blank, cell("▄", shadow), cell("▄", shadow), cell("▄", ink), cell("▄", shadow), blank }
-    middle[1], middle[2], middle[3], middle[6] = cell("▝", body), cell("▘", ink, hi), cell("▖", hi, body), cell("▘", tip)
-    bottom = { blank, cell("▘", tip), cell("▘", tip), cell("▜", wing), cell("▟", edge), blank }
+    top = { blank, cell("▄", body, nil, true), cell("▄", body, nil, true), cell("▄", ink), cell("▄", body, nil, true), blank }
+    middle[1], middle[2], middle[3], middle[6] = cell("▝", body, nil, quiet), cell("▘", ink, hi), cell("▖", hi, body), cell("▘", nil, nil, true)
+    bottom = { blank, cell("▘", nil, nil, true), cell("▘", nil, nil, true), cell("▜", wing), cell("▟", edge), blank }
   end
   local bee = { top, middle, bottom }
   bee_cache[key] = bee
   return bee
-end
-
-local function row_bg(is_sel)
-  return is_sel and SEL_BG_COLOR or nil
 end
 
 local mark_cache = {}
@@ -364,29 +341,34 @@ local function state_mark(state, anim_frame, unread, is_sel)
   local key = (state or "unknown") .. (anim_frame == 1 and "1" or "0") .. (unread and "u" or "_") .. (is_sel and "s" or "_")
   local cached = mark_cache[key]
   if cached then return cached end
-  local bg = row_bg(is_sel)
   local out
-  if state == "working" then
-    if anim_frame == 1 then
-      out = cached_style(WORKING_SPARK_FG, bg, true, false)("•")
+  if is_sel then
+    local sm = P.sel_marks
+    if state == "working" then
+      out = (anim_frame == 1) and sm.working_lo("•") or sm.working_hi("●")
+    elseif state == "blocked" then
+      out = (anim_frame == 1) and sm.blocked_lo("!") or sm.blocked_hi("!")
+    elseif state == "error" then
+      out = sm.error("✕")
+    elseif state == "done" then
+      out = unread and sm.done_unread("●") or sm.done("✓")
+    elseif state == "idle" then
+      out = sm.muted("○")
     else
-      out = cached_style(WORKING_FG, bg, true, false)("●")
+      out = sm.muted("?")
     end
+  elseif state == "working" then
+    out = (anim_frame == 1) and P.working_dim("•") or P.working("●")
   elseif state == "blocked" then
-    local fg = (anim_frame == 1) and BLOCKED_FG or BLOCKED_ALERT_FG
-    out = cached_style(fg, bg, true, false)("!")
+    out = (anim_frame == 1) and P.warn("!") or P.err("!")
   elseif state == "error" then
-    out = cached_style(ERROR_FG, bg, true, false)("✕")
+    out = P.err("✕")
   elseif state == "done" then
-    if unread then
-      out = cached_style(UNREAD_COLOR, bg, true, false)("●")
-    else
-      out = cached_style(DONE_FG, bg, true, false)("✓")
-    end
+    out = unread and P.done("●") or P.done_dim("✓")
   elseif state == "idle" then
-    out = cached_style(MUTED_COLOR, bg, false, false)("○")
+    out = P.dim("○")
   else
-    out = cached_style(MUTED_COLOR, bg, false, false)("?")
+    out = P.dim("?")
   end
   mark_cache[key] = out
   return out
@@ -2312,24 +2294,22 @@ local function item_location(inst, it)
 end
 
 local function render_compact_row(r, w, it, loc, sprite_state, anim_frame, is_sel, now_sec)
-  local bg = row_bg(is_sel)
   local col = r:print(1, 1, state_mark(sprite_state, anim_frame, it.unread, is_sel))
   local age = format_age(now_sec, it.updated_at_sec)
   local age_w = rex.text.width(age)
   -- Always preserve at least 1 column gap before age.
   local right_x = math.max(col + 3, w - age_w + 1)
 
-  local s_plain = cached_style(nil, bg, false, false)
-  local s_dim = cached_style(nil, bg, false, true)
-  local s_muted = cached_style(MUTED_COLOR, bg, false, false)
-  local s_bold = cached_style(nil, bg, true, false)
+  local s_plain = is_sel and P.sel_row or P.plain
+  local s_dim = is_sel and P.sel_row or P.dim
+  local s_agent = is_sel and P.sel_row_bold or agent_style(it.agent, "normal")
 
   local agent_w = (w < 42) and 5 or 7
   local loc_w = (w < 42) and 7 or 9
   col = r:print(col, 1, s_plain(" "))
   local max_text_x = (age ~= "" and right_x <= w) and (right_x - 1) or (w + 1)
   if col < max_text_x then
-    col = r:print(col, 1, s_bold(trunc(it.agent, math.min(agent_w, max_text_x - col))))
+    col = r:print(col, 1, s_agent(trunc(it.agent, math.min(agent_w, max_text_x - col))))
   end
   if loc and loc ~= "" and col + 2 < max_text_x then
     col = r:print(col, 1, s_plain(" "), s_dim(trunc(loc, math.min(loc_w, max_text_x - col - 1))))
@@ -2341,7 +2321,7 @@ local function render_compact_row(r, w, it, loc, sprite_state, anim_frame, is_se
     r:print(col, 1, s_plain(" "), s_dim(trunc(summary, avail)))
   end
   if age ~= "" and right_x <= w then
-    r:print(right_x, 1, s_muted(age))
+    r:print(right_x, 1, s_dim(age))
   end
 end
 
@@ -2352,8 +2332,29 @@ local function fit(text, width)
   return rex.text.truncate(text, width, "…")
 end
 
+local function print_runs(ui, x, y, max_w, runs)
+  local cx, rem = x, max_w
+  for i = 1, #runs do
+    if rem <= 0 then break end
+    local run = runs[i]
+    local text = run[1]
+    if text and text ~= "" then
+      local w = rex.text.width(text)
+      if w > rem then
+        text = fit(text, rem)
+        w = rex.text.width(text)
+      end
+      if w > 0 then
+        cx = ui:print(cx, y, run[2](text))
+        rem = rem - w
+      end
+    end
+  end
+  return cx
+end
+
 local function divider(ui, y)
-  ui:print(1, y, rule(string.rep("─", ui.width)))
+  ui:print(1, y, P.rule(string.rep("─", ui.width)))
 end
 
 local function counts_text(c)
@@ -2366,6 +2367,37 @@ local function counts_text(c)
   if c.idle > 0 then parts[#parts + 1] = c.idle .. " idle" end
   if c.unknown > 0 then parts[#parts + 1] = c.unknown .. " unknown" end
   return table.concat(parts, " · ")
+end
+
+local function counts_runs(c, compact, space_only)
+  local sep = space_only and " " or " · "
+  local items
+  if compact then
+    items = {
+      { c.needs_action .. "!", c.needs_action > 0 and P.warn or P.dim },
+      { c.working .. "●", c.working > 0 and P.working_dim or P.dim },
+      { c.done .. "✓", c.done > 0 and P.done_dim or P.dim },
+      { c.idle .. "○", P.dim },
+    }
+    if c.unknown and c.unknown > 0 then
+      items[#items + 1] = { c.unknown .. "?", P.dim }
+    end
+  else
+    items = {}
+    if c.needs_action > 0 then
+      items[#items + 1] = { c.needs_action == 1 and "1 needs action" or c.needs_action .. " need action", P.warn }
+    end
+    items[#items + 1] = { c.working .. " working", c.working > 0 and P.working_dim or P.dim }
+    if c.done > 0 then items[#items + 1] = { c.done .. " done", P.done_dim } end
+    if c.idle > 0 then items[#items + 1] = { c.idle .. " idle", P.dim } end
+    if c.unknown > 0 then items[#items + 1] = { c.unknown .. " unknown", P.dim } end
+  end
+  local runs = {}
+  for i = 1, #items do
+    if i > 1 then runs[#runs + 1] = { sep, P.dim } end
+    runs[#runs + 1] = items[i]
+  end
+  return runs
 end
 
 local function render_header(inst, ui)
@@ -2402,49 +2434,45 @@ local function render_header(inst, ui)
   local stacked = inst.dev_main and h >= 3 and room < 2 + rex.text.width(title)
   if inst.dev_main then y = 1 + math.max(0, math.floor((h - (stacked and 3 or 2)) / 2)) end
   if stacked then
-    ui:print(x, y, accent("Agents"), live(suffix))
+    ui:print(x, y, P.accent("Agents"), P.working_dim(suffix))
     y = y + 1
-    ui:print(x, y, bold(fit(title, available)))
+    ui:print(x, y, P.strong(fit(title, available)))
   elseif inst.dev_main and h < 3 then
-    ui:print(x, y, accent(fit("♛ " .. title, available)))
+    ui:print(x, y, P.accent(fit("♛ " .. title, available)))
   else
-    ui:print(x, y, accent("Agents"), bold(fit("  " .. title, room)), live(suffix))
+    ui:print(x, y, P.accent("Agents"), P.strong(fit("  " .. title, room)), P.working_dim(suffix))
   end
+  local is_counts = not empty and not inst.notice
   local message = inst.notice or (empty and empty_msg or counts_text(inst.counts))
-  if not empty and not inst.notice and rex.text.width(message) > available then
+  local compact_counts, space_only = false, false
+  if is_counts and rex.text.width(message) > available then
+    compact_counts = true
     local c = inst.counts
     message = string.format("%d! · %d● · %d✓ · %d○", c.needs_action, c.working, c.done, c.idle)
     if c.unknown and c.unknown > 0 then
       message = message .. " · " .. c.unknown .. "?"
     end
-    if inst.dev_main and rex.text.width(message) > available then message = message:gsub(" · ", " ") end
+    if inst.dev_main and rex.text.width(message) > available then
+      space_only = true
+    end
   end
   if y < h then
-    local style = inst.notice and cached_style(ERROR_FG, nil, true, false) or muted
-    ui:print(x, y + 1, style(trunc(message, available)))
+    if is_counts then
+      print_runs(ui, x, y + 1, available, counts_runs(inst.counts, compact_counts, space_only))
+    else
+      local style = inst.notice and P.err or P.dim
+      ui:print(x, y + 1, style(trunc(message, available)))
+    end
   elseif inst.notice then
-    ui:print(x, y, cached_style(ERROR_FG, nil, true, false)(trunc(inst.notice, w - x + 1)))
+    ui:print(x, y, P.err(trunc(inst.notice, w - x + 1)))
   end
   if empty and rows > 0 and not inst.dev_main then
-    ui:print(x, y + 2, dim(trunc("pi · agy · codex · claude · opencode · grok", w - x + 1)))
+    ui:print(x, y + 2, P.dim(trunc("pi · agy · codex · claude · opencode · grok", w - x + 1)))
   end
   return rows > 0 and rows or math.min(h, 2)
 end
 
--- Memoized CLI name styles keep consistent hues across text and Kitty PNG modes.
-local name_style_cache = {}
-local function name_style(agent, bg)
-  local key = tostring(agent or "") .. "|" .. color_key(bg)
-  local st = name_style_cache[key]
-  if not st then
-    local hue = hue_for_agent(agent)
-    st = cached_style(agent_color(hue, 69, 35, 70), bg, true, false)
-    name_style_cache[key] = st
-  end
-  return st
-end
-
-local function draw_bee(inst, ui, x, y, it, state, selected)
+local function draw_bee(inst, ui, x, y, it, state)
   if inst.images then
     local flying = state == "working" or state == "blocked"
     local pose = flying and (1 + inst.anim_frame) or (state == "error" and 5 or state == "done" and 4 or 3)
@@ -2452,7 +2480,7 @@ local function draw_bee(inst, ui, x, y, it, state, selected)
       agent = it.agent, pose = pose, x = x, y = y, cols = BEE_WIDTH, rows = CARD_ROWS,
     }
   else
-    local bee = member_bee(it.agent, state, inst.anim_frame, selected)
+    local bee = member_bee(it.agent, state, inst.anim_frame)
     for row = 1, CARD_ROWS do
       ui:print(x, y + row - 1, unpack(bee[row]))
     end
@@ -2466,7 +2494,7 @@ local function draw_dev_strip(inst, ui, sel)
   if left > 0 then
     local header = ui:cut_left(left - 2)
     render_header(inst, header)
-    for row = 1, h do ui:print(left, row, rule("│")) end
+    for row = 1, h do ui:print(left, row, P.rule("│")) end
   end
   local w = ui.width - left
   local cols, rows, mode = dev.grid(inst)
@@ -2492,41 +2520,49 @@ local function draw_dev_strip(inst, ui, sel)
     local selected = sel == i
     local active = inst.workspace and inst.workspace.target
     local is_active = active and active.block_id == it.block_id and active.pid == it.pid
-    local bg = row_bg(selected)
-    if selected then
-      local fill = sel_bg(string.rep(" ", width))
-      for r = 0, rows - 1 do ui:print(x, y + r, fill) end
-    end
     local mid = y + (mode == "text" and 0 or 1)
-    if selected then ui:print(x, mid, cached_style(ACCENT, bg, true, false)("›")) end
+    if selected then ui:print(x, mid, P.accent("›")) end
     local sx, label_x, label_y = x + 1, x + 2, y
     if mode ~= "text" then
       local bx = x + (mode == "below" and math.floor((width - BEE_WIDTH) / 2) or 1)
-      draw_bee(inst, ui, bx, y, it, it.state, selected)
+      draw_bee(inst, ui, bx, y, it, it.state)
       sx = bx + BEE_WIDTH
-      if is_active then ui:print(x, y, live("◆")) end
+      if is_active then ui:print(x, y, P.working("◆")) end
       if mode == "below" then label_x, label_y = x, y + CARD_ROWS
       else label_x, label_y = sx + 1, mid end
+    elseif is_active and not selected then
+      ui:print(x, mid, P.working("◆"))
     end
-    ui:print(sx, mid, state_mark(it.state, inst.anim_frame, false, selected))
+    ui:print(sx, mid, state_mark(it.state, inst.anim_frame, false, false))
     local suffix = counts[name] > 1 and ("·" .. numbers[i]) or ""
     local room = math.max(0, x + width - label_x)
     local label = trunc(name, room - rex.text.width(suffix)) .. trunc(suffix, room)
+    if selected then
+      local max_pill = (mode == "below") and width or room
+      if rex.text.width(label) + 2 <= max_pill then label = " " .. label .. " " end
+    end
     if mode == "below" then label_x = x + math.floor((width - rex.text.width(label)) / 2) end
-    ui:print(label_x, label_y, name_style(name, bg)(label))
+    local variant = selected and "pill" or (is_active and "underline" or "normal")
+    ui:print(label_x, label_y, agent_style(name, variant)(label))
     inst.hit_rows[#inst.hit_rows + 1] = { x1 = x, y1 = y, x2 = x + width - 1, y2 = y + rows - 1, block_id = it.block_id }
   end
   if mode ~= "text" then
-    if first > 1 then ui:print(ui.width, y0, accent("↑")) end
-    if last < n then ui:print(ui.width, y0 + (visible - 1) * rows + 2, accent("↓")) end
+    if first > 1 then ui:print(ui.width, y0, P.accent("↑")) end
+    if last < n then ui:print(ui.width, y0 + (visible - 1) * rows + 2, P.accent("↓")) end
   end
   if h % rows > 0 then
     local it = inst.items[sel]
     local loc = it.window_named and it.window_label or it.cwd_base
-    local detail = string.format(" %d/%d  %s · %s · %s", sel, n, it.agent, loc, it.state)
-    ui:print(left + 1, h, muted(trunc(detail, w)))
+    print_runs(ui, left + 1, h, w, {
+      { string.format(" %d/%d  ", sel, n), P.dim },
+      { it.agent, agent_style(it.agent, "normal") },
+      { " · ", P.dim },
+      { loc, P.plain },
+      { " · ", P.dim },
+      { it.state, P.state[it.state] or P.dim },
+    })
   elseif inst.notice and left == 0 then
-    ui:print(1, h, cached_style(ERROR_FG, nil, true, false)(trunc(inst.notice, w)))
+    ui:print(1, h, P.err(trunc(inst.notice, w)))
   end
 end
 
@@ -2538,43 +2574,58 @@ local function draw_dev_view(inst, ui)
     inst.msg_rect = { x1 = 1, y1 = 1, w = ui.width, h = ui.height - 1 }
     if vt then vt_mod.render(ui, vt.frame, inst.msg_rect, vt.sx, vt.sy, { show_cursor = true }) end
   end
-  local title = inst.interact and it and (it.agent .. " · " .. (it.window_named and it.window_label or it.cwd_base))
-    or inst.notice or "Agent unavailable"
-  ui:print(1, ui.height, accent(trunc(" Ctrl+] Agents  ·  " .. title, ui.width)))
+  local runs = {
+    { " Ctrl+]", P.accent },
+    { " Agents", P.strong },
+    { "  ·  ", P.dim },
+  }
+  if inst.interact and it then
+    local loc = it.window_named and it.window_label or it.cwd_base
+    runs[#runs + 1] = { it.agent, agent_style(it.agent, "normal") }
+    runs[#runs + 1] = { " · ", P.dim }
+    runs[#runs + 1] = { loc, P.plain }
+  else
+    runs[#runs + 1] = { inst.notice or "Agent unavailable", P.err }
+  end
+  print_runs(ui, 1, ui.height, ui.width, runs)
 end
 
 local function render_card(inst, ui, x, y, width, it, selected, now)
-  local bg = row_bg(selected)
   if selected then
-    local fill = sel_bg(string.rep(" ", width - 1))
-    for row = 0, CARD_ROWS - 1 do ui:print(x, y + row, fill) end
-    ui:print(x, y, cached_style(ACCENT, bg, true, false)("›"))
+    for row = 0, CARD_ROWS - 1 do
+      ui:print(x, y + row, P.accent("┃"))
+    end
   end
   local state = it.exited and "error" or it.state
-  draw_bee(inst, ui, x + 2, y, it, state, selected)
+  draw_bee(inst, ui, x + 2, y, it, state)
 
   local text_x, room = x + CARD_TEXT, width - CARD_TEXT - 1
   local name = trunc(it.agent, room)
-  local secondary = cached_style(MUTED_COLOR, bg, false, false)
+  local meta_st = selected and P.plain or P.dim
   local tab = item_location(inst, it)
   local rest = room - rex.text.width(name)
   local tail = (tab ~= "" and rest >= 4) and " · " .. trunc(tab, rest - 3) or ""
-  ui:print(text_x, y, name_style(it.agent, bg, inst.images)(name), secondary(tail))
+  ui:print(text_x, y, agent_style(it.agent, selected and "underline" or "normal")(name), meta_st(tail))
 
   local badge = trunc(it.exited and "exited" or state, room - 2)
-  local pos = ui:print(text_x, y + 1, state_mark(state, inst.anim_frame, it.unread, selected),
-    cached_style(STATE_FG[state], bg, false, false)(" " .. badge))
+  local st_style = (selected and P.state_sel[state] or P.state[state])
+  local pos = ui:print(text_x, y + 1, state_mark(state, inst.anim_frame, it.unread, false),
+    st_style(" " .. badge))
   local show_kind = it.kind and pos + rex.text.width(it.kind) + 3 <= text_x + room
   if show_kind then
-    ui:print(pos + 1, y + 1, pill_style(" " .. it.kind .. " "))
+    ui:print(pos + 1, y + 1, P.badge_action(" " .. it.kind .. " "))
   end
   local age = format_age(now, it.updated_at_sec)
   local ago = age == "0s" and "just now" or (age ~= "" and age .. " ago" or "")
-  local extra = it.unread and "unread" or (not show_kind and it.kind)
-  if extra then
-    ago = extra .. (ago ~= "" and " · " .. ago or "")
+  if it.unread then
+    local runs = { { "unread", selected and P.done or P.done_dim } }
+    if ago ~= "" then runs[#runs + 1] = { " · " .. ago, meta_st } end
+    print_runs(ui, text_x, y + 2, room, runs)
+  else
+    local extra = not show_kind and it.kind
+    if extra then ago = extra .. (ago ~= "" and " · " .. ago or "") end
+    ui:print(text_x, y + 2, meta_st(trunc(ago, room)))
   end
-  ui:print(text_x, y + 2, secondary(trunc(ago, room)))
 end
 
 local function render_roster(inst, ui, y, height, sel_idx, now)
@@ -2590,7 +2641,7 @@ local function render_roster(inst, ui, y, height, sel_idx, now)
     divider(ui, y)
     local count = total .. (total == 1 and " member" or " members")
     if visible < nrows then count = count .. " · " .. sel_idx .. "/" .. total end
-    ui:print(1, y + 1, bold("Roster"), muted(fit(" · " .. count, ui.width - 6)))
+    ui:print(1, y + 1, P.strong("Roster"), P.dim(fit(" · " .. count, ui.width - 6)))
     y = y + 2
   end
   -- Use spare rows for separation only when all activity and the message still fit.
@@ -2619,7 +2670,7 @@ end
 local function render_activity(inst, ui, y, rows, sel_idx)
   local w, total = ui.width, #inst.items
   divider(ui, y)
-  ui:print(1, y + 1, accent("Activity"), muted(fit(" · " .. total .. " total", w - 8)))
+  ui:print(1, y + 1, P.accent("Activity"), P.dim(fit(" · " .. total .. " total", w - 8)))
   local first = math.max(1, sel_idx - rows + 1)
   local digits = #tostring(total)
   for offset = 0, rows - 1 do
@@ -2627,15 +2678,15 @@ local function render_activity(inst, ui, y, rows, sel_idx)
     local it, line = inst.items[i], y + 2 + offset
     local selected = i == sel_idx
     local num = string.format("%s #%" .. digits .. "d  ", selected and "›" or " ", i)
-    local x = ui:print(1, line, (selected and accent or muted)(num))
+    local x = ui:print(1, line, (selected and P.accent or P.dim)(num))
     if w >= 36 then
       local time = it.updated_at_sec and os.date("%H:%M", it.updated_at_sec) or "--:--"
-      x = ui:print(x, line, muted(time .. "  "))
+      x = ui:print(x, line, P.dim(time .. "  "))
     end
     local name = trunc(it.agent, 8)
-    x = ui:print(x, line, name_style(it.agent, nil)(name))
+    x = ui:print(x, line, agent_style(it.agent, "normal")(name))
     x = x + 10 - rex.text.width(name)
-    if x <= w then ui:print(x, line, (selected and bold or muted)(trunc(activity_text(inst, it), w - x + 1))) end
+    if x <= w then ui:print(x, line, (selected and P.strong or P.dim)(trunc(activity_text(inst, it), w - x + 1))) end
     inst.hit_rows[#inst.hit_rows + 1] = { x1 = 1, x2 = w, y1 = line, y2 = line, block_id = it.block_id }
   end
   return y + rows + 2
@@ -2657,19 +2708,22 @@ end
 local function render_live_message(inst, ui, y, index)
   local it, w = inst.items[index], ui.width
   if inst.interact then
-    ui:print(1, y, cached_style(ACCENT, nil, true, false)(string.rep("━", w)))
+    ui:print(1, y, P.accent(string.rep("━", w)))
   else
     divider(ui, y)
   end
   local loc = item_location(inst, it)
   local heading = inst.interact and "Message [INTERACT]" or "Message"
-  local heading_style = inst.interact and cached_style(ACCENT, nil, true, false) or bold
   local vt_entry = inst.vt_cache[it.block_id]
   local pan_tag = (vt_entry and not inst.vt_follow) and " · pan" or ""
   local source = " · live" .. pan_tag .. " · " .. (it.source or "?")
   local caption = " · #" .. index .. " " .. it.agent .. (loc ~= "" and " · " .. loc or "")
   local cap_room = math.max(0, w - rex.text.width(heading) - rex.text.width(source))
-  ui:print(1, y + 1, heading_style(heading), muted(fit(caption, cap_room) .. source))
+  if inst.interact then
+    ui:print(1, y + 1, P.accent("Message "), P.badge_interact("[INTERACT]"), P.dim(fit(caption, cap_room) .. source))
+  else
+    ui:print(1, y + 1, P.strong("Message"), P.dim(fit(caption, cap_room) .. source))
+  end
   local line = y + 2
   local function write_meta(text, style)
     if line > ui.height then return end
@@ -2678,13 +2732,13 @@ local function render_live_message(inst, ui, y, index)
   end
   if inst.detail_open then
     local status = it.exited and "exit " .. tostring(it.exit_code or "?") or it.state
-    write_meta(status .. (it.kind and " · " .. it.kind or "") .. " · pid " .. tostring(it.pid or "-"), muted)
+    write_meta(status .. (it.kind and " · " .. it.kind or "") .. " · pid " .. tostring(it.pid or "-"), P.dim)
     local id_line = (inst.scope == "all") and (it.block_id .. " · " .. (it.session_id or "-")) or it.block_id
-    write_meta(id_line, muted)
-    write_meta(it.cwd ~= "" and it.cwd or "-", muted)
+    write_meta(id_line, P.dim)
+    write_meta(it.cwd ~= "" and it.cwd or "-", P.dim)
   elseif it.cwd ~= "" and line < ui.height then
     local dir_text = "Directory · " .. display_directory(it.cwd)
-    ui:print(3, line, muted(trunc(dir_text, math.max(1, w - 2))))
+    ui:print(3, line, P.dim(trunc(dir_text, math.max(1, w - 2))))
     line = line + 1
   end
   local avail_rows = ui.height - line + 1
@@ -2699,11 +2753,11 @@ local function render_live_message(inst, ui, y, index)
   else
     local clean_msg = steps_mod.strip_controls(it.msg)
     if clean_msg ~= "" then
-      write_meta(clean_msg, muted)
+      write_meta(clean_msg, P.dim)
     else
       local status = it.kind or it.state
       local time = it.updated_at_sec and os.date("%H:%M:%S", it.updated_at_sec)
-      write_meta(status .. (time and " · updated " .. time or ""), dim)
+      write_meta(status .. (time and " · updated " .. time or ""), P.dim)
     end
   end
 end
@@ -3349,15 +3403,15 @@ local function render_help(ui)
     { "d / x / r", "Details / dismiss / refresh" },
     { "? / Esc / q", "Help / back / close pane" },
   }
-  ui:print(1, 1, accent("Agents — Shortcuts"))
+  ui:print(1, 1, P.accent("Agents — Shortcuts"))
   divider(ui, 2)
   local y = 3
   for _, it in ipairs(items) do
     if y > ui.height then break end
     local k_str = rex.text.pad(it[1], 19)
-    ui:print(2, y, bold(trunc(k_str, math.max(1, ui.width - 2))))
+    ui:print(2, y, P.accent(trunc(k_str, math.max(1, ui.width - 2))))
     if ui.width > 22 then
-      ui:print(22, y, muted(trunc(it[2], ui.width - 22)))
+      ui:print(22, y, P.plain(trunc(it[2], ui.width - 22)))
     end
     y = y + 1
   end
@@ -3377,7 +3431,7 @@ local function render_board(inst, ui, sel_idx)
   local now = os.time()
   local y = h >= 5 and render_header(inst, ui) + 1 or 1
   if h < 5 and inst.notice then
-    ui:print(1, 1, cached_style(ERROR_FG, nil, true, false)(trunc(inst.notice, w)))
+    ui:print(1, 1, P.err(trunc(inst.notice, w)))
     y = 2
   end
   local available = h - y + 1
@@ -3388,7 +3442,7 @@ local function render_board(inst, ui, sel_idx)
       local item = inst.items[i]
       local ry = y + i - first
       local row = ui:row(ry)
-      if i == sel_idx then row:fill(sel_bg) end
+      if i == sel_idx then row:fill(P.sel_row) end
       render_compact_row(row, w, item, item_location(inst, item), item.exited and "error" or item.state, inst.anim_frame, i == sel_idx, now)
       inst.hit_rows[#inst.hit_rows + 1] = { x1 = 1, x2 = w, y1 = ry, y2 = ry, block_id = item.block_id }
     end
@@ -3419,7 +3473,6 @@ local function render_board(inst, ui, sel_idx)
 end
 
 local function render_footer(inst, ftr, w)
-  ftr:fill(bar_bg)
   if inst.interact then
     local sel = find_item_by_id(inst, inst.selected_id)
     local target_name = sel and sel.agent or "agent"

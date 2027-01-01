@@ -817,6 +817,34 @@ class Rexue(RexueBase):
         self.rex("send", "--submit", "-b", panel, "second", raw=True)
         self.wait(lambda: "codex got second" in visible())
         self.assertNotIn("second", self.rex("capture", "-b", agents[0][1], "--trim", raw=True))
+        # Dev strip and Dev view bottom bar inherit terminal palette with zero hardcoded RGB.
+        rgb_re = re.compile(r"\x1b\[[0-9;]*(?:38|48);2;")
+        light_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;[1-6]m")
+        dark_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;(?:9|10|11|12|13|14)m")
+        strip_vts, bar_vts = {}, {}
+        for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
+            if kitty:
+                osc = "\x1b[?997;2n" if scheme == "light" else "\x1b[?997;1n"
+                self.rex("api", "call", "block.method", json.dumps({
+                    "session_id": self.sid, "block_id": strip, "method": "write", "args": {"data": osc},
+                }), raw=True)
+            else:
+                self.agent_call(ctrl, "set_theme", {"scheme": scheme})
+                self.agent_call(ctrl, "refresh")
+            self.wait(lambda: ansi_re.search(self.agent_call(ctrl, "format", {"format": "vt"})["content"]) is not None)
+            svt = self.agent_call(ctrl, "format", {"format": "vt"})["content"]
+            self.assertIsNone(rgb_re.search(svt), f"RGB leaked in {scheme} Dev strip:\n{svt!r}")
+            self.assertIsNotNone(ansi_re.search(svt), f"missing ANSI palette in {scheme} Dev strip:\n{svt!r}")
+            strip_vts[scheme] = svt
+            self.agent_call(panel, "set_theme", {"scheme": scheme})
+            self.agent_call(panel, "refresh")
+            self.wait(lambda: ansi_re.search(self.agent_call(panel, "format", {"format": "vt"})["content"].splitlines()[-1]) is not None)
+            bvt = self.agent_call(panel, "format", {"format": "vt"})["content"].splitlines()[-1]
+            self.assertIsNone(rgb_re.search(bvt), f"RGB leaked in {scheme} Dev view bar:\n{bvt!r}")
+            self.assertIsNotNone(ansi_re.search(bvt), f"missing ANSI palette in {scheme} Dev view bar:\n{bvt!r}")
+            bar_vts[scheme] = bvt
+        self.assertNotEqual(strip_vts["light"], strip_vts["dark"])
+        self.assertNotEqual(bar_vts["light"], bar_vts["dark"])
         self.assertEqual(other_tabs, [self.agents_layers(tab) for tab, _ in agents])
         self.assert_agents_layers(wid, tiled["layout"], {"layer_id": overlay["layer_id"], "block_id": panel,
                                                       "session_id": self.sid, "window_id": wid})
@@ -1651,13 +1679,19 @@ end
                 self.assertNotIn("agy", lines[top])
 
         self.agent_call(pbid, "resize", {"columns": 62, "rows": 35})
-        for scheme, bg in (("light", "226;232;240"), ("dark", "31;41;55")):
+        rgb_re = re.compile(r"\x1b\[[0-9;]*(?:38|48);2;")
+        light_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;[1-6]m")
+        dark_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;(?:9|10|11|12|13|14)m")
+        vts = {}
+        for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
             self.agent_call(pbid, "set_theme", {"scheme": scheme})
             self.agent_call(pbid, "refresh")
             vt = self.agent_call(pbid, "format", {"format": "vt"})["content"]
-            self.assertIn("38;2;", vt)
-            self.assertIn("48;2;" + bg, vt)
+            self.assertIsNone(rgb_re.search(vt), f"RGB leaked in {scheme} board:\n{vt!r}")
+            self.assertIsNotNone(ansi_re.search(vt), f"missing ANSI palette in {scheme} board:\n{vt!r}")
             self.assertIn("permission", capture()[10])
+            vts[scheme] = vt
+        self.assertNotEqual(vts["light"], vts["dark"])
 
         def press(key, selected):
             self.rex("send-key", "-b", pbid, key, raw=True)
@@ -1672,6 +1706,20 @@ end
         press("down", 2)
         press("down", 4)
         self.assertIn("Message · #5 opencode", "\n".join(capture()))
+        # Help overlay inherits terminal palette with zero hardcoded RGB.
+        self.rex("send-key", "-b", pbid, "shift+/", raw=True)
+        self.wait(lambda: self.agent_call(pbid, "snapshot")["help_open"])
+        help_vts = {}
+        for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
+            self.agent_call(pbid, "set_theme", {"scheme": scheme})
+            self.agent_call(pbid, "refresh")
+            hvt = self.agent_call(pbid, "format", {"format": "vt"})["content"]
+            self.assertIsNone(rgb_re.search(hvt), f"RGB leaked in {scheme} help:\n{hvt!r}")
+            self.assertIsNotNone(ansi_re.search(hvt), f"missing ANSI palette in {scheme} help:\n{hvt!r}")
+            help_vts[scheme] = hvt
+        self.assertNotEqual(help_vts["light"], help_vts["dark"])
+        self.rex("send-key", "-b", pbid, "shift+/", raw=True)
+        self.wait(lambda: not self.agent_call(pbid, "snapshot")["help_open"])
         # Preserve selection and show complete cards when the whole roster won't fit.
         self.agent_call(pbid, "resize", {"columns": 62, "rows": 11})
         short = "\n".join(capture())
@@ -1682,6 +1730,15 @@ end
         small = "\n".join(capture())
         self.assertIn("open", small)
         self.assertNotRegex(small, "[▖▗▘▝▜▟▀▄█]")
+        compact_vts = {}
+        for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
+            self.agent_call(pbid, "set_theme", {"scheme": scheme})
+            self.agent_call(pbid, "refresh")
+            cvt = self.agent_call(pbid, "format", {"format": "vt"})["content"]
+            self.assertIsNone(rgb_re.search(cvt), f"RGB leaked in {scheme} compact:\n{cvt!r}")
+            self.assertIsNotNone(ansi_re.search(cvt), f"missing ANSI palette in {scheme} compact:\n{cvt!r}")
+            compact_vts[scheme] = cvt
+        self.assertNotEqual(compact_vts["light"], compact_vts["dark"])
 
         # Removing working & blocked stops animation automatically.
         self.rex("window", "close", "-s", self.sid, wid_blk, raw=True)
