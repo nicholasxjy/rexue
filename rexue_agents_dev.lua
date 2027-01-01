@@ -118,18 +118,22 @@ function M.header_width(inst)
   return math.min(w - 9, math.max(28, math.min(52, math.floor(w / 3))))
 end
 
--- Nine columns leave room for a pointer, a six-cell bee, a status and a gap.
--- Prefer names below. In three-row strips or when it saves a page, use side labels.
+-- Ten columns leave room for a centered bee, name and status label below.
+-- Prefer names and status below when at least five rows are available; use
+-- three-row side cards on shorter strips or when they fit more agents on screen.
 function M.grid(inst)
   local w, h = inst.width - M.header_width(inst), inst.height
-  local cols = math.max(1, math.floor(w / 9))
-  if h < 3 or w < 9 or (h == 3 and w < 12) then return cols, 1, "text" end
-  local side = math.floor(w / 16)
-  local capacity = cols * math.floor(h / 4)
-  if h == 3 or (#inst.items > capacity and side * math.floor(h / 3) > capacity) then
-    return math.max(1, side), 3, "side"
+  if h < 3 or w < 10 or (h < 5 and w < 12) then
+    return math.max(1, math.floor(w / 18)), 1, "text"
   end
-  return cols, 4, "below"
+  local below = math.max(1, math.floor(w / 10))
+  local side = math.max(1, math.floor(w / 16))
+  local below_cap = below * math.floor(h / 5)
+  local side_cap = side * math.floor(h / 3)
+  if h < 5 or (#inst.items > below_cap and side_cap > below_cap) then
+    return side, 3, "side"
+  end
+  return below, 5, "below"
 end
 
 return M

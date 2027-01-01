@@ -706,15 +706,24 @@ class Rexue(RexueBase):
         self.assertEqual(state["dev_main"], main)
         self.assertEqual(state["stats"]["vt_format_calls"], 0)
         self.agent_call(strip, "select", {"index": 1})
+        below_rows = screen(64, 10).splitlines()
+        self.assertIn("pi·3", below_rows[3])
+        self.assertIn("unknown", below_rows[4])
+        self.assertIn("pi·4", below_rows[8])
+        self.assertIn("pi·6", below_rows[8])
+        self.assertIn("unknown", below_rows[9])
         rows = screen(64, 8).splitlines()
+        self.assertIn("pi·2", rows[0])
+        self.assertIn("unknown", rows[1])
+        self.assertIn("pi·3", rows[3])
         self.assertIn("pi·4", rows[3])
-        self.assertIn("pi·5", rows[7])
-        self.assertIn("pi·8", rows[7])
+        self.assertIn("unknown", rows[4])
         short = screen(64, 4)
         self.assertIn("Agents  [live]", short)
         self.assertIn("Session · fixture", short)
         self.assertTrue(all(re.search("[▀▄█]", row[:8]) for row in short.splitlines()))
-        self.assertNotIn("pi·5", short)
+        self.assertIn("pi·2", short)
+        self.assertNotIn("pi·3", short)
 
         def press(key, number):
             self.rex("send-key", "-b", strip, key, raw=True)
@@ -724,11 +733,11 @@ class Rexue(RexueBase):
             self.assertEqual(self.focus(), (wid, strip))
 
         press("right", 2)
-        press("down", 6)
+        press("down", 4)
         scrolled = screen(64, 4)
-        self.assertIn("pi·6", scrolled)
+        self.assertIn("pi·4", scrolled)
         self.assertIn("Session · fixture", scrolled)
-        press("left", 5)
+        press("left", 3)
         press("up", 1)
         # With a pinned header the 96 x 6 strip fits two rows of four side labels.
         self.assertIn("pi·8", screen(96, 6))
@@ -751,6 +760,60 @@ class Rexue(RexueBase):
         self.assertEqual(state["stats"]["vt_format_calls"], 0)
         self.assert_agents_layers(wid, original)
         self.assertEqual(self.focus(), (wid, strip))
+        self.assertFalse(self.server_warn_errors())
+
+    def test_layout_dev_strip_shows_agent_states(self):
+        self.wait_for_plugin("rexue.agents.view")
+        self.wait_for_diff_plugin()
+        specs = [
+            ("pi", "working", None),
+            ("codex", "done", None),
+            ("claude", "idle", None),
+            ("agy", "blocked", "permission"),
+            ("opencode", "error", None),
+        ]
+        bids = []
+        for idx, (agent, st, kind) in enumerate(specs):
+            osc = self.osc7501(st, kind=kind, app=agent)
+            cli = self.make_fake_cli(agent, f"import time\nprint('{osc}', flush=True)\ntime.sleep(60)\n")
+            bids.append(self.open_agent_pane(f"state-{idx}", cli)[1])
+        strip, _ = self.invoke(action="layout_dev")["created"]["block_ids"]
+        expected = [(bids[i], specs[i][1]) for i in range(len(specs))]
+        self.wait_agents(
+            strip,
+            lambda s: [(it["block_id"], it["state"]) for it in s["items"]] == expected,
+        )
+
+        def screen(width, height):
+            self.agent_call(strip, "resize", {"columns": width, "rows": height})
+            return self.agent_call(strip, "format", {"format": "text"})["content"]
+
+        # below mode: 161 x 5 -> left=52, w=109, cols=10, rows=5, width=10
+        below = screen(161, 5).splitlines()
+        for agent, st, _ in specs:
+            self.assertIn(agent, below[3])
+            self.assertIn(st, below[4])
+
+        # side mode (width=16): 144 x 4 -> left=48, w=96, cols=6, rows=3, width=16
+        side16 = screen(144, 4).splitlines()
+        for agent, st, _ in specs:
+            self.assertIn(agent, side16[0])
+            self.assertIn(st, side16[1])
+        self.assertIn("permiss…", side16[2])
+
+        # side mode (width>=18): 112 x 3 -> left=37, w=75, cols=4, rows=3, width=18
+        side18 = screen(112, 3).splitlines()
+        for agent, st, _ in specs[:4]:
+            self.assertIn(agent, side18[0])
+            self.assertIn(st, side18[1])
+        self.assertIn("permissi…", side18[2])
+
+        # text mode: 144 x 2 -> left=48, w=96, cols=5, rows=1, width=19
+        text_mode = screen(144, 2)
+        for agent, st, _ in specs:
+            self.assertIn(agent, text_mode)
+            self.assertIn(st, text_mode)
+
         self.assertFalse(self.server_warn_errors())
 
     def exercise_dev_workspace(self, kitty):
@@ -779,7 +842,7 @@ class Rexue(RexueBase):
             self.wait(lambda: self.agent_call(ctrl, "snapshot")["height"] == 4)
             frame = self.agent_call(ctrl, "image_frame")
             self.assertEqual([(i["agent"], i["x"], i["y"]) for i in frame["images"]],
-                             [("queen", 1, 1), ("pi", 30, 1), ("codex", 39, 1)])
+                             [("queen", 1, 1), ("pi", 30, 1), ("codex", 48, 1)])
             self.assertEqual((frame["images"][0]["cols"], frame["images"][0]["rows"]), (8, 4))
             self.agent_call(strip, "resize", {"columns": 161, "rows": 5})
             self.wait(lambda: self.agent_call(ctrl, "snapshot")["height"] == 5)

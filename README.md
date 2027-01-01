@@ -162,7 +162,7 @@ With `diff = true` and `agents = true`, run **Rexue → Layout (Dev)** or `rex d
 └─────────────────────────────┴─────────┘
 ```
 
-The original terminal keeps focus. The queen bee, session name and live status counts stay pinned at the left of the strip as the agent list scrolls. Focus the top strip to browse **live agents in this session** in tab/pane order. Bees wrap across rows; `↑` / `↓` at the edge indicate more rows. Names appear below or beside the bees, with numbers for repeated agent types. Very short strips use text. Resizing or adding agents never takes height from the workspace.
+The original terminal keeps focus. The queen bee, session name and live status counts stay pinned at the left of the strip as the agent list scrolls. Focus the top strip to browse **live agents in this session** in tab/pane order. Bees wrap across rows; `↑` / `↓` at the edge indicate more rows. Names and states appear below or beside the bees, with numbers for repeated agent types. Very short strips use text. Resizing or adding agents never takes height from the workspace.
 
 | Input | Action |
 | --- | --- |

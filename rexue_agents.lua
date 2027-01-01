@@ -2511,7 +2511,9 @@ local function draw_dev_strip(inst, ui, sel)
     numbers[i] = counts[it.agent]
   end
   local first, last = start * cols + 1, math.min(n, (start + visible) * cols)
-  local y0 = 1 + math.floor((h - math.ceil((last - first + 1) / cols) * rows) / 2)
+  local has_footer = h % rows > 0
+  local used_rows = math.ceil((last - first + 1) / cols) * rows
+  local y0 = 1 + math.max(0, math.floor((h - (has_footer and 1 or 0) - used_rows) / 2))
   for i = first, last do
     local it = inst.items[i]
     local name = it.agent
@@ -2520,37 +2522,85 @@ local function draw_dev_strip(inst, ui, sel)
     local selected = sel == i
     local active = inst.workspace and inst.workspace.target
     local is_active = active and active.block_id == it.block_id and active.pid == it.pid
-    local mid = y + (mode == "text" and 0 or 1)
-    if selected then ui:print(x, mid, P.accent("›")) end
-    local sx, label_x, label_y = x + 1, x + 2, y
-    if mode ~= "text" then
-      local bx = x + (mode == "below" and math.floor((width - BEE_WIDTH) / 2) or 1)
-      draw_bee(inst, ui, bx, y, it, it.state)
-      sx = bx + BEE_WIDTH
-      if is_active then ui:print(x, y, P.working("◆")) end
-      if mode == "below" then label_x, label_y = x, y + CARD_ROWS
-      else label_x, label_y = sx + 1, mid end
-    elseif is_active and not selected then
-      ui:print(x, mid, P.working("◆"))
-    end
-    ui:print(sx, mid, state_mark(it.state, inst.anim_frame, false, false))
-    local suffix = counts[name] > 1 and ("·" .. numbers[i]) or ""
-    local room = math.max(0, x + width - label_x)
-    local label = trunc(name, room - rex.text.width(suffix)) .. trunc(suffix, room)
-    if selected then
-      local max_pill = (mode == "below") and width or room
-      if rex.text.width(label) + 2 <= max_pill then label = " " .. label .. " " end
-    end
-    if mode == "below" then label_x = x + math.floor((width - rex.text.width(label)) / 2) end
+    local state = it.exited and "error" or (it.state or "unknown")
+    local status = it.exited and "exited" or state
+    local st_style = selected and (P.state_sel[state] or P.plain) or (P.state[state] or P.dim)
+    local mark = state_mark(state, inst.anim_frame, false, false)
     local variant = selected and "pill" or (is_active and "underline" or "normal")
-    ui:print(label_x, label_y, agent_style(name, variant)(label))
+    local suffix = counts[name] > 1 and ("·" .. numbers[i]) or ""
+    local suffix_w = rex.text.width(suffix)
+    if mode == "below" then
+      local bx = x + math.floor((width - BEE_WIDTH) / 2)
+      draw_bee(inst, ui, bx, y, it, state)
+      if is_active then ui:print(x, y, P.working("◆")) end
+      if selected then ui:print(x, y + 1, P.accent("›")) end
+      local label = trunc(name, width - suffix_w) .. trunc(suffix, width)
+      if selected and rex.text.width(label) + 2 <= width then label = " " .. label .. " " end
+      local label_x = x + math.floor((width - rex.text.width(label)) / 2)
+      ui:print(label_x, y + CARD_ROWS, agent_style(name, variant)(label))
+      local st_room = width - (width >= 10 and 1 or 0)
+      local st_fit = trunc(status, math.max(0, st_room - 2))
+      local st_w = st_fit ~= "" and (2 + rex.text.width(st_fit)) or 1
+      local st_x = x + math.floor((width - st_w) / 2)
+      if st_fit ~= "" then
+        ui:print(st_x, y + CARD_ROWS + 1, mark, st_style(" " .. st_fit))
+      else
+        ui:print(st_x, y + CARD_ROWS + 1, mark)
+      end
+    elseif mode == "side" then
+      local bx = x + 1
+      draw_bee(inst, ui, bx, y, it, state)
+      if is_active then ui:print(x, y, P.working("◆")) end
+      if selected then ui:print(x, y + 1, P.accent("›")) end
+      local gap = width >= 18 and 1 or 0
+      local right_edge = x + width - gap
+      local text_x = bx + BEE_WIDTH + 1
+      local room = math.max(0, right_edge - text_x)
+      local label = trunc(name, room - suffix_w) .. trunc(suffix, room)
+      if selected and rex.text.width(label) + 2 <= room then label = " " .. label .. " " end
+      ui:print(text_x, y, agent_style(name, variant)(label))
+      local mark_x = width >= 17 and text_x or (bx + BEE_WIDTH)
+      local st_room = math.max(0, right_edge - mark_x - 2)
+      local st_fit = trunc(status, st_room)
+      if st_fit ~= "" then
+        ui:print(mark_x, y + 1, mark, st_style(" " .. st_fit))
+      else
+        ui:print(mark_x, y + 1, mark)
+      end
+      if it.kind and it.kind ~= "" and room >= 3 then
+        ui:print(text_x, y + 2, (selected and P.warn or P.warn_plain)(trunc(it.kind, room)))
+      end
+    else
+      if selected then ui:print(x, y, P.accent("›"))
+      elseif is_active then ui:print(x, y, P.working("◆")) end
+      ui:print(x + 1, y, mark)
+      local label_x = x + (width >= 12 and 3 or 2)
+      local gap = width >= 14 and 1 or 0
+      local avail = math.max(0, x + width - gap - label_x)
+      local st_w = rex.text.width(status)
+      if avail >= 8 then
+        local full_w = rex.text.width(name) + suffix_w
+        local name_budget = (full_w + 1 + st_w <= avail) and full_w
+          or math.min(full_w, math.max(4, avail - st_w - 1))
+        local st_budget = math.max(0, avail - name_budget - 1)
+        local label = trunc(name, name_budget - suffix_w) .. trunc(suffix, name_budget)
+        if selected and rex.text.width(label) + 2 + 1 + st_w <= avail then label = " " .. label .. " " end
+        local pos = ui:print(label_x, y, agent_style(name, variant)(label))
+        local st_fit = trunc(status, math.min(st_budget, math.max(0, x + width - gap - (pos + 1))))
+        if st_fit ~= "" then ui:print(pos + 1, y, st_style(st_fit)) end
+      else
+        local label = trunc(name, avail - suffix_w) .. trunc(suffix, avail)
+        if selected and rex.text.width(label) + 2 <= avail then label = " " .. label .. " " end
+        ui:print(label_x, y, agent_style(name, variant)(label))
+      end
+    end
     inst.hit_rows[#inst.hit_rows + 1] = { x1 = x, y1 = y, x2 = x + width - 1, y2 = y + rows - 1, block_id = it.block_id }
   end
   if mode ~= "text" then
     if first > 1 then ui:print(ui.width, y0, P.accent("↑")) end
     if last < n then ui:print(ui.width, y0 + (visible - 1) * rows + 2, P.accent("↓")) end
   end
-  if h % rows > 0 then
+  if has_footer then
     local it = inst.items[sel]
     local loc = it.window_named and it.window_label or it.cwd_base
     print_runs(ui, left + 1, h, w, {
