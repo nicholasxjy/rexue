@@ -37,7 +37,7 @@ register{
         local before, after = ctx.block_id, split.block_ids[1]
         if request.side == "before" then before, after = after, before end
         rex.after(0.02, function()
-          assert(rex.session.resize_pane{ session_id = ctx.session_id, direction = "horizontal",
+          assert(rex.session.resize_pane{ session_id = ctx.session_id, direction = request.direction,
             before_block_id = before, after_block_id = after, ratio = 0.5 })
           result.balanced = (result.balanced or 0) + 1
         end)

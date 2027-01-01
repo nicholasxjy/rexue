@@ -611,7 +611,7 @@ class Rexue(RexueBase):
         self.assert_agents_layers(board["window_id"], layout)
         self.assertEqual(self.focus(sid), (wid, target))
 
-    def test_layout_dev_preserves_center_and_restores_widths(self):
+    def test_layout_dev_preserves_center_and_restores_proportions(self):
         self.wait_for_plugin("rexue.agents.view")
         self.wait_for_diff_plugin()
         wid, _ = self.focus()
@@ -631,21 +631,13 @@ class Rexue(RexueBase):
         self.assertEqual(self.focus(), (wid, bid))
         center = self.agents_layers(wid)[0]["layout"]
 
-        # Either outside column may be the first split. Stop at the original tree.
+        # Compare the original subtree independently of its new bounding rectangle.
         def structure(node):
             if "block_id" in node:
                 return node["block_id"]
             split = node["split"]
             return (split["split_id"], split["direction"], split["ratio"],
                     structure(split["before"]), structure(split["after"]))
-
-        def columns(node, width=1):
-            if node.get("block_id") or node["split"]["split_id"] == center["split"]["split_id"]:
-                return [(node, width)]
-            split = node["split"]
-            self.assertEqual(split["direction"], "horizontal")
-            before = width * split["ratio"]
-            return columns(split["before"], before) + columns(split["after"], width - before)
 
         def apply_layout(autobalance=False):
             result = self.invoke(action="layout_dev", bid=bid, autobalance=autobalance)
@@ -658,11 +650,12 @@ class Rexue(RexueBase):
             self.assert_agents_layers(other_wid, other_layout)
             tiled, = windows[wid]["layers"]
             self.assertEqual(tiled["kind"], "tiled")
-            (left, lw), (middle, mw), (right, rw) = columns(tiled["layout"])
-            self.assertEqual(structure(middle), structure(center))
-            for actual, expected in zip((lw, mw, rw), (0.20, 0.60, 0.20)):
-                self.assertAlmostEqual(actual, expected)
-            agents, diff = left["block_id"], right["block_id"]
+            outer = tiled["layout"]["split"]
+            inner = outer["before"]["split"]
+            self.assertEqual((outer["direction"], outer["ratio"]), ("horizontal", 0.8))
+            self.assertEqual((inner["direction"], inner["ratio"]), ("vertical", 0.15))
+            self.assertEqual(structure(inner["after"]), structure(center))
+            agents, diff = inner["before"]["block_id"], outer["after"]["block_id"]
             self.assertNotEqual(diff, other_diff)
             state = self.agent_call(agents, "refresh")
             self.assertEqual((state["scope"], state["session_id"]), ("session", self.sid))
@@ -670,14 +663,209 @@ class Rexue(RexueBase):
             return agents, diff
 
         agents, diff = apply_layout(autobalance=True)
-        for before, after in ((agents, bid), (bid, diff)):
+        for before, after, direction in ((agents, bid, "vertical"), (bid, diff, "horizontal")):
             self.rex("api", "call", "session.resize_pane", json.dumps({
-                "session_id": self.sid, "direction": "horizontal", "ratio": 0.5,
+                "session_id": self.sid, "direction": direction, "ratio": 0.5,
                 "before_block_id": before, "after_block_id": after,
             }), raw=True)
-        resized = columns(self.agents_layers(wid)[0]["layout"])
-        self.assertAlmostEqual(resized[1][1], 0.25)
+        resized = self.agents_layers(wid)[0]["layout"]["split"]
+        self.assertEqual((resized["ratio"], resized["before"]["split"]["ratio"]), (0.5, 0.5))
         self.assertEqual(apply_layout(), (agents, diff))
+        # Different checkout in the original subtree: only replace this tab's Diff.
+        self.rex("focus", self.bid, raw=True)
+        changed = self.invoke(action="layout_dev")["created"]["block_ids"]
+        self.assertEqual(changed[0], agents)
+        self.assertNotEqual(changed[1], diff)
+        self.assertEqual(self.agent_call(changed[1], "info")["repo"], str(self.main))
+        self.assertEqual(self.focus(), (wid, self.bid))
+        self.assert_agents_layers(other_wid, other_layout)
+
+    def test_layout_dev_strip_wraps_scrolls_and_preserves_selection(self):
+        self.wait_for_plugin("rexue.agents.view")
+        self.wait_for_diff_plugin()
+        wid, main = self.focus()
+        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        original = self.agents_layers(wid)[0]["layout"]
+        self.agent_call(strip, "refresh")
+
+        def screen(width, height):
+            self.agent_call(strip, "resize", {"columns": width, "rows": height})
+            text = self.agent_call(strip, "format", {"format": "text"})["content"]
+            self.assertNotRegex(text, r"Message|Activity|Roster|Steps")
+            self.assertLessEqual(len(text.splitlines()), height)
+            return text
+
+        empty = screen(64, 4)
+        self.assertIn("Agents  Session · fixture", empty)
+        self.assertIn("No running agents in this session", empty)
+        cli = self.make_fake_cli("pi", "import time\ntime.sleep(60)\n")
+        bids = [self.open_agent_pane(f"bee-{i}", cli)[1] for i in range(14)]
+        self.rex("focus", strip, raw=True)
+        state = self.wait_agents(strip, lambda s: len(s["items"]) == len(bids))
+        self.assertEqual([it["block_id"] for it in state["items"]], bids)
+        self.assertEqual(state["dev_main"], main)
+        self.assertEqual(state["stats"]["vt_format_calls"], 0)
+        self.agent_call(strip, "select", {"index": 1})
+        rows = screen(64, 8).splitlines()
+        self.assertIn("pi·4", rows[3])
+        self.assertIn("pi·5", rows[7])
+        self.assertIn("pi·8", rows[7])
+        short = screen(64, 4)
+        self.assertIn("Agents  [live]", short)
+        self.assertIn("Session · fixture", short)
+        self.assertTrue(all(re.search("[▀▄█]", row[:8]) for row in short.splitlines()))
+        self.assertNotIn("pi·5", short)
+
+        def press(key, number):
+            self.rex("send-key", "-b", strip, key, raw=True)
+            state = self.agent_call(strip, "snapshot")
+            self.assertEqual(state["selected_id"], bids[number - 1])
+            self.assertFalse(state.get("workspace_id"))
+            self.assertEqual(self.focus(), (wid, strip))
+
+        press("right", 2)
+        press("down", 6)
+        scrolled = screen(64, 4)
+        self.assertIn("pi·6", scrolled)
+        self.assertIn("Session · fixture", scrolled)
+        press("left", 5)
+        press("up", 1)
+        # With a pinned header the 96 x 6 strip fits two rows of four side labels.
+        self.assertIn("pi·8", screen(96, 6))
+        press("down", 5)
+        press("down", 9)
+        press("down", 13)
+        press("right", 14)
+        self.rex("api", "call", "session.set_label", json.dumps({
+            "session_id": self.sid, "label": "花园",
+        }), raw=True)
+        self.wait(lambda: "Session · 花园" in screen(161, 5))
+        for width, height in [(64, 3), (64, 2), (96, 6), (144, 8), (192, 9)]:
+            text = screen(width, height)
+            self.assertIn("Session · 花园", text)
+            self.assertIn("pi·14", text)
+            self.assertIn("›", text)
+        self.rex("block", "close", bids[0], raw=True)
+        state = self.wait_agents(strip, lambda s: len(s["items"]) == 13)
+        self.assertEqual(state["selected_id"], bids[-1])
+        self.assertEqual(state["stats"]["vt_format_calls"], 0)
+        self.assert_agents_layers(wid, original)
+        self.assertEqual(self.focus(), (wid, strip))
+        self.assertFalse(self.server_warn_errors())
+
+    def exercise_dev_workspace(self, kitty):
+        self.wait_for_plugin("rexue.agents.view")
+        self.wait_for_diff_plugin()
+        wid, main = self.focus()
+        if kitty:
+            self.install_test_bees()
+        agents = []
+        for name in ("pi", "codex"):
+            body = (f"import sys\nprint('hello {name}', flush=True)\n"
+                    f"for line in sys.stdin: print('{name} got ' + line, flush=True)\n")
+            agents.append(self.open_agent_pane("same name", self.make_fake_cli(name, body)))
+        self.rex("focus", main, raw=True)
+        other_tabs = [self.agents_layers(tab) for tab, _ in agents]
+        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        self.assertEqual(self.focus(), (wid, main))
+        tiled, = self.agents_layers(wid)
+        ctrl = strip
+        if kitty:
+            self.wait(lambda: len(self.agents_controllers()) == 1)
+            ctrl, = self.agents_controllers()
+        self.wait_agents(ctrl, lambda s: len(s["items"]) == 2)
+        self.agent_call(strip, "resize", {"columns": 64, "rows": 4})
+        if kitty:
+            self.wait(lambda: self.agent_call(ctrl, "snapshot")["height"] == 4)
+            frame = self.agent_call(ctrl, "image_frame")
+            self.assertEqual([(i["agent"], i["x"], i["y"]) for i in frame["images"]],
+                             [("queen", 1, 1), ("pi", 30, 1), ("codex", 39, 1)])
+            self.assertEqual((frame["images"][0]["cols"], frame["images"][0]["rows"]), (8, 4))
+            self.agent_call(strip, "resize", {"columns": 161, "rows": 5})
+            self.wait(lambda: self.agent_call(ctrl, "snapshot")["height"] == 5)
+            queen = self.agent_call(ctrl, "image_frame")["images"][0]
+            self.assertEqual((queen["agent"], queen["cols"], queen["rows"]), ("queen", 10, 5))
+            self.assertIn("Agents  Session · fixture  [live]",
+                          self.agent_call(ctrl, "format", {"format": "text"})["content"])
+        self.rex("focus", strip, raw=True)
+        self.agent_call(ctrl, "select", {"block_id": agents[0][1]})
+        self.rex("send-key", "-b", strip, "enter", raw=True)
+        self.wait(lambda: len(self.agents_layers(wid)) == 2)
+        base, overlay = self.agents_layers(wid)
+        self.assertEqual(base["layout"], tiled["layout"])
+        self.assertEqual(overlay["bounds"], [0, 0.15, 0.8, 0.85])
+        panel = overlay["layout"]["block_id"]
+        self.assertEqual(self.focus(), (wid, panel))
+        self.agent_call(panel, "resize", {"columns": 64, "rows": 20})
+
+        def visible():
+            return self.agent_call(panel, "format", {"format": "text"})["content"]
+
+        self.wait(lambda: "hello pi" in visible())
+        self.rex("send", "--submit", "-b", panel, "first", raw=True)
+        self.wait(lambda: "pi got first" in visible())
+        self.rex("send-key", "-b", panel, "ctrl+]", raw=True)
+        self.assertEqual(self.focus(), (wid, strip))
+        self.rex("send-key", "-b", strip, "right", raw=True)
+        self.wait(lambda: self.agent_call(ctrl, "snapshot")["selected_id"] == agents[1][1])
+        self.assertIn("pi got first", visible())
+        self.assertEqual(self.focus(), (wid, strip))
+        self.rex("send-key", "-b", strip, "enter", raw=True)
+        self.wait(lambda: "hello codex" in visible())
+        self.assertNotIn("pi got first", visible())
+        self.assertEqual(self.focus(), (wid, panel))
+        self.rex("send", "--submit", "-b", panel, "second", raw=True)
+        self.wait(lambda: "codex got second" in visible())
+        self.assertNotIn("second", self.rex("capture", "-b", agents[0][1], "--trim", raw=True))
+        self.assertEqual(other_tabs, [self.agents_layers(tab) for tab, _ in agents])
+        self.assert_agents_layers(wid, tiled["layout"], {"layer_id": overlay["layer_id"], "block_id": panel,
+                                                      "session_id": self.sid, "window_id": wid})
+        # Re-running from the overlay restores the original terminal, even after config reload.
+        self.rex("config", "reload")
+        result = self.invoke(action="layout_dev", bid=panel)["created"]
+        self.assertEqual(result["block_ids"], [strip, diff])
+        self.assertEqual(self.focus(), (wid, main))
+        self.assert_agents_layers(wid, tiled["layout"])
+        self.assertFalse(self.server_warn_errors())
+
+    def test_layout_dev_interactive_workspace(self):
+        self.exercise_dev_workspace(False)
+
+    def test_layout_dev_kitty_interactive_workspace(self):
+        self.exercise_dev_workspace(True)
+
+    def test_layout_dev_exit_never_retargets_input_and_escape_restores_splits(self):
+        self.wait_for_plugin("rexue.agents.view")
+        self.wait_for_diff_plugin()
+        wid, main = self.focus()
+        sibling = self.rex("split", "-s", self.sid, "-b", main, "--split=right", "--ratio=35",
+                           "-c", self.main)["block_ids"][0]
+        self.ready(sibling, self.main)
+        cli = self.make_fake_cli("pi", "import time\nprint('alive', flush=True)\ntime.sleep(60)\n")
+        _, first = self.open_agent_pane("one", cli)
+        _, second = self.open_agent_pane("two", cli)
+        self.rex("focus", main, raw=True)
+        strip, _ = self.invoke(action="layout_dev")["created"]["block_ids"]
+        tiled = self.agents_layers(wid)[0]["layout"]
+        self.wait_agents(strip, lambda s: len(s["items"]) == 2)
+        panel = self.agent_call(strip, "jump", {"block_id": first})["block_id"]
+        self.agent_call(panel, "resize", {"columns": 64, "rows": 20})
+        self.wait(lambda: "alive" in self.agent_call(panel, "format", {"format": "text"})["content"])
+        self.rex("block", "close", first, raw=True)
+        self.assertFalse(self.agent_call(panel, "interact_write", {"data": "wrong"})["ok"])
+        self.wait(lambda: not self.agent_call(panel, "snapshot")["interact"])
+        self.wait(lambda: "alive" not in self.agent_call(panel, "format", {"format": "text"})["content"])
+        self.assertNotIn("wrong", self.rex("capture", "-b", second, "--trim", raw=True))
+        self.rex("send-key", "-b", panel, "ctrl+]", raw=True)
+        self.assertEqual(self.focus(), (wid, strip))
+        self.rex("send-key", "-b", strip, "escape", raw=True)
+        self.assertEqual(self.focus(), (wid, main))
+        self.assert_agents_layers(wid, tiled)
+        panel = self.agent_call(strip, "jump", {"block_id": second})["block_id"]
+        self.assertEqual(self.focus(), (wid, panel))
+        self.rex("block", "close", strip, raw=True)
+        self.wait(lambda: len(self.agents_layers(wid)) == 1)
+        self.assertIn("alive", self.rex("capture", "-b", second, "--trim", raw=True))
 
     def test_layout_dev_non_git_leaves_layout_unchanged(self):
         tab = self.rex("window", "new", "plain", "-s", self.sid, "-c", self.home)

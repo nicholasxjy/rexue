@@ -8,6 +8,7 @@ local target = assert(os.getenv("REX_BLOCK"))
 local scope = (type(rex.args) == "table" and rex.args.scope) or "tab"
 if scope ~= "tab" and scope ~= "session" and scope ~= "all" then scope = "tab" end
 local window_id = (type(rex.args) == "table" and type(rex.args.window_id) == "string") and rex.args.window_id or nil
+local dev_main = type(rex.args) == "table" and rex.args.dev_main or nil
 local label = scope == "session" and "Agents (Session)" or (scope == "all" and "Agents (All)" or "Agents")
 local tty = assert(io.open("/dev/tty", "r"))
 local controller
@@ -90,6 +91,7 @@ local function open_controller(sid_for_ctrl, wid_for_ctrl)
     options = {
       session_id = sid_for_ctrl,
       scope = scope,
+      dev_main = dev_main,
       window_id = (scope == "tab" and wid_for_ctrl or nil),
       image_target = target,
       text_only = not images_enabled,
@@ -643,13 +645,21 @@ local function run()
     end
     if key == "\r" or key == "\n" then
       local close_board
-      notice, close_board = jump()
+      if dev_main then
+        -- The strip controller owns the in-place view; never select another tab.
+        controller_method("jump")
+        notice = nil
+      else
+        notice, close_board = jump()
+      end
       if close_board then break end
       last, last_seq, last_draw_seq = nil, nil, nil
     elseif key == "\27" then
       local snap = controller_method("snapshot")
       local reset_message = snap and snap.message_mode == "steps" and (snap.msg_scrolled or snap.msg_expanded)
-      if snap and (snap.help_open or reset_message or snap.detail_open) then
+      if dev_main then
+        controller_method("write", { data = "\27" })
+      elseif snap and (snap.help_open or reset_message or snap.detail_open) then
         if not snap.help_open then
           if reset_message then
             last_msg_expanded = false
@@ -662,12 +672,12 @@ local function run()
       elseif (snap and snap.scope == "all") or (not snap and scope == "all") then
         break
       end
-    elseif key == "i" then
+    elseif key == "i" and not dev_main then
       local res = controller_method("set_interact", { enabled = true })
       is_interact = (res and res.interact == true) or false
       if is_interact then last_message_mode = "live" end
       notice, last, last_seq, last_draw_seq, next_draw = nil, nil, nil, nil, 0
-    elseif key == "m" then
+    elseif key == "m" and not dev_main then
       local next_mode = (last_message_mode == "live") and "steps" or "live"
       local res = controller_method("set_message_mode", { mode = next_mode })
       if res and (res.message_mode == "live" or res.message_mode == "steps") then

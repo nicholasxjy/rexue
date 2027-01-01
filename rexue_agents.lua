@@ -2,6 +2,7 @@
 local steps_mod = dofile(rex.fs.script_dir() .. "/rexue_agents_steps.lua")
 local HOME = rex.fs.home_dir()
 local vt_mod = dofile(rex.fs.script_dir() .. "/rexue_agents_vt.lua")
+local dev = dofile(rex.fs.script_dir() .. "/rexue_agents_dev.lua")
 local TERMINAL = "com.superlogical.terminal"
 local FLAVOR = "rexue.agents.view"
 local MAX = {
@@ -264,26 +265,44 @@ local QUEEN_COLORS = {
   e = { light = "#8ba4bf", dark = "#93accb" },
 }
 
-local queen_cells
-local function ensure_queen_cells()
-  if queen_cells then return queen_cells end
-  queen_cells = {}
-  for row = 1, QUEEN_ROWS do
-    local upper, lower = QUEEN[2 * row - 1], QUEEN[2 * row]
-    for col = 1, QUEEN_WIDTH do
+-- Short Dev strips need a whole crown, not a crop of the six-row queen.
+local queen_sprites = {
+  [6] = QUEEN,
+  [5] = {
+    "....g.....", "..g.g.g...", "..ccrcc.ee", ".ohhhkewe.", ".hHHhkmkmo",
+    "hhEhhkmkmo", "hbmmmkmkso", ".mmsmkmso.", "..ssskso..", "...oooo...",
+  },
+  [4] = {
+    ".g.g.g..", ".ccrcc.e", ".hHhkewe", "hhHhkmko",
+    "hEhhkmko", "hbmmkmso", ".mssks..", "..ooo...",
+  },
+  [3] = { "g.g.g.", "ccrcc.", "hHhkwe", "hEhkmo", "hbmks.", ".sso.." },
+}
+local queen_cells = {}
+local function ensure_queen_cells(rows)
+  if queen_cells[rows] then return queen_cells[rows] end
+  local sprite, cells = queen_sprites[rows], {}
+  for row = 1, rows do
+    local upper, lower = sprite[2 * row - 1], sprite[2 * row]
+    for col = 1, #upper do
       local a = QUEEN_COLORS[upper:sub(col, col)]
       local b = QUEEN_COLORS[lower:sub(col, col)]
       if a or b then
         local ch = a == b and "█" or (a and "▀" or "▄")
-        queen_cells[#queen_cells + 1] = { col - 1, row - 1, cached_style(a or b, a and b or nil, false, false)(ch) }
+        cells[#cells + 1] = { col - 1, row - 1, cached_style(a or b, a and b or nil, false, false)(ch) }
       end
     end
   end
-  return queen_cells
+  queen_cells[rows] = cells
+  return cells
 end
 
-local function draw_queen(frame, x, y)
-  local cells = ensure_queen_cells()
+local function draw_queen(inst, frame, x, y, rows)
+  if inst.images then
+    inst.images[#inst.images + 1] = { agent = "queen", pose = 1, x = x, y = y, cols = rows * 2, rows = rows }
+    return
+  end
+  local cells = ensure_queen_cells(rows)
   for i = 1, #cells do
     local c = cells[i]
     frame:print(x + c[1], y + c[2], c[3])
@@ -807,6 +826,8 @@ local function get_or_init_instance(b)
     window_label = "",
     session_label = "",
     image_target = opts and opts.image_target,
+    dev_main = scope == "session" and opts and opts.dev_main or nil,
+    dev_owner = scope == "session" and opts and opts.dev_owner or nil,
     width = 80,
     height = 24,
     mode = "wide",
@@ -875,6 +896,7 @@ local function get_or_init_instance(b)
     },
   }
   instances[b.id] = inst
+  if inst.dev_owner then dev.bind(inst, instances[inst.dev_owner]) end
   return inst
 end
 
@@ -959,6 +981,7 @@ local function exit_interact(inst, notice)
 end
 
 local function estimate_msg_size(inst)
+  if inst.dev_owner then return inst.width, math.max(1, inst.height - 1) end
   if inst.msg_rect and inst.msg_rect.w and inst.msg_rect.h and inst.msg_rect.w >= 1 and inst.msg_rect.h >= 1 then
     return inst.msg_rect.w, inst.msg_rect.h
   end
@@ -1017,9 +1040,9 @@ local function read_vt_rect(inst, sid, bid, sx, sy, ex, ey)
 end
 
 -- O(1) selected-pane active-viewport VT sampling; never resizes target or polls background panes.
-local find_block_in_view, schedule_refresh
+local find_block_in_view, schedule_refresh, activate_dev, refresh_dev_view
 local function sample_selected_vt(inst, trigger_redraw)
-  if inst.closed then return false end
+  if inst.closed or (inst.dev_owner and not inst.interact) then return false end
   local bid = inst.selected_id
   local item = find_item_by_id(inst, bid)
   if not item or item.exited or not item.session_id or item.session_id == "" then
@@ -1200,8 +1223,9 @@ local function schedule_vt_followup(inst)
 end
 
 local function sync_live_timer(inst)
+  if inst.dev_main then return end
   local item = not inst.closed and find_item_by_id(inst, inst.selected_id) or nil
-  local active = item ~= nil and not item.exited
+  local active = item ~= nil and not item.exited and (not inst.dev_owner or inst.interact)
   if not active then
     if inst.live_timer then
       cancel_timer(inst.live_timer)
@@ -1320,6 +1344,7 @@ local function sync_selection(inst)
     inst.selected_id = nil
     return 0
   end
+  if inst.dev_main and not inst.selected_id then inst.selected_id = inst.dev_main end
   if inst.selected_id then
     for i, it in ipairs(inst.items) do
       if it.block_id == inst.selected_id then return i end
@@ -1474,7 +1499,7 @@ local function scan_window(inst, target_sid, session_label, w, now_sec, live_ite
           done_key = done_key,
           exited = false,
         }
-        local st_live = get_live_state(inst, bid, sig.source == "L1")
+        local st_live = not inst.dev_main and get_live_state(inst, bid, sig.source == "L1")
         if st_live then steps_mod.sync_identity(st_live, item) end
         if sig.source == "L1" and st_live then
           steps_mod.ingest_l1(st_live, {
@@ -1575,6 +1600,7 @@ end
 
 local function refresh_instance(inst, force_probe)
   if inst.closed then return false end
+  if inst.dev_owner then return refresh_dev_view(inst, force_probe) end
   local prev_sid, prev_wid = inst.session_id, inst.window_id
   local prev_selected = inst.selected_id
   local host_sid, host_view, host_w, host_status = locate_host(inst, force_probe)
@@ -1712,7 +1738,7 @@ local function refresh_instance(inst, force_probe)
         local last_exit = exit_by_block[bid]
         local exit_code = last_exit and last_exit.exit_code or nil
         local is_error_exit = (prev.state == "error") or (exit_code ~= nil and exit_code ~= 0)
-        if not still_open and is_error_exit then
+        if not inst.dev_main and not still_open and is_error_exit then
           local err_msg = prev.msg
           if exit_code and exit_code ~= 0 then
             err_msg = (last_exit and last_exit.error and one_line(last_exit.error))
@@ -1771,7 +1797,8 @@ local function refresh_instance(inst, force_probe)
     end
   end
 
-  sort_items(live_items)
+  -- Keep Rex tab/pane order in the strip. Changing urgency must not shuffle bees.
+  if not inst.dev_main then sort_items(live_items) end
   inst.items = live_items
   inst.counts = count_items(live_items)
   inst.last_refresh_ok = true
@@ -1808,7 +1835,7 @@ local function refresh_instance(inst, force_probe)
     inst.vt_follow, inst.vt_pan_x, inst.vt_pan_y = true, 0, 0
     inst.vt_next_poll = 0
   end
-  if sel_item and not sel_item.exited then
+  if not inst.dev_main and sel_item and not sel_item.exited then
     local sample = selected_changed or force_probe
     if inst.message_mode == "live" then
       sample = sample or not inst.vt_cache[inst.selected_id]
@@ -1911,6 +1938,8 @@ local function make_snapshot(inst)
   return {
     session_id = inst.session_id,
     scope = inst.scope,
+    dev_main = inst.dev_main,
+    workspace_id = inst.workspace and inst.workspace.block_id,
     window_id = inst.window_id,
     width = inst.width,
     height = inst.height,
@@ -1929,7 +1958,7 @@ local function make_snapshot(inst)
     selected_id = inst.selected_id,
     anim_frame = inst.anim_frame,
     animating = (inst.anim_timer ~= nil),
-    counts = inst.counts,
+    counts = inst.dev_owner and count_items(inst.items) or inst.counts,
     items = rex.json.array(public_items),
     stats = {
       redraws = inst.stats.redraws,
@@ -1998,6 +2027,12 @@ end
 
 -- Apply the same mode and selection rules to keys, mouse and controller calls.
 local function select_agent(inst, bid)
+  if inst.dev_main then
+    inst.selected_id, inst.notice = bid, nil
+    inst.render_seq = inst.render_seq + 1
+    return
+  end
+  if inst.dev_owner then return end
   exit_interact(inst)
   if inst.selected_id ~= bid then
     inst.msg_scroll, inst.msg_max_scroll = 0, 0
@@ -2018,8 +2053,11 @@ end
 local function move_selection(inst, delta, by_row)
   if #inst.items == 0 then return end
   local cur = sync_selection(inst)
-  local compact = is_compact_board(inst)
-  local columns = (by_row and not compact) and board_columns(inst.width) or 1
+  local columns = 1
+  if by_row then
+    if inst.dev_main then columns = dev.grid(inst)
+    elseif not is_compact_board(inst) then columns = board_columns(inst.width) end
+  end
   local row = math.floor((cur - 1) / columns) + delta
   if row < 0 or row * columns >= #inst.items then return end
   local next_i = math.min(#inst.items, cur + delta * columns)
@@ -2135,7 +2173,9 @@ end
 
 local function jump_to_item(inst, bid)
   local target_id = bid or inst.selected_id
+  if inst.dev_owner then return { ok = false, reason = "workspace" } end
   if not target_id then return { ok = false, reason = "no_selection" } end
+  if inst.dev_main then return activate_dev(inst, target_id) end
   local host_sid, host_view, host_w = locate_host(inst, true)
   local target_sid, target_window
 
@@ -2257,6 +2297,9 @@ local function jump_to_item(inst, bid)
   return result
 end
 
+-- Scope rendering helpers to keep the plugin chunk below Rex Lua's register limit.
+local draw_agents
+do
 local function item_location(inst, it)
   if inst.scope == "tab" then return "" end
   local w = it.window_label or ""
@@ -2328,49 +2371,64 @@ end
 local function render_header(inst, ui)
   local w, h = ui.width, ui.height
   local empty = #inst.items == 0
-  local queen = (w >= 60 and h >= 34) or (empty and w >= 30 and h >= QUEEN_ROWS)
-  local x = queen and QUEEN_WIDTH + 3 or 1
-  local y = queen and 3 or 1
-  if queen then
-    if inst.images then
-      inst.images[1] = { agent = "queen", pose = 1, x = 1, y = 1, cols = QUEEN_WIDTH, rows = QUEEN_ROWS }
-    else
-      draw_queen(ui, 1, 1)
-    end
+  local rows = (w >= 60 and h >= 34 or empty and w >= 30 and h >= QUEEN_ROWS) and QUEEN_ROWS or 0
+  if inst.dev_main then
+    -- Leave enough text beside a scaled queen for “Session · <name>”.
+    local limit = math.max(3, math.floor((w - 18) / 2))
+    rows = w >= 22 and h >= 3 and math.min(h, limit, QUEEN_ROWS) or 0
+  end
+  local x = rows > 0 and rows * 2 + (inst.dev_main and 2 or 3) or 1
+  local y = rows > 0 and 3 or 1
+  if rows > 0 then
+    local top = inst.dev_main and 1 + math.floor((h - rows) / 2) or 1
+    draw_queen(inst, ui, 1, top, rows)
   end
   local title
   local empty_msg
   if inst.scope == "tab" then
-    title = inst.window_label ~= "" and ("  Tab · " .. inst.window_label) or "  Tab"
+    title = inst.window_label ~= "" and ("Tab · " .. inst.window_label) or "Tab"
     empty_msg = "No running agents in this tab"
   elseif inst.scope == "session" then
-    title = inst.session_label ~= "" and ("  Session · " .. inst.session_label) or "  Session"
+    title = inst.session_label ~= "" and ("Session · " .. inst.session_label) or "Session"
     empty_msg = "No running agents in this session"
   else
-    title = "  All sessions"
+    title = "All sessions"
     empty_msg = "No running agents across sessions"
   end
-  local suffix = (not empty and not inst.notice and w - x >= 24) and "  [live]" or ""
-  local room = w - x + 1 - 6 - rex.text.width(suffix)
-  ui:print(x, y, accent("Agents"), bold(fit(title, room)), live(suffix))
+  local available = w - x + 1
+  local suffix = (not empty and not inst.notice and (available >= 25 or inst.dev_main and available >= 14))
+    and "  [live]" or ""
+  local room = available - 6 - rex.text.width(suffix)
+  local stacked = inst.dev_main and h >= 3 and room < 2 + rex.text.width(title)
+  if inst.dev_main then y = 1 + math.max(0, math.floor((h - (stacked and 3 or 2)) / 2)) end
+  if stacked then
+    ui:print(x, y, accent("Agents"), live(suffix))
+    y = y + 1
+    ui:print(x, y, bold(fit(title, available)))
+  elseif inst.dev_main and h < 3 then
+    ui:print(x, y, accent(fit("♛ " .. title, available)))
+  else
+    ui:print(x, y, accent("Agents"), bold(fit("  " .. title, room)), live(suffix))
+  end
   local message = inst.notice or (empty and empty_msg or counts_text(inst.counts))
-  if not empty and not inst.notice and rex.text.width(message) > w - x + 1 then
+  if not empty and not inst.notice and rex.text.width(message) > available then
     local c = inst.counts
     message = string.format("%d! · %d● · %d✓ · %d○", c.needs_action, c.working, c.done, c.idle)
     if c.unknown and c.unknown > 0 then
       message = message .. " · " .. c.unknown .. "?"
     end
+    if inst.dev_main and rex.text.width(message) > available then message = message:gsub(" · ", " ") end
   end
   if y < h then
     local style = inst.notice and cached_style(ERROR_FG, nil, true, false) or muted
-    ui:print(x, y + 1, style(trunc(message, w - x + 1)))
+    ui:print(x, y + 1, style(trunc(message, available)))
   elseif inst.notice then
     ui:print(x, y, cached_style(ERROR_FG, nil, true, false)(trunc(inst.notice, w - x + 1)))
   end
-  if empty and queen then
+  if empty and rows > 0 and not inst.dev_main then
     ui:print(x, y + 2, dim(trunc("pi · agy · codex · claude · opencode · grok", w - x + 1)))
   end
-  return queen and QUEEN_ROWS or math.min(h, 2)
+  return rows > 0 and rows or math.min(h, 2)
 end
 
 -- Memoized CLI name styles keep consistent hues across text and Kitty PNG modes.
@@ -2386,6 +2444,105 @@ local function name_style(agent, bg)
   return st
 end
 
+local function draw_bee(inst, ui, x, y, it, state, selected)
+  if inst.images then
+    local flying = state == "working" or state == "blocked"
+    local pose = flying and (1 + inst.anim_frame) or (state == "error" and 5 or state == "done" and 4 or 3)
+    inst.images[#inst.images + 1] = {
+      agent = it.agent, pose = pose, x = x, y = y, cols = BEE_WIDTH, rows = CARD_ROWS,
+    }
+  else
+    local bee = member_bee(it.agent, state, inst.anim_frame, selected)
+    for row = 1, CARD_ROWS do
+      ui:print(x, y + row - 1, unpack(bee[row]))
+    end
+  end
+end
+
+local function draw_dev_strip(inst, ui, sel)
+  inst.hit_rows = {}
+  local left, h, n = dev.header_width(inst), ui.height, #inst.items
+  if n == 0 then render_header(inst, ui); return end
+  if left > 0 then
+    local header = ui:cut_left(left - 2)
+    render_header(inst, header)
+    for row = 1, h do ui:print(left, row, rule("│")) end
+  end
+  local w = ui.width - left
+  local cols, rows, mode = dev.grid(inst)
+  local width = math.floor(w / cols)
+  local visible = math.max(1, math.floor(h / rows))
+  local current = math.floor((sel - 1) / cols)
+  local start = math.max(0, math.min(inst.strip_row or 0, current))
+  start = math.max(start, current - visible + 1)
+  start = math.min(start, math.max(0, math.ceil(n / cols) - visible))
+  inst.strip_row = start
+  local counts, numbers = {}, {}
+  for i, it in ipairs(inst.items) do
+    counts[it.agent] = (counts[it.agent] or 0) + 1
+    numbers[i] = counts[it.agent]
+  end
+  local first, last = start * cols + 1, math.min(n, (start + visible) * cols)
+  local y0 = 1 + math.floor((h - math.ceil((last - first + 1) / cols) * rows) / 2)
+  for i = first, last do
+    local it = inst.items[i]
+    local name = it.agent
+    local x = left + 1 + ((i - first) % cols) * width
+    local y = y0 + math.floor((i - first) / cols) * rows
+    local selected = sel == i
+    local active = inst.workspace and inst.workspace.target
+    local is_active = active and active.block_id == it.block_id and active.pid == it.pid
+    local bg = row_bg(selected)
+    if selected then
+      local fill = sel_bg(string.rep(" ", width))
+      for r = 0, rows - 1 do ui:print(x, y + r, fill) end
+    end
+    local mid = y + (mode == "text" and 0 or 1)
+    if selected then ui:print(x, mid, cached_style(ACCENT, bg, true, false)("›")) end
+    local sx, label_x, label_y = x + 1, x + 2, y
+    if mode ~= "text" then
+      local bx = x + (mode == "below" and math.floor((width - BEE_WIDTH) / 2) or 1)
+      draw_bee(inst, ui, bx, y, it, it.state, selected)
+      sx = bx + BEE_WIDTH
+      if is_active then ui:print(x, y, live("◆")) end
+      if mode == "below" then label_x, label_y = x, y + CARD_ROWS
+      else label_x, label_y = sx + 1, mid end
+    end
+    ui:print(sx, mid, state_mark(it.state, inst.anim_frame, false, selected))
+    local suffix = counts[name] > 1 and ("·" .. numbers[i]) or ""
+    local room = math.max(0, x + width - label_x)
+    local label = trunc(name, room - rex.text.width(suffix)) .. trunc(suffix, room)
+    if mode == "below" then label_x = x + math.floor((width - rex.text.width(label)) / 2) end
+    ui:print(label_x, label_y, name_style(name, bg)(label))
+    inst.hit_rows[#inst.hit_rows + 1] = { x1 = x, y1 = y, x2 = x + width - 1, y2 = y + rows - 1, block_id = it.block_id }
+  end
+  if mode ~= "text" then
+    if first > 1 then ui:print(ui.width, y0, accent("↑")) end
+    if last < n then ui:print(ui.width, y0 + (visible - 1) * rows + 2, accent("↓")) end
+  end
+  if h % rows > 0 then
+    local it = inst.items[sel]
+    local loc = it.window_named and it.window_label or it.cwd_base
+    local detail = string.format(" %d/%d  %s · %s · %s", sel, n, it.agent, loc, it.state)
+    ui:print(left + 1, h, muted(trunc(detail, w)))
+  elseif inst.notice and left == 0 then
+    ui:print(1, h, cached_style(ERROR_FG, nil, true, false)(trunc(inst.notice, w)))
+  end
+end
+
+local function draw_dev_view(inst, ui)
+  local it = inst.items[1]
+  local vt = it and inst.vt_cache[it.block_id]
+  inst.msg_rect = nil
+  if inst.interact and it then
+    inst.msg_rect = { x1 = 1, y1 = 1, w = ui.width, h = ui.height - 1 }
+    if vt then vt_mod.render(ui, vt.frame, inst.msg_rect, vt.sx, vt.sy, { show_cursor = true }) end
+  end
+  local title = inst.interact and it and (it.agent .. " · " .. (it.window_named and it.window_label or it.cwd_base))
+    or inst.notice or "Agent unavailable"
+  ui:print(1, ui.height, accent(trunc(" Ctrl+] Agents  ·  " .. title, ui.width)))
+end
+
 local function render_card(inst, ui, x, y, width, it, selected, now)
   local bg = row_bg(selected)
   if selected then
@@ -2394,18 +2551,7 @@ local function render_card(inst, ui, x, y, width, it, selected, now)
     ui:print(x, y, cached_style(ACCENT, bg, true, false)("›"))
   end
   local state = it.exited and "error" or it.state
-  if inst.images then
-    local flying = state == "working" or state == "blocked"
-    local pose = flying and (1 + inst.anim_frame) or (state == "error" and 5 or state == "done" and 4 or 3)
-    inst.images[#inst.images + 1] = {
-      agent = it.agent, pose = pose, x = x + 2, y = y, cols = BEE_WIDTH, rows = CARD_ROWS,
-    }
-  else
-    local bee = member_bee(it.agent, state, inst.anim_frame, selected)
-    for row = 1, CARD_ROWS do
-      ui:print(x + 2, y + row - 1, unpack(bee[row]))
-    end
-  end
+  draw_bee(inst, ui, x + 2, y, it, state, selected)
 
   local text_x, room = x + CARD_TEXT, width - CARD_TEXT - 1
   local name = trunc(it.agent, room)
@@ -3303,6 +3449,20 @@ local function render_footer(inst, ftr, w)
   ftr:hints(hints)
 end
 
+draw_agents = function(inst, ui)
+  if inst.dev_owner then
+    draw_dev_view(inst, ui)
+  elseif inst.dev_main then
+    draw_dev_strip(inst, ui, sync_selection(inst))
+  else
+    local board, ftr = ui:cut_bottom(1)
+    local sel_idx = sync_selection(inst)
+    render_board(inst, board, sel_idx)
+    render_footer(inst, ftr, ui.width)
+  end
+end
+end -- rendering
+
 -- Subscribe once globally to Rex invalidation events.
 local STRUCTURAL_EVENTS = {
   block_created = true,
@@ -3429,7 +3589,12 @@ for _, ev_name in ipairs(WATCHED_EVENTS) do
               cancel_timer(inst.vt_followup_timer)
               inst.vt_followup_timer = nil
             end
-            exit_interact(inst)
+            if inst.dev_owner then
+              exit_interact(inst, "Agent exited")
+              inst.block:redraw()
+            else
+              exit_interact(inst)
+            end
           end
         elseif (ev_name == "window_closed" or ev_name == "session_closed" or ev_name == "session_destroyed") then
           if inst.live_timer then
@@ -3444,7 +3609,7 @@ for _, ev_name in ipairs(WATCHED_EVENTS) do
         end
         local scope_match = (inst.scope == "all") or not ev_sid or ev_sid == inst.session_id
         if scope_match then
-          capture_push_anchor(inst, ev_name, ev_bid, payload)
+          if not inst.dev_main then capture_push_anchor(inst, ev_name, ev_bid, payload) end
           -- Skip unrelated shell title/pwd/bell/progress/notify churn unless this pane is a tracked agent.
           local relevant = is_structural or not is_noise or not ev_bid or (inst.tracked[ev_bid] ~= nil) or (inst.retained_errors[ev_bid] ~= nil)
           if relevant then
@@ -3490,9 +3655,17 @@ local function verify_live_agent_target(inst, expected_bind)
     if not in_tab then return nil, "out_of_scope" end
     live_sid = host_sid
   elseif inst.scope == "session" then
-    local host_sid, host_view = locate_host(inst, true)
-    if not host_sid or not host_view then return nil, "out_of_scope" end
-    if not find_block_in_view(host_view, bid) then return nil, "out_of_scope" end
+    local host_sid, host_view, host_w = locate_host(inst, true)
+    local dest = find_block_in_view(host_view, bid)
+    if not host_sid or not dest then return nil, "out_of_scope" end
+    if inst.dev_main or inst.dev_owner then
+      if not host_w or host_sid ~= bind.session_id or dest.window_id ~= bind.window_id then
+        return nil, "out_of_scope"
+      end
+      if inst.dev_owner and not dev.matches(instances[inst.dev_owner], host_view, host_w, inst.block_id) then
+        return nil, "out_of_scope"
+      end
+    end
     live_sid = host_sid
   else
     if bind.session_id and bind.session_id ~= "" then
@@ -3566,7 +3739,52 @@ local function fail_interact(inst, b, reason)
   return notice
 end
 
+activate_dev = function(strip, bid)
+  local item = find_item_by_id(strip, bid)
+  if not item then return { ok = false, reason = "no_selection" } end
+  local target, reason = verify_live_agent_target(strip, item)
+  if not target then
+    fail_interact(strip, strip.block, reason)
+    return { ok = false, reason = reason }
+  end
+  local sid, view, window = locate_host(strip, true)
+  local link, err = dev.open(strip, view, window, item)
+  if not link then
+    strip.notice = err
+    strip.block:redraw()
+    return { ok = false, reason = err }
+  end
+  local panel = instances[link.block_id]
+  if panel then
+    dev.bind(panel, strip)
+    refresh_dev_view(panel, true)
+    panel.block:redraw()
+  end
+  if item.unread then dismiss_item(strip, bid) end
+  select_agent(strip, bid)
+  strip.block:redraw()
+  return { ok = true, session_id = sid, window_id = window.window_id, block_id = link.block_id, target_id = bid }
+end
+
+refresh_dev_view = function(inst, force)
+  inst.last_refresh_ok = true
+  if not inst.interact then
+    sync_live_timer(inst)
+    return false
+  end
+  local target, reason = verify_live_agent_target(inst, inst.interact_target)
+  if not target then
+    fail_interact(inst, inst.block, reason)
+    sync_live_timer(inst)
+    return true
+  end
+  local changed = (force or not inst.live_timer) and sample_selected_vt(inst, false)
+  sync_live_timer(inst)
+  return changed
+end
+
 local function set_message_mode(inst, mode)
+  if inst.dev_owner or inst.dev_main then return { ok = false, message_mode = inst.message_mode } end
   if mode ~= "live" and mode ~= "steps" then return { ok = false, message_mode = inst.message_mode } end
   if inst.message_mode == mode then return { ok = true, message_mode = inst.message_mode } end
   inst.message_mode = mode
@@ -3584,6 +3802,7 @@ local function set_message_mode(inst, mode)
 end
 
 local function set_interact(inst, enabled)
+  if inst.dev_owner or inst.dev_main then return { ok = false, interact = inst.interact } end
   if not enabled then
     if exit_interact(inst) then inst.block:redraw() end
     return { ok = true, interact = false, message_mode = inst.message_mode }
@@ -3687,6 +3906,30 @@ local function handle_key(b, ev)
   local k = type(ev.key) == "string" and ev.key or ""
   local ch = type(ev.text) == "string" and ev.text or ""
   local k_low = k:lower()
+
+  if inst.dev_owner then
+    if k_low == "ctrl+]" or k_low == "ctrl+bracketright" then
+      local _, view, w = locate_host(inst, true)
+      dev.back(instances[inst.dev_owner], view, w, b.id)
+      return true
+    end
+    if not inst.interact then return true end
+  elseif inst.dev_main then
+    if k_low == "esc" or k_low == "escape" then
+      local _, _, w = locate_host(inst, true)
+      dev.home(inst, w)
+      b:redraw()
+      return true
+    end
+    -- No hidden Message, interact or details modes on the short strip.
+    if k_low ~= "enter" and k_low ~= "q" and k_low ~= "r" then
+      if k_low == "left" or k_low == "h" or k_low == "k" then move_selection(inst, -1)
+      elseif k_low == "right" or k_low == "l" or k_low == "j" then move_selection(inst, 1)
+      elseif k_low == "up" then move_selection(inst, -1, true)
+      elseif k_low == "down" then move_selection(inst, 1, true) end
+      return true
+    end
+  end
 
   if inst.interact then
     if k_low == "ctrl+]" or k_low == "ctrl+bracketright" then
@@ -3830,16 +4073,20 @@ local bt = rex.block_type{
     end
 
     inst.images = inst.image_target and not b.options.text_only and {} or nil
-    local board, ftr = ui:cut_bottom(1)
-    local sel_idx = sync_selection(inst)
-    render_board(inst, board, sel_idx)
-    render_footer(inst, ftr, ui.width)
+    draw_agents(inst, ui)
     inst.draw_seq = drawn_seq
   end,
   close = function(b)
     local inst = instances[b.id]
     if not inst then return end
     inst.closed = true
+    if inst.workspace then dev.dismiss(inst) end
+    local parent = instances[inst.dev_owner]
+    if parent and parent.workspace and parent.workspace.block_id == b.id then
+      parent.workspace = nil
+      parent.render_seq = parent.render_seq + 1
+      parent.block:redraw()
+    end
     inst.interact = false
     inst.interact_target = nil
     inst.swallow_mouse_gesture = nil
@@ -3962,6 +4209,9 @@ bt.on.mouse = function(b, ev)
   if type(ev) ~= "table" then return false end
   local inst = get_or_init_instance(b)
   local kind, x, y = ev.kind, tonumber(ev.x), tonumber(ev.y)
+  if inst.dev_owner and (not inst.interact or not inst.msg_rect or not y or y > inst.msg_rect.h) then
+    return true
+  end
   if inst.help_open then
     if kind == "press" and ev.button == "left" then
       inst.help_open = false
@@ -4200,6 +4450,18 @@ bt.methods["interact_wheel"] = {
       tonumber(args.delta_x) or 0, tonumber(args.delta_y) or 0, args.mods
     )
     return { ok = ok, reason = reason }
+  end,
+}
+
+bt.methods["dev_reset"] = {
+  description = "Return a Dev strip to its original tiled workspace.",
+  args = { main = "string" },
+  run = function(b, args)
+    local inst = get_or_init_instance(b)
+    if not inst.dev_main or not dev.dismiss(inst) then return { ok = false } end
+    inst.dev_main = args.main
+    b:redraw()
+    return { ok = true }
   end,
 }
 

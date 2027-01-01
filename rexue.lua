@@ -575,9 +575,9 @@ local function agents_label(scope)
   return "Agents"
 end
 
-local function agents_layout(sid, scope, window_id)
+local function agents_layout(sid, scope, window_id, dev_main)
   local label = agents_label(scope)
-  local opts = { scope = scope }
+  local opts = { scope = scope, dev_main = dev_main }
   if scope == "tab" and window_id then opts.window_id = window_id end
   -- Only the local PTY accepts Kitty images. Pin the child to this server,
   -- including when running against a private or non-default Rex socket.
@@ -602,7 +602,7 @@ local function agents_layout(sid, scope, window_id)
   return rex.layout.block{
     flavor = agents_flavor,
     label = label,
-    options = { session_id = sid, scope = scope, window_id = (scope == "tab" and window_id or nil) },
+    options = { session_id = sid, scope = scope, dev_main = dev_main, window_id = opts.window_id },
   }
 end
 
@@ -660,9 +660,9 @@ local function open_agents(ctx, scope)
   return { reused = false, scope = scope, session_id = sid, window_id = wid, block_id = bid }
 end
 
--- Split off Diff first, then size Agents relative to the remaining width.
+-- A full-height Diff beside a vertical stack of the strip and the original tree.
 local before_diff = 1 - 0.20
-local before_main = 0.20 / before_diff
+local before_main = 0.15
 local dev_windows = {}
 
 local function has_block(node, bid)
@@ -670,20 +670,14 @@ local function has_block(node, bid)
   return has_block(node.split.before, bid) or has_block(node.split.after, bid)
 end
 
--- After a config reload the views outlive this script. Recover only a matching
--- pair on the outer borders. A Kitty view has a separate, detached controller.
-local function recover_dev_layout(sid, tiled, bid)
-  local outer = tiled.layout.split
-  local inner = outer and outer.before.split
-  if not inner or outer.direction ~= "horizontal" or inner.direction ~= "horizontal" then return end
-  local diff, agents = outer.after.block_id, inner.before.block_id
-  if not diff or not agents then return end
+local function dev_read(sid, id, method)
+  return rex.call("block.method", { session_id = sid, block_id = id, method = method })
+end
+
+local function dev_controller(sid, tiled, agents, diff)
   local flavors = {}
   for _, b in ipairs(tiled.blocks) do flavors[b.block_id] = b.flavor end
-  if flavors[diff] ~= diff_flavor then return end
-  local function read(id, method)
-    return rex.call("block.method", { session_id = sid, block_id = id, method = method })
-  end
+  if diff and flavors[diff] ~= diff_flavor then return end
   local controller
   if flavors[agents] == agents_flavor then
     controller = agents
@@ -691,21 +685,33 @@ local function recover_dev_layout(sid, tiled, bid)
     local all = check(rex.call("session.list_blocks", { session_id = sid }))
     for _, b in ipairs(all.blocks) do
       if b.placement == "detached" and b.flavor == agents_flavor then
-        local frame = read(b.block_id, "image_frame")
+        local frame = dev_read(sid, b.block_id, "image_frame")
         if frame and frame.target == agents then controller = b.block_id break end
       end
     end
   end
-  local state = controller and read(controller, "snapshot")
-  if not state or state.scope ~= "session" or state.session_id ~= sid then return end
-  local info = check(read(diff, "info"))
-  local main = has_block(inner.after, bid) and bid or inner.after.block_id
+  return controller
+end
+
+-- After a config reload the views outlive this script. Recover only a matching
+-- pair on the outer borders. A Kitty view has a separate, detached controller.
+local function recover_dev_layout(sid, tiled, bid)
+  local outer = tiled.layout.split
+  local inner = outer and outer.before.split
+  if not inner or outer.direction ~= "horizontal" or inner.direction ~= "vertical" then return end
+  local diff, agents = outer.after.block_id, inner.before.block_id
+  if not diff or not agents then return end
+  local controller = dev_controller(sid, tiled, agents, diff)
+  local state = controller and dev_read(sid, controller, "snapshot")
+  if not state or not state.dev_main or state.scope ~= "session" or state.session_id ~= sid then return end
+  local info = check(dev_read(sid, diff, "info"))
+  local main = has_block(inner.after, bid) and bid or state.dev_main
   return { session = sid, main = main, agents = agents, diff = diff, target = info.repo }
 end
 
 local function dev_borders(sid, tiled, previous)
   local center = tiled.layout
-  local right, left
+  local right, top
   if previous and previous.session == sid then
     if has_block(center, previous.diff) then
       right = center.split
@@ -714,13 +720,13 @@ local function dev_borders(sid, tiled, previous)
       center = right.before
     end
     if has_block(center, previous.agents) then
-      left = center.split
-      check(left and left.direction == "horizontal" and left.before.block_id == previous.agents,
+      top = center.split
+      check(top and top.direction == "vertical" and top.before.block_id == previous.agents,
         "The Dev Agents pane has moved. Restore its position before running Layout (Dev).")
-      center = left.after
+      center = top.after
     end
   end
-  return center, right, left
+  return center, right, top
 end
 
 local function dev_layout(ctx)
@@ -728,30 +734,34 @@ local function dev_layout(ctx)
   check(sid and bid and not ctx.server, "Open Layout (Dev) from a local terminal")
   local wid, window = find_block_window(sid, bid)
   local tiled = window and window.layers[1]
-  check(tiled and tiled.kind == "tiled" and has_block(tiled.layout, bid),
+  check(tiled and tiled.kind == "tiled",
     "Open Layout (Dev) from a tiled terminal")
 
   -- Kitty renders Agents in a PTY. Track both kinds by ID, never by the pane title.
   local previous = dev_windows[wid] or recover_dev_layout(sid, tiled, bid)
-  local center, right, left = dev_borders(sid, tiled, previous)
+  local center, right, top = dev_borders(sid, tiled, previous)
+  local agents = top and previous.agents
+  local controller = agents and check(dev_controller(sid, tiled, agents),
+    "Dev Agents controller not ready. Retry Layout (Dev).")
+  if not has_block(tiled.layout, bid) then
+    -- Only the interactive Dev view can invoke this from a floating layer.
+    local state = controller and dev_read(sid, controller, "snapshot")
+    check(state and state.workspace_id == bid, "Open Layout (Dev) from a tiled terminal")
+  end
   if not has_block(center, bid) then bid = previous.main end
   check(bid and has_block(center, bid), "Run Layout (Dev) from the working pane")
   local repo = current({ client_id = ctx.client_id, session_id = sid, block_id = bid }, "Layout (Dev)")
   local target = check(fs.realpath(repo.here.path), "Checkout path cannot be resolved")
-  -- An independently assembled pair for another checkout belongs in the center.
-  if not dev_windows[wid] and previous and previous.target ~= target then
-    center, right, left = tiled.layout, nil, nil
-  end
-  local function split(node, side, ratio, layout)
+  local function split(node, direction, side, ratio, layout)
     local result, err = rex.session.new_split{
       session_id = sid, anchor_id = node.block_id or node.split.split_id,
-      direction = "horizontal", side = side, ratio = ratio, focus = false, layout = layout,
+      direction = direction, side = side, ratio = ratio, focus = false, layout = layout,
     }
     return result and result.block_ids[1], err
   end
   local function resize(border, ratio, before, after)
     if border.ratio ~= ratio then
-      check(rex.session.resize_pane{ session_id = sid, direction = "horizontal", ratio = ratio,
+      check(rex.session.resize_pane{ session_id = sid, direction = border.direction, ratio = ratio,
         before_block_id = before, after_block_id = after })
     end
   end
@@ -767,7 +777,11 @@ local function dev_layout(ctx)
     check(rex.call("block.close", { session_id = sid, block_id = id, keep_last = true }))
   end
 
-  local agents = left and previous.agents
+  if controller then
+    local reset = rex.call("block.method", { session_id = sid, block_id = controller,
+      method = "dev_reset", args = { main = bid } })
+    check(reset and reset.ok, "Check the Dev workspace before retrying.")
+  end
   local reuse_diff = right and previous.target == target
   local diff
   if reuse_diff then
@@ -775,11 +789,11 @@ local function dev_layout(ctx)
     check(rex.call("block.method", { session_id = sid, block_id = diff, method = "refresh" }))
   else
     -- Keep an old Diff alive until both new panes exist, even on a checkout change.
-    diff = check(split(right and right.before or tiled.layout, "after", before_diff, diff_layout(target)))
+    diff = check(split(right and right.before or tiled.layout, "horizontal", "after", before_diff, diff_layout(target)))
   end
   if not agents then
     local err
-    agents, err = split(center, "before", before_main, agents_layout(sid, "session", wid))
+    agents, err = split(center, "vertical", "before", before_main, agents_layout(sid, "session", wid, bid))
     if not agents then
       if not reuse_diff then close_diff(diff) end
       error("Could not open Agents (Session). " .. tostring(err), 0)
@@ -788,7 +802,7 @@ local function dev_layout(ctx)
   if right and not reuse_diff then close_diff(previous.diff) end
   local state = { session = sid, main = bid, agents = agents, diff = diff, target = target }
   dev_windows[wid] = state
-  local reused = left ~= nil and reuse_diff == true
+  local reused = top ~= nil and reuse_diff == true
   if not reused then
     -- Rex.app can autobalance a tab shortly after a pane opens or closes.
     -- Read back the two new borders after the client has processed the split.
@@ -796,10 +810,10 @@ local function dev_layout(ctx)
     local live_wid, live = find_block_window(sid, bid)
     check(live_wid == wid, "The working pane moved while creating Layout (Dev)")
     local _, outer, inner = dev_borders(sid, live.layers[1], state)
-    right, left = check(outer, "Diff pane no longer present"), check(inner, "Agents pane no longer present")
+    right, top = check(outer, "Diff pane no longer present"), check(inner, "Agents pane no longer present")
   end
   resize(right, before_diff, bid, diff)
-  resize(left, before_main, agents, bid)
+  resize(top, before_main, agents, bid)
   if window.focused_block_id ~= bid then
     check(rex.session.focus_block{ session_id = sid, block_id = bid })
   end
