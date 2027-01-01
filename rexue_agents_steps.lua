@@ -980,6 +980,7 @@ function M.parse_tui(agent, raw_text, now_sec)
           kind = is_auth_phrase(etitle:lower()) and "auth" or "error",
           title = etitle,
           detail = (detail_line ~= etitle) and detail_line or nil,
+          tool_id = tc.id,
           handoff = "inspect",
           ts = now_sec,
           source = "tui",
@@ -1019,6 +1020,7 @@ function M.parse_tui(agent, raw_text, now_sec)
           type = "error_block",
           kind = "error",
           title = body,
+          tool_id = tc.id,
           handoff = "inspect",
           ts = now_sec,
           source = "tui",
@@ -1027,24 +1029,42 @@ function M.parse_tui(agent, raw_text, now_sec)
       last_tool = tc
       i = i + 1
 
-    -- Claude tool call (⏺) & paired result (⎿)
+    -- Claude tool call (⏺) & paired result (⎿); non-tool prose routes to assistant_reply
     elseif agent == "claude" and t:sub(1, #"⏺") == "⏺" then
-      flush_para()
       local body = trim(t:sub(#"⏺" + 1))
       local tname, target = normalize_tool(body)
-      local tc = {
-        id = "tool:" .. tname .. ":" .. id_slug(target),
-        type = "tool_call",
-        name = tname,
-        target = target,
-        status = "ok",
-        result = nil,
-        count = 1,
-        ts = now_sec,
-        source = "tui",
-      }
-      blocks[#blocks + 1] = tc
-      last_tool = tc
+      if tname ~= "Tool" then
+        flush_para()
+        local tc = {
+          id = "tool:" .. tname .. ":" .. id_slug(target),
+          type = "tool_call",
+          name = tname,
+          target = target,
+          status = "ok",
+          result = nil,
+          count = 1,
+          ts = now_sec,
+          source = "tui",
+        }
+        blocks[#blocks + 1] = tc
+        last_tool = tc
+      elseif body ~= "" and is_error_text(body) then
+        flush_para()
+        last_tool = nil
+        blocks[#blocks + 1] = {
+          id = "err:" .. id_slug(body),
+          type = "error_block",
+          kind = is_auth_phrase(body:lower()) and "auth" or "error",
+          title = body,
+          handoff = "inspect",
+          ts = now_sec,
+          source = "tui",
+        }
+      elseif body ~= "" and is_plain_prose_candidate(body, raw) then
+        flush_para()
+        last_tool = nil
+        pending_para[#pending_para + 1] = body
+      end
       i = i + 1
     elseif agent == "claude" and t:sub(1, #"⎿") == "⎿" then
       local res = trim(t:sub(#"⎿" + 1))
@@ -1058,6 +1078,7 @@ function M.parse_tui(agent, raw_text, now_sec)
             type = "error_block",
             kind = is_auth_phrase(res:lower()) and "auth" or "error",
             title = res,
+            tool_id = last_tool.id,
             handoff = "inspect",
             ts = now_sec,
             source = "tui",
@@ -1068,24 +1089,42 @@ function M.parse_tui(agent, raw_text, now_sec)
       end
       i = i + 1
 
-    -- Codex tool call (•) & paired result (└)
+    -- Codex tool call (•) & paired result (└); non-tool prose routes to assistant_reply
     elseif agent == "codex" and t:sub(1, #"• ") == "• " then
-      flush_para()
       local body = trim(t:sub(#"• " + 1))
       local tname, target = normalize_tool(body)
-      local tc = {
-        id = "tool:" .. tname .. ":" .. id_slug(target),
-        type = "tool_call",
-        name = tname,
-        target = target,
-        status = "ok",
-        result = nil,
-        count = 1,
-        ts = now_sec,
-        source = "tui",
-      }
-      blocks[#blocks + 1] = tc
-      last_tool = tc
+      if tname ~= "Tool" then
+        flush_para()
+        local tc = {
+          id = "tool:" .. tname .. ":" .. id_slug(target),
+          type = "tool_call",
+          name = tname,
+          target = target,
+          status = "ok",
+          result = nil,
+          count = 1,
+          ts = now_sec,
+          source = "tui",
+        }
+        blocks[#blocks + 1] = tc
+        last_tool = tc
+      elseif body ~= "" and is_error_text(body) then
+        flush_para()
+        last_tool = nil
+        blocks[#blocks + 1] = {
+          id = "err:" .. id_slug(body),
+          type = "error_block",
+          kind = is_auth_phrase(body:lower()) and "auth" or "error",
+          title = body,
+          handoff = "inspect",
+          ts = now_sec,
+          source = "tui",
+        }
+      elseif body ~= "" and is_plain_prose_candidate(body, raw) then
+        flush_para()
+        last_tool = nil
+        pending_para[#pending_para + 1] = body
+      end
       i = i + 1
     elseif agent == "codex" and t:sub(1, #"└ ") == "└ " then
       local res = trim(t:sub(#"└ " + 1))
@@ -1099,6 +1138,7 @@ function M.parse_tui(agent, raw_text, now_sec)
             type = "error_block",
             kind = is_auth_phrase(res:lower()) and "auth" or "error",
             title = res,
+            tool_id = last_tool.id,
             handoff = "inspect",
             ts = now_sec,
             source = "tui",
@@ -1175,16 +1215,19 @@ function M.parse_tui(agent, raw_text, now_sec)
     -- Standalone error line (pairs with last_tool if immediate & emits error_block)
     elseif is_error_text(t) then
       flush_para()
+      local paired_tool_id = nil
       if last_tool and not last_tool.result then
         last_tool.result = t
         last_tool.detail = t
         last_tool.status = "fail"
+        paired_tool_id = last_tool.id
       end
       blocks[#blocks + 1] = {
         id = "err:" .. id_slug(t),
         type = "error_block",
         kind = is_auth_phrase(low) and "auth" or "error",
         title = t,
+        tool_id = paired_tool_id,
         handoff = "inspect",
         ts = now_sec,
         source = "tui",
@@ -1436,9 +1479,99 @@ local function block_content_sig(b)
   elseif b.type == "error_block" then
     return tostring(b.kind or "") .. "\31" .. tostring(b.detail or "")
   elseif b.type == "assistant_reply" then
-    return tostring(b.text or "")
+    return tostring(b.text or "") .. (b.streaming and "\311" or "\310")
   end
   return "1"
+end
+
+local function record_evicted_block(st, blk)
+  if not blk then return end
+  local ev = st.evicted_summary
+  if blk.type == "thinking_phase" then
+    ev.thinking = ev.thinking + 1
+  elseif blk.type == "tool_call" then
+    local n = blk.count or 1
+    ev.tools_total = ev.tools_total + n
+    if blk.status == "fail" then
+      ev.tools_fail = ev.tools_fail + n
+    elseif blk.status == "running" then
+      ev.tools_running = ev.tools_running + n
+    else
+      ev.tools_ok = ev.tools_ok + n
+    end
+  end
+  if blk.call_id and st.jsonl_cursor then
+    st.jsonl_cursor.pending_tools[blk.call_id] = nil
+  end
+end
+
+local function evict_stream_blocks(st)
+  local blocks = st.stream_blocks
+  local cap = st.cfg.block_cap or M.MAX_BLOCKS
+  while #blocks > cap do
+    local drop_i = nil
+    local limit = #blocks - 1
+    -- Priority 1: evict oldest thinking_phase or settled ok tool_call before replies/errors/prompts/fail/running.
+    for i = 1, limit do
+      local b = blocks[i]
+      if b.type == "thinking_phase" then
+        drop_i = i
+        break
+      elseif b.type == "tool_call" and b.status == "ok" and (not b.call_id or b.jsonl_settled) then
+        drop_i = i
+        break
+      end
+    end
+    -- Priority 2: any ok tool_call.
+    if not drop_i then
+      for i = 1, limit do
+        local b = blocks[i]
+        if b.type == "tool_call" and b.status == "ok" then
+          drop_i = i
+          break
+        end
+      end
+    end
+    local evicted = table.remove(blocks, drop_i or 1)
+    record_evicted_block(st, evicted)
+  end
+end
+
+local function record_thinking_phase(st, source, now_sec)
+  local blocks = st.stream_blocks
+  local n = #blocks
+  if n > 0 and blocks[n].type == "thinking_phase" then
+    if blocks[n].source ~= source and not blocks[n].paired then
+      blocks[n].paired = true
+    end
+    st.thinking_open = true
+    return false
+  end
+  -- In hybrid Claude mode, pair an incoming JSONL thinking block with an already-open
+  -- unpaired TUI thinking phase from the same burst instead of double-counting.
+  if source == "jsonl" and st.thinking_open then
+    for i = n, math.max(1, n - 4), -1 do
+      local b = blocks[i]
+      if b.type == "thinking_phase" and b.source == "tui" and not b.paired then
+        b.paired = true
+        return false
+      elseif b.type == "assistant_reply" or b.type == "error_block" or b.type == "prompt_card" then
+        break
+      end
+    end
+  end
+  st.thinking_seq = (st.thinking_seq or 0) + 1
+  blocks[#blocks + 1] = {
+    id = "think:" .. tostring(st.thinking_seq),
+    _key = "thk:" .. tostring(st.thinking_seq),
+    type = "thinking_phase",
+    source = source or "tui",
+    paired = false,
+    ts = now_sec,
+  }
+  evict_stream_blocks(st)
+  st.thinking_open = true
+  return true
 end
 
 local function update_stream_block_in_place(cur, blk, now_sec)
@@ -1469,11 +1602,16 @@ local function update_stream_block_in_place(cur, blk, now_sec)
     end
   elseif blk.type == "error_block" then
     if blk.detail and blk.detail ~= cur.detail then cur.detail = blk.detail; changed = true end
+    if blk.tool_id and not cur.tool_id then cur.tool_id = blk.tool_id; changed = true end
   elseif blk.type == "assistant_reply" then
     if blk.text and blk.text ~= cur.text then
       cur.text = blk.text
       cur.lines = blk.lines
       cur._key = block_dedup_key(blk)
+      cur.streaming = (blk.streaming == true)
+      changed = true
+    elseif cur.streaming ~= (blk.streaming == true) then
+      cur.streaming = (blk.streaming == true)
       changed = true
     end
   end
@@ -1487,6 +1625,33 @@ local function unpaired_counterpart(blocks, blk)
     local cur = blocks[i]
     if cur._key == key and cur.source ~= blk.source and not cur.paired then return cur, i end
   end
+end
+
+local function last_visible_stream_block(blocks)
+  for i = #blocks, 1, -1 do
+    if blocks[i].type ~= "thinking_phase" then
+      return blocks[i], i
+    end
+  end
+  return nil, nil
+end
+
+local function reply_merge_relation(k_cur, k_new)
+  if #k_cur >= 6 and #k_new > #k_cur and k_new:sub(1, #k_cur) == k_cur
+    and not digit_boundary_conflict(k_cur, k_new) then
+    return "grow"
+  end
+  if #k_new >= 6 and #k_cur > #k_new and k_cur:sub(1, #k_new) == k_new
+    and not digit_boundary_conflict(k_new, k_cur) then
+    return "shrink"
+  end
+  if #k_cur >= 10 and #k_new > #k_cur and k_new:sub(-#k_cur) == k_cur then
+    return "grow"
+  end
+  if #k_new >= 10 and #k_cur > #k_new and k_cur:sub(-#k_new) == k_new then
+    return "shrink"
+  end
+  return nil
 end
 
 local function append_stream_block(st, blk, now_sec, opts)
@@ -1515,8 +1680,16 @@ local function append_stream_block(st, blk, now_sec, opts)
     if cur then
       cur.paired = true
       if blk.call_id then
+        local old_id = cur.id
         cur.call_id = blk.call_id
         cur.id = blk.id
+        if old_id and old_id ~= blk.id then
+          for i = 1, n do
+            if blocks[i].type == "error_block" and blocks[i].tool_id == old_id then
+              blocks[i].tool_id = blk.id
+            end
+          end
+        end
         return true, cur
       end
       return update_stream_block_in_place(cur, blk, now_sec), cur
@@ -1531,38 +1704,33 @@ local function append_stream_block(st, blk, now_sec, opts)
   end
 
   -- Streaming prefix/suffix merge for growing assistant_reply across frames
+  -- (skip any trailing internal thinking_phase so a persistent bottom spinner never splits a streaming reply).
   if blk.type == "assistant_reply" and n > 0 then
-    local cur = blocks[n]
-    local k_new = step_key(blk.text or "")
-    if cur.type == "assistant_reply" then
-      local k_cur = step_key(cur.text or "")
-      if #k_cur >= 6 and #k_new > #k_cur and k_new:sub(1, #k_cur) == k_cur
-        and not digit_boundary_conflict(k_cur, k_new) then
+    local cur = last_visible_stream_block(blocks)
+    if cur and cur.type == "assistant_reply" then
+      local rel = reply_merge_relation(step_key(cur.text or ""), step_key(blk.text or ""))
+      if rel == "grow" then
         cur.text = blk.text
         cur.lines = blk.lines
         cur._key = bkey
+        cur.streaming = (blk.streaming == true)
         cur.ts = now_sec
-        return true, cur
-      end
-      if #k_new >= 6 and #k_cur > #k_new and k_cur:sub(1, #k_new) == k_new
-        and not digit_boundary_conflict(k_new, k_cur) then
-        return false, cur
-      end
-      if #k_cur >= 10 and #k_new > #k_cur and k_new:sub(-#k_cur) == k_cur then
-        cur.text = blk.text
-        cur.lines = blk.lines
-        cur._key = bkey
-        cur.ts = now_sec
-        return true, cur
-      end
-      if #k_new >= 10 and #k_cur > #k_new and k_cur:sub(-#k_new) == k_new then
-        return false, cur
+        return true, cur, true
+      elseif rel == "shrink" then
+        return false, cur, true
       end
     end
   end
 
   if blk.type == "assistant_reply" then
     st.totals.replies = st.totals.replies + 1
+  else
+    -- Any non-reply block settles any previously streaming reply.
+    for i = n, 1, -1 do
+      if blocks[i].type == "assistant_reply" and blocks[i].streaming then
+        blocks[i].streaming = false
+      end
+    end
   end
 
   local out_id = blk.id
@@ -1595,6 +1763,7 @@ local function append_stream_block(st, blk, now_sec, opts)
     question = blk.question,
     options = blk.options,
     title = blk.title,
+    tool_id = blk.tool_id,
     exit_code = blk.exit_code,
     handoff = blk.handoff,
     ts = blk.ts or now_sec,
@@ -1607,16 +1776,12 @@ local function append_stream_block(st, blk, now_sec, opts)
     end
   end
   table.insert(blocks, opts.before or (#blocks + 1), copy)
-  if #blocks > (st.cfg.block_cap or M.MAX_BLOCKS) then
-    local evicted = table.remove(blocks, 1)
-    if evicted.call_id and st.jsonl_cursor then
-      st.jsonl_cursor.pending_tools[evicted.call_id] = nil
-    end
-  end
+  evict_stream_blocks(st)
   return true, copy
 end
 
 local function compute_state_fp(st)
+  local ev = st.evicted_summary
   local parts = {
     tostring(st.l1_state or ""),
     tostring(st.l1_kind or ""),
@@ -1630,6 +1795,7 @@ local function compute_state_fp(st)
     tostring(st.progress_error or ""),
     tostring(st.subproc or ""),
     st.exited and ("exit:" .. tostring(st.exit_code or "")) or "",
+    ev and string.format("ev:%d:%d:%d:%d:%d", ev.thinking, ev.tools_total, ev.tools_ok, ev.tools_fail, ev.tools_running) or "",
   }
   for i = 1, #st.milestones do
     local m = st.milestones[i]
@@ -1652,6 +1818,9 @@ local function reset_turn_data(st)
   st.milestones = {}
   st.stream_blocks = {}
   st.totals = { reads = 0, edits = 0, commands = 0, results = 0, errors = 0, replies = 0 }
+  st.thinking_open = false
+  st.thinking_seq = 0
+  st.evicted_summary = { thinking = 0, tools_total = 0, tools_ok = 0, tools_fail = 0, tools_running = 0 }
   st.current_action = ""
   st.current_phase = "unknown"
   st.current_source = nil
@@ -1967,8 +2136,20 @@ local function flush_pending(st, now_sec)
     st.pending_summary = nil
     flushed = true
   end
-  if st.pending_reply and (now_sec - st.pending_reply.ts) >= dwell then
+  if st.pending_reply and ((now_sec - st.pending_reply.ts) >= dwell
+    or (st.pending_reply.first_ts and (now_sec - st.pending_reply.first_ts) >= dwell)) then
+    if (now_sec - st.pending_reply.ts) < dwell then
+      st.pending_reply.block.streaming = true
+    else
+      st.pending_reply.block.streaming = false
+    end
     if flush_pending_reply_now(st) then flushed = true end
+  elseif not st.pending_reply and #st.stream_blocks > 0 then
+    local last_b = last_visible_stream_block(st.stream_blocks)
+    if last_b and last_b.type == "assistant_reply" and last_b.streaming and last_b.ts and (now_sec - last_b.ts) >= dwell then
+      last_b.streaming = false
+      flushed = true
+    end
   end
   return flushed
 end
@@ -1982,6 +2163,9 @@ function M.new_state(cfg_overrides)
     milestones = {},
     stream_blocks = {},
     totals = { reads = 0, edits = 0, commands = 0, results = 0, errors = 0, replies = 0 },
+    thinking_open = false,
+    thinking_seq = 0,
+    evicted_summary = { thinking = 0, tools_total = 0, tools_ok = 0, tools_fail = 0, tools_running = 0 },
     current_action = "",
     current_phase = "unknown",
     current_source = nil,
@@ -2114,6 +2298,10 @@ function M.ingest_l1(st, rec, now_sec)
     st.latest_prompt_text = nil; st.latest_prompt_card = nil
     st.notify_attention = nil
     st.progress = nil; st.progress_error = nil
+    st.thinking_open = false
+    st.spinner_alive = false
+  elseif state == "blocked" or state == "error" then
+    st.thinking_open = false
   end
 
   st.l1_state = state
@@ -2451,7 +2639,9 @@ function M.ingest_local_stream(st, item, now_sec, opts)
         for i = 1, #content do
           local blk = content[i]
           if type(blk) == "table" then
-            if blk.type == "tool_use" and type(blk.id) == "string" and blk.id ~= "" then
+            if blk.type == "thinking" or blk.type == "redacted_thinking" then
+              if record_thinking_phase(st, "jsonl", now_sec) then changed = true end
+            elseif blk.type == "tool_use" and type(blk.id) == "string" and blk.id ~= "" then
               if flush_pending_reply_now(st) then changed = true end
               local raw_name = tostring(blk.name or "Tool")
               local tname = normalize_tool(raw_name .. "(x)")
@@ -2488,7 +2678,10 @@ function M.ingest_local_stream(st, item, now_sec, opts)
                   source = "jsonl",
                 }
                 local c = append_stream_block(st, rb, now_sec)
-                if c then changed = true end
+                if c then
+                  st.thinking_open = false
+                  changed = true
+                end
               end
             end
           end
@@ -2505,15 +2698,19 @@ function M.ingest_local_stream(st, item, now_sec, opts)
               tc.status = is_err and "fail" or "ok"
               if res and (res ~= tc.result or not tc.detail) then tc.result = res; tc.detail = res end
               cur.pending_tools[blk.tool_use_id] = nil
+              st.thinking_open = false
               changed = true
             end
-            if tc and is_err and res then
+            if tc and is_err then
               if flush_pending_reply_now(st) then changed = true end
+              local etitle = (res and res ~= "") and res
+                or (tc.name .. " failed" .. ((tc.target and tc.target ~= "") and (": " .. tc.target) or ""))
               local eb = {
-                id = "err:" .. id_slug(res),
+                id = "err:" .. id_slug(etitle),
                 type = "error_block",
-                kind = is_auth_phrase(res:lower()) and "auth" or "error",
-                title = res,
+                kind = is_auth_phrase(etitle:lower()) and "auth" or "error",
+                title = etitle,
+                tool_id = tc.id,
                 handoff = "inspect",
                 ts = now_sec,
                 source = "jsonl",
@@ -2558,8 +2755,8 @@ function M.ingest_frame(st, agent, raw_text, now_sec)
   st.last_sample_at = now_sec
   if not st.stream_source then st.stream_source = "tui" end
 
-  local flushed = flush_pending(st, now_sec)
   if raw_text == st.last_raw then
+    local flushed = flush_pending(st, now_sec)
     if flushed then st.fp = compute_state_fp(st) end
     return flushed
   end
@@ -2581,7 +2778,9 @@ function M.ingest_frame(st, agent, raw_text, now_sec)
       end
     end
   end
-  st.spinner_alive = has_spinner
+  if #cleaned > 0 then
+    st.spinner_alive = has_spinner
+  end
 
   local non_spinner_sig = table.concat(non_spinner_lines, "\n")
   local content_changed = (non_spinner_sig ~= "" and non_spinner_sig ~= st.last_non_spinner_raw)
@@ -2614,10 +2813,15 @@ function M.ingest_frame(st, agent, raw_text, now_sec)
       local saw_prompt = nil
       local prev_pos = 0
       local prev_indices = {}
+      local last_tool_raw_id, last_tool_actual_id = nil, nil
 
       for bi = 1, #parsed_blocks do
         local b = parsed_blocks[bi]
         if b.type ~= "thinking" then
+          local raw_bid = b.id
+          if b.type == "error_block" and b.tool_id and b.tool_id == last_tool_raw_id and last_tool_actual_id then
+            b.tool_id = last_tool_actual_id
+          end
           local bk = block_dedup_key(b)
           local sig = block_content_sig(b)
           local idx = (seen_bk[bk] or 0) + 1
@@ -2647,15 +2851,27 @@ function M.ingest_frame(st, agent, raw_text, now_sec)
             if st.pending_reply and st.pending_reply.slot == prev_slot then st.pending_reply.slot = slot_entry end
             if prev_slot.sig ~= sig then
               if prev_slot.block ~= nil then
+                local was_running = (prev_slot.block.type == "tool_call" and prev_slot.block.status == "running")
+                local had_result = (prev_slot.block.type == "tool_call" and prev_slot.block.result ~= nil)
                 if update_stream_block_in_place(prev_slot.block, b, now_sec) then
+                  if prev_slot.block.type == "tool_call"
+                    and ((was_running and prev_slot.block.status ~= "running")
+                      or (not had_result and prev_slot.block.result ~= nil)
+                      or prev_slot.block.status == "fail") then
+                    st.thinking_open = false
+                  end
                   block_changed = true
                   mark_activity(st, now_sec)
                 end
               else
                 if flush_pending_reply_now(st, b) then block_changed = true end
-                local c, blk = append_stream_block(st, b, now_sec, { is_new_invocation = true })
+                local c, blk, merged = append_stream_block(st, b, now_sec, { is_new_invocation = true })
                 slot_entry.block = blk
                 if c then
+                  if not merged and (b.type == "assistant_reply" or b.type == "error_block" or b.type == "prompt_card"
+                    or (b.type == "tool_call" and (b.result ~= nil or b.status == "fail"))) then
+                    st.thinking_open = false
+                  end
                   block_changed = true
                   mark_activity(st, now_sec)
                 end
@@ -2666,25 +2882,52 @@ function M.ingest_frame(st, agent, raw_text, now_sec)
             if b.type == "assistant_reply" and (st.cfg.dwell_sec or 0) > 0 then
               local pr = st.pending_reply
               local nk = step_key(b.text or "")
-              if pr and #pr.key >= 4 and (nk:sub(1, #pr.key) == pr.key or nk:sub(-#pr.key) == pr.key) then
+              local dwell = st.cfg.dwell_sec or 0
+              if pr and #pr.key >= 4 and (nk:sub(1, #pr.key) == pr.key or nk:sub(-#pr.key) == pr.key)
+                and not digit_boundary_conflict(pr.key, nk) then
                 pr.block = b; pr.key = nk; pr.ts = now_sec; pr.slot = slot_entry
-              elseif pr and #nk >= 4 and (pr.key:sub(1, #nk) == nk or pr.key:sub(-#nk) == nk) then
+                if pr.first_ts and (now_sec - pr.first_ts) >= dwell then
+                  pr.block.streaming = true
+                  if flush_pending_reply_now(st) then block_changed = true end
+                end
+              elseif pr and #nk >= 4 and (pr.key:sub(1, #nk) == nk or pr.key:sub(-#nk) == nk)
+                and not digit_boundary_conflict(nk, pr.key) then
                 -- Ignore reverse truncation
                 pr.slot = slot_entry
               else
-                if flush_pending_reply_now(st) then block_changed = true end
-                st.pending_reply = { block = b, key = nk, ts = now_sec, slot = slot_entry }
+                local tail_vis = (not pr) and last_visible_stream_block(st.stream_blocks) or nil
+                local tail_rel = (tail_vis and tail_vis.type == "assistant_reply")
+                  and reply_merge_relation(step_key(tail_vis.text or ""), nk) or nil
+                if tail_rel == "shrink" then
+                  slot_entry.block = tail_vis
+                else
+                  if flush_pending_reply_now(st) then block_changed = true end
+                  st.pending_reply = { block = b, key = nk, ts = now_sec, first_ts = now_sec, slot = slot_entry }
+                  -- Only close thinking on a genuinely new reply (not a continuation of an already-flushed streaming reply).
+                  if tail_rel ~= "grow" then
+                    st.thinking_open = false
+                  end
+                end
               end
             else
               -- Flush any pending reply BEFORE appending a later independent block!
               if flush_pending_reply_now(st, b) then block_changed = true end
-              local c, blk = append_stream_block(st, b, now_sec, { is_new_invocation = true })
+              local c, blk, merged = append_stream_block(st, b, now_sec, { is_new_invocation = true })
               slot_entry.block = blk
               if c then
+                if not merged and (b.type == "assistant_reply" or b.type == "error_block" or b.type == "prompt_card"
+                  or (b.type == "tool_call" and (b.result ~= nil or b.status == "fail"))) then
+                  st.thinking_open = false
+                end
                 block_changed = true
                 mark_activity(st, now_sec)
               end
             end
+          end
+
+          if b.type == "tool_call" then
+            last_tool_raw_id = raw_bid
+            last_tool_actual_id = (slot_entry.block and slot_entry.block.id) or raw_bid
           end
 
           local slist = cur_slots[bk]
@@ -2698,6 +2941,16 @@ function M.ingest_frame(st, agent, raw_text, now_sec)
       st.prev_tui_slots = cur_slots
     end
   end
+
+  -- Track monotonic thinking phases outside content_changed so spinner-only frames still register,
+  -- while 0.5s ticks, transient blank frames, and persistent bottom-spinner read batches never inflate.
+  if #cleaned > 0 and has_spinner and not st.thinking_open then
+    if record_thinking_phase(st, "tui", now_sec) then
+      block_changed = true
+    end
+  end
+
+  local flushed = flush_pending(st, now_sec)
 
   local l3 = M.classify_l3_viewport(raw_text)
   local l3_norm_msg = (l3.state == "working" and is_pure_spinner_line(l3.msg)) and "" or (l3.msg or "")
@@ -2918,7 +3171,13 @@ function M.build_digest(st, item, now_sec)
         st.pending_summary = nil
       end
       if st.pending_reply then
+        st.pending_reply.block.streaming = false
         flush_pending_reply_now(st)
+      end
+      for i = 1, #st.stream_blocks do
+        if st.stream_blocks[i].type == "assistant_reply" and st.stream_blocks[i].streaming then
+          st.stream_blocks[i].streaming = false
+        end
       end
     end
   end
@@ -3170,71 +3429,129 @@ function M.build_digest(st, item, now_sec)
   end
 
   -- Build chronological Typed Stream Blocks (filtered for L1 authority, plus live thinking without per-sec timer!)
+  -- Simultaneously aggregate exact turn-level summary counts BEFORE merge_consec_reads folds display copies.
   local blocks = {}
   local raw_blocks = (st and st.stream_blocks) or {}
   local last_running_tc_idx = nil
+  local turn_settled = (state == "done" or state == "idle")
+  local ev = (st and st.evicted_summary) or nil
+  local sum_thinking = (ev and ev.thinking) or 0
+  local sum_tools_ok = (ev and ev.tools_ok) or 0
+  local sum_tools_fail = (ev and ev.tools_fail) or 0
+  local sum_tools_running = (ev and ev.tools_running) or 0
+  if turn_settled and sum_tools_running > 0 then
+    sum_tools_ok = sum_tools_ok + sum_tools_running
+    sum_tools_running = 0
+  end
+  local active_tool_label = nil
+  local sum_replies, sum_errors, sum_prompts = 0, 0, 0
+
   for i = 1, #raw_blocks do
     local b = raw_blocks[i]
-    -- Under L1 idle/done authority, never surface stale TUI prompt_cards.
-    local suppress_stale = (source == "L1" and (state == "idle" or state == "done") and b.type == "prompt_card")
-    if not suppress_stale then
-      local copy_items
-      if b.items then
-        copy_items = {}
-        for j = 1, #b.items do copy_items[j] = b.items[j] end
-      end
-      local copy_lines
-      if b.lines then
-        copy_lines = {}
-        for j = 1, #b.lines do copy_lines[j] = b.lines[j] end
-      end
-      local copy_opts
-      if b.options then
-        copy_opts = {}
-        for j = 1, #b.options do copy_opts[j] = b.options[j] end
-      end
-      local out_b = {
-        id = b.id,
-        type = b.type,
-        name = b.name,
-        target = b.target,
-        status = b.status,
-        result = b.result,
-        detail = b.detail,
-        count = b.count,
-        items = copy_items,
-        text = b.text,
-        lines = copy_lines,
-        streaming = b.streaming,
-        kind = b.kind,
-        question = b.question,
-        options = copy_opts,
-        title = b.title,
-        exit_code = b.exit_code,
-        handoff = b.handoff,
-        ts = b.ts,
-        source = b.source,
-      }
-      -- Fold only display copies. Every invocation retains its own identity
-      -- and result slot so a late failure can split an exploration group.
-      local prev = blocks[#blocks]
-      if st.cfg.merge_consec_reads and b.type == "tool_call" and is_exploration_tool(b.name)
-        and b.status == "ok" and prev and prev.name == b.name and prev.status == "ok"
-        and prev.items and copy_items then
-        prev.items[#prev.items + 1] = copy_items[1]
-        prev.count = #prev.items
-        prev.target = format_exploration_target(prev.items)
-        prev.result = tostring(prev.count) .. (b.name == "Search" and " queries" or " files")
-        prev.detail = table.concat(prev.items, ", ")
-        prev.ts = b.ts
-      else
-        blocks[#blocks + 1] = out_b
-        if out_b.type == "tool_call" and out_b.status == "running" then
-          last_running_tc_idx = #blocks
+    if b.type == "thinking_phase" then
+      sum_thinking = sum_thinking + 1
+    else
+      -- Under L1 idle/done authority, never surface stale TUI prompt_cards.
+      local suppress_stale = (source == "L1" and (state == "idle" or state == "done") and b.type == "prompt_card")
+      if not suppress_stale then
+        if b.type == "tool_call" then
+          local n = b.count or 1
+          if b.status == "fail" then
+            sum_tools_fail = sum_tools_fail + n
+          elseif b.status == "running" and not turn_settled then
+            sum_tools_running = sum_tools_running + n
+            active_tool_label = (b.target and b.target ~= "") and ((b.name or "Tool") .. " " .. b.target) or (b.name or "Tool")
+          else
+            sum_tools_ok = sum_tools_ok + n
+          end
+        elseif b.type == "assistant_reply" then
+          sum_replies = sum_replies + 1
+        elseif b.type == "error_block" then
+          sum_errors = sum_errors + 1
+        elseif b.type == "prompt_card" then
+          sum_prompts = sum_prompts + 1
+        end
+
+        local copy_items
+        if b.items then
+          copy_items = {}
+          for j = 1, #b.items do copy_items[j] = b.items[j] end
+        end
+        local copy_lines
+        if b.lines then
+          copy_lines = {}
+          for j = 1, #b.lines do copy_lines[j] = b.lines[j] end
+        end
+        local copy_opts
+        if b.options then
+          copy_opts = {}
+          for j = 1, #b.options do copy_opts[j] = b.options[j] end
+        end
+        local out_b = {
+          id = b.id,
+          type = b.type,
+          name = b.name,
+          target = b.target,
+          status = b.status,
+          result = b.result,
+          detail = b.detail,
+          count = b.count,
+          items = copy_items,
+          text = b.text,
+          lines = copy_lines,
+          streaming = b.streaming,
+          kind = b.kind,
+          question = b.question,
+          options = copy_opts,
+          title = b.title,
+          tool_id = b.tool_id,
+          exit_code = b.exit_code,
+          handoff = b.handoff,
+          ts = b.ts,
+          source = b.source,
+        }
+        -- Fold only display copies. Every invocation retains its own identity
+        -- and result slot so a late failure can split an exploration group.
+        local prev = blocks[#blocks]
+        if st and st.cfg.merge_consec_reads and b.type == "tool_call" and is_exploration_tool(b.name)
+          and b.status == "ok" and prev and prev.name == b.name and prev.status == "ok"
+          and prev.items and copy_items then
+          prev.items[#prev.items + 1] = copy_items[1]
+          prev.count = #prev.items
+          prev.target = format_exploration_target(prev.items)
+          prev.result = tostring(prev.count) .. (b.name == "Search" and " queries" or " files")
+          prev.detail = table.concat(prev.items, ", ")
+          prev.ts = b.ts
+        else
+          blocks[#blocks + 1] = out_b
+          if out_b.type == "tool_call" and out_b.status == "running" then
+            last_running_tc_idx = #blocks
+          end
         end
       end
     end
   end
+  local sum_tools_total = sum_tools_ok + sum_tools_fail + sum_tools_running
+  local sum_thinking_active = (state == "working" and spinner_alive and not is_stalled)
+  if sum_thinking_active and sum_thinking < 1 then
+    sum_thinking = 1
+  end
+  local summary = {
+    thinking = {
+      count = sum_thinking,
+      active = sum_thinking_active,
+    },
+    tools = {
+      total = sum_tools_total,
+      ok = sum_tools_ok,
+      fail = sum_tools_fail,
+      running = sum_tools_running,
+      active_label = active_tool_label,
+    },
+    replies = sum_replies,
+    errors = sum_errors,
+    prompts = sum_prompts,
+  }
   -- Attach structured progress to the active running tool_call if present.
   if progress_copy and last_running_tc_idx then
     blocks[last_running_tc_idx].progress = progress_copy
@@ -3304,6 +3621,11 @@ function M.build_digest(st, item, now_sec)
     item.unread and "1" or "0",
     stream_source,
     st and st.bound_session_id or "",
+    string.format("sum:%d:%d:%d:%d:%d:%d:%s:%d:%d:%d",
+      summary.thinking.count, summary.thinking.active and 1 or 0,
+      summary.tools.total, summary.tools.ok, summary.tools.fail, summary.tools.running,
+      tostring(summary.tools.active_label or ""),
+      summary.replies, summary.errors, summary.prompts),
   }
   for i = 1, #blocks do
     local b = blocks[i]
@@ -3334,6 +3656,7 @@ function M.build_digest(st, item, now_sec)
       since = (st and st.current_since) or state_since,
     },
     blocks = blocks,
+    summary = summary,
     milestones = milestones,
     totals = {
       reads = totals.reads or 0,

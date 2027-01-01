@@ -788,6 +788,10 @@ local function probe_process(sid, bid, now_m, force)
   return info
 end
 
+local function is_live_allowed(inst)
+  return inst ~= nil and inst.dev_owner ~= nil
+end
+
 local function get_or_init_instance(b)
   local inst = instances[b.id]
   if inst then
@@ -798,6 +802,7 @@ local function get_or_init_instance(b)
   local sid = (opts and opts.session_id) or nil
   local scope = normalize_scope(opts and opts.scope)
   local wid = (opts and type(opts.window_id) == "string" and opts.window_id ~= "") and opts.window_id or nil
+  local dev_owner = scope == "session" and opts and opts.dev_owner or nil
   inst = {
     block = b,
     block_id = b.id,
@@ -809,7 +814,7 @@ local function get_or_init_instance(b)
     session_label = "",
     image_target = opts and opts.image_target,
     dev_main = scope == "session" and opts and opts.dev_main or nil,
-    dev_owner = scope == "session" and opts and opts.dev_owner or nil,
+    dev_owner = dev_owner,
     width = 80,
     height = 24,
     mode = "wide",
@@ -836,7 +841,7 @@ local function get_or_init_instance(b)
     live_steps = {},
     live_order = {},
     last_live_fp = "",
-    message_mode = "live",
+    message_mode = dev_owner and "live" or "steps",
     interact = false,
     interact_target = nil,
     swallow_mouse_gesture = nil,
@@ -1024,7 +1029,7 @@ end
 -- O(1) selected-pane active-viewport VT sampling; never resizes target or polls background panes.
 local find_block_in_view, schedule_refresh, activate_dev, refresh_dev_view
 local function sample_selected_vt(inst, trigger_redraw)
-  if inst.closed or (inst.dev_owner and not inst.interact) then return false end
+  if inst.closed or not is_live_allowed(inst) or not inst.interact then return false end
   local bid = inst.selected_id
   local item = find_item_by_id(inst, bid)
   if not item or item.exited or not item.session_id or item.session_id == "" then
@@ -1187,19 +1192,19 @@ local function sample_selected_live(inst, trigger_redraw)
 end
 
 local function sample_selected_active(inst, trigger_redraw)
-  if inst.message_mode == "live" then
+  if is_live_allowed(inst) and inst.message_mode == "live" then
     return sample_selected_vt(inst, trigger_redraw)
   end
   return sample_selected_live(inst, trigger_redraw)
 end
 
 local function schedule_vt_followup(inst)
-  if inst.closed or inst.message_mode ~= "live" then return end
+  if inst.closed or not is_live_allowed(inst) or inst.message_mode ~= "live" then return end
   inst.vt_next_poll = 0
   if inst.vt_followup_timer then return end
   inst.vt_followup_timer = inst.block:after(VT.FOLLOWUP_SEC, function()
     inst.vt_followup_timer = nil
-    if inst.closed or inst.message_mode ~= "live" then return end
+    if inst.closed or not is_live_allowed(inst) or inst.message_mode ~= "live" then return end
     sample_selected_vt(inst, true)
   end)
 end
@@ -1216,7 +1221,7 @@ local function sync_live_timer(inst)
     end
     return
   end
-  local want_mode = inst.message_mode == "live" and "live" or "steps"
+  local want_mode = (is_live_allowed(inst) and inst.message_mode == "live") and "live" or "steps"
   if inst.live_timer and inst.live_timer_mode == want_mode then return end
   if inst.live_timer then
     cancel_timer(inst.live_timer)
@@ -1225,7 +1230,7 @@ local function sync_live_timer(inst)
   inst.live_timer_mode = want_mode
   if want_mode == "live" then
     inst.live_timer = inst.block:every(VT.TICK_SEC, function()
-      if inst.closed or inst.message_mode ~= "live" then
+      if inst.closed or not is_live_allowed(inst) or inst.message_mode ~= "live" then
         cancel_timer(inst.live_timer)
         inst.live_timer = nil
         inst.live_timer_mode = nil
@@ -1247,7 +1252,7 @@ local function sync_live_timer(inst)
     end)
   else
     inst.live_timer = inst.block:every(LIVE_SAMPLE_SEC, function()
-      if inst.closed or inst.message_mode ~= "steps" then
+      if inst.closed or is_live_allowed(inst) or inst.message_mode ~= "steps" then
         cancel_timer(inst.live_timer)
         inst.live_timer = nil
         inst.live_timer_mode = nil
@@ -1819,13 +1824,9 @@ local function refresh_instance(inst, force_probe)
   end
   if not inst.dev_main and sel_item and not sel_item.exited then
     local sample = selected_changed or force_probe
-    if inst.message_mode == "live" then
-      sample = sample or not inst.vt_cache[inst.selected_id]
-    else
-      local st = get_live_state(inst, inst.selected_id, true)
-      if selected_changed then steps_mod.on_select(st, now_sec) end
-      sample = sample or st.last_raw == nil
-    end
+    local st = get_live_state(inst, inst.selected_id, true)
+    if selected_changed then steps_mod.on_select(st, now_sec) end
+    sample = sample or st.last_raw == nil
     if sample then sample_selected_active(inst, false) end
   end
   sync_live_timer(inst)
@@ -1834,10 +1835,8 @@ local function refresh_instance(inst, force_probe)
 
   -- Lightweight fingerprint covering all display-affecting fields to skip redundant redraws on idle ticks.
   local sel_st_now = inst.selected_id and inst.live_steps[inst.selected_id] or nil
-  local sel_live_fp = inst.message_mode == "steps" and sel_item
-    and steps_mod.fingerprint(sel_st_now, sel_item, now_sec) or ""
-  local sel_vt_key = (inst.message_mode == "live" and inst.selected_id and inst.vt_cache[inst.selected_id])
-    and inst.vt_cache[inst.selected_id].key or ""
+  local sel_live_fp = sel_item and steps_mod.fingerprint(sel_st_now, sel_item, now_sec) or ""
+  local sel_vt_key = ""
   inst.last_live_fp = sel_live_fp
   local parts = {
     inst.scope,
@@ -2294,7 +2293,8 @@ local function item_location(inst, it)
 end
 
 local function render_compact_row(r, w, it, loc, sprite_state, anim_frame, is_sel, now_sec)
-  local col = r:print(1, 1, state_mark(sprite_state, anim_frame, it.unread, is_sel))
+  local col = r:print(1, 1, is_sel and P.sel_row_bold("▸") or P.plain(" "))
+  col = r:print(col, 1, state_mark(sprite_state, anim_frame, it.unread, is_sel))
   local age = format_age(now_sec, it.updated_at_sec)
   local age_w = rex.text.width(age)
   -- Always preserve at least 1 column gap before age.
@@ -2642,9 +2642,9 @@ end
 
 local function render_card(inst, ui, x, y, width, it, selected, now)
   if selected then
-    for row = 0, CARD_ROWS - 1 do
-      ui:print(x, y + row, P.accent("┃"))
-    end
+    ui:print(x, y, P.accent("┏"))
+    ui:print(x, y + 1, P.accent("┃"))
+    ui:print(x, y + 2, P.accent("┗"))
   end
   local state = it.exited and "error" or it.state
   draw_bee(inst, ui, x + 2, y, it, state)
@@ -2655,7 +2655,13 @@ local function render_card(inst, ui, x, y, width, it, selected, now)
   local tab = item_location(inst, it)
   local rest = room - rex.text.width(name)
   local tail = (tab ~= "" and rest >= 4) and " · " .. trunc(tab, rest - 3) or ""
-  ui:print(text_x, y, agent_style(it.agent, selected and "underline" or "normal")(name), meta_st(tail))
+  if selected then
+    local used_w = rex.text.width(name) + rex.text.width(tail)
+    local pad = (room > used_w) and string.rep(" ", room - used_w) or ""
+    ui:print(text_x, y, P.sel_row_bold(name), P.sel_row(tail .. pad))
+  else
+    ui:print(text_x, y, agent_style(it.agent, "normal")(name), meta_st(tail))
+  end
 
   local badge = trunc(it.exited and "exited" or state, room - 2)
   local st_style = (selected and P.state_sel[state] or P.state[state])
@@ -2727,16 +2733,23 @@ local function render_activity(inst, ui, y, rows, sel_idx)
     local i = first + offset
     local it, line = inst.items[i], y + 2 + offset
     local selected = i == sel_idx
+    if selected then
+      ui:row(line):fill(P.sel_row)
+    end
+    local s_num = selected and P.sel_row_bold or P.dim
+    local s_dim = selected and P.sel_row or P.dim
+    local s_agent = selected and P.sel_row_bold or agent_style(it.agent, "normal")
+    local s_msg = selected and P.sel_row_bold or P.dim
     local num = string.format("%s #%" .. digits .. "d  ", selected and "›" or " ", i)
-    local x = ui:print(1, line, (selected and P.accent or P.dim)(num))
+    local x = ui:print(1, line, s_num(num))
     if w >= 36 then
       local time = it.updated_at_sec and os.date("%H:%M", it.updated_at_sec) or "--:--"
-      x = ui:print(x, line, P.dim(time .. "  "))
+      x = ui:print(x, line, s_dim(time .. "  "))
     end
     local name = trunc(it.agent, 8)
-    x = ui:print(x, line, agent_style(it.agent, "normal")(name))
+    x = ui:print(x, line, s_agent(name))
     x = x + 10 - rex.text.width(name)
-    if x <= w then ui:print(x, line, (selected and P.strong or P.dim)(trunc(activity_text(inst, it), w - x + 1))) end
+    if x <= w then ui:print(x, line, s_msg(trunc(activity_text(inst, it), w - x + 1))) end
     inst.hit_rows[#inst.hit_rows + 1] = { x1 = 1, x2 = w, y1 = line, y2 = line, block_id = it.block_id }
   end
   return y + rows + 2
@@ -2755,61 +2768,67 @@ local function cap_word(s)
   return s:sub(1, 1):upper() .. s:sub(2)
 end
 
-local function render_live_message(inst, ui, y, index)
-  local it, w = inst.items[index], ui.width
-  if inst.interact then
-    ui:print(1, y, P.accent(string.rep("━", w)))
-  else
-    divider(ui, y)
-  end
-  local loc = item_location(inst, it)
-  local heading = inst.interact and "Message [INTERACT]" or "Message"
-  local vt_entry = inst.vt_cache[it.block_id]
-  local pan_tag = (vt_entry and not inst.vt_follow) and " · pan" or ""
-  local source = " · live" .. pan_tag .. " · " .. (it.source or "?")
-  local caption = " · #" .. index .. " " .. it.agent .. (loc ~= "" and " · " .. loc or "")
-  local cap_room = math.max(0, w - rex.text.width(heading) - rex.text.width(source))
-  if inst.interact then
-    ui:print(1, y + 1, P.accent("Message "), P.badge_interact("[INTERACT]"), P.dim(fit(caption, cap_room) .. source))
-  else
-    ui:print(1, y + 1, P.strong("Message"), P.dim(fit(caption, cap_room) .. source))
-  end
-  local line = y + 2
-  local function write_meta(text, style)
-    if line > ui.height then return end
-    ui:print(3, line, style(steps_mod.shorten_path_in_text(text, math.max(1, w - 2), HOME)))
-    line = line + 1
-  end
-  if inst.detail_open then
-    local status = it.exited and "exit " .. tostring(it.exit_code or "?") or it.state
-    write_meta(status .. (it.kind and " · " .. it.kind or "") .. " · pid " .. tostring(it.pid or "-"), P.dim)
-    local id_line = (inst.scope == "all") and (it.block_id .. " · " .. (it.session_id or "-")) or it.block_id
-    write_meta(id_line, P.dim)
-    write_meta(it.cwd ~= "" and it.cwd or "-", P.dim)
-  elseif it.cwd ~= "" and line < ui.height then
-    local dir_text = "Directory · " .. display_directory(it.cwd)
-    ui:print(3, line, P.dim(trunc(dir_text, math.max(1, w - 2))))
-    line = line + 1
-  end
-  local avail_rows = ui.height - line + 1
-  if avail_rows <= 0 then
-    inst.msg_rect = nil
-    return
-  end
-
-  inst.msg_rect = { x1 = 1, y1 = line, w = w, h = avail_rows }
-  if vt_entry and vt_entry.frame and vt_entry.frame.has_visible_text then
-    vt_mod.render(ui, vt_entry.frame, inst.msg_rect, vt_entry.sx, vt_entry.sy, { show_cursor = true })
-  else
-    local clean_msg = steps_mod.strip_controls(it.msg)
-    if clean_msg ~= "" then
-      write_meta(clean_msg, P.dim)
-    else
-      local status = it.kind or it.state
-      local time = it.updated_at_sec and os.date("%H:%M:%S", it.updated_at_sec)
-      write_meta(status .. (time and " · updated " .. time or ""), P.dim)
+local function msg_fallback_summary(blocks, cur, fresh, att)
+  local th_count, ok, fail, run = 0, 0, 0, 0
+  local active_label
+  local is_stalled = (fresh.status == "stalled" or att.level == "warn")
+  local th_active = (cur.state == "working" and fresh.spinner_alive == true and not is_stalled)
+  for _, b in ipairs(blocks or {}) do
+    if b.type == "tool_call" then
+      local c = math.max(1, tonumber(b.count) or 1)
+      if b.status == "fail" then
+        fail = fail + c
+      elseif b.status == "running" then
+        run = run + c
+        active_label = (b.name or "Tool") .. ((b.target and b.target ~= "") and (" " .. b.target) or "")
+      else
+        ok = ok + c
+      end
+    elseif b.type == "thinking" then
+      th_count = th_count + 1
     end
   end
+  if th_active and th_count == 0 then th_count = 1 end
+  return {
+    thinking = { count = th_count, active = th_active },
+    tools = { total = ok + fail + run, ok = ok, fail = fail, running = run, active_label = active_label },
+  }
+end
+
+local function msg_summary_runs(th, tl, w)
+  local runs = {}
+  local wide = (w >= 60)
+  local th_n = math.max(tonumber(th and th.count) or 0, (th and th.active) and 1 or 0)
+  local tl_total = tonumber(tl and tl.total) or 0
+  if th_n > 0 then
+    local th_st = (th and th.active) and MSG_P.working or MSG_P.dim
+    runs[#runs + 1] = { "◌ " .. tostring(th_n) .. (wide and " thinking" or ""), th_st }
+  end
+  if tl_total > 0 then
+    if #runs > 0 then runs[#runs + 1] = { " · ", MSG_P.dim } end
+    local noun = wide and (tl_total == 1 and " tool" or " tools") or ""
+    runs[#runs + 1] = { "⚙ " .. tostring(tl_total) .. noun, MSG_P.plain }
+    local ok = tonumber(tl.ok) or 0
+    local fail = tonumber(tl.fail) or 0
+    local run = tonumber(tl.running) or 0
+    local parts = {}
+    if ok > 0 then parts[#parts + 1] = { tostring(ok) .. "✓", MSG_P.done_dim } end
+    if fail > 0 then parts[#parts + 1] = { tostring(fail) .. "✕", MSG_P.err } end
+    if run > 0 then parts[#parts + 1] = { tostring(run) .. "●", MSG_P.working } end
+    if #parts > 0 then
+      runs[#runs + 1] = { " (", MSG_P.dim }
+      for i = 1, #parts do
+        if i > 1 then runs[#runs + 1] = { " ", MSG_P.dim } end
+        runs[#runs + 1] = parts[i]
+      end
+      runs[#runs + 1] = { ")", MSG_P.dim }
+    end
+    if run > 0 and tl.active_label and tl.active_label ~= "" and w >= 72 then
+      runs[#runs + 1] = { " · ", MSG_P.dim }
+      runs[#runs + 1] = { steps_mod.shorten_path_in_text(tl.active_label, math.max(8, w - 42), HOME), MSG_P.dim }
+    end
+  end
+  return runs
 end
 
 local function msg_progress_bar(pct, width, state)
@@ -3037,9 +3056,6 @@ end
 local function render_message(inst, ui, y, index)
   local it, w, h = inst.items[index], ui.width, ui.height
   if not it or y > h then return end
-  if inst.message_mode == "live" and not it.exited then
-    return render_live_message(inst, ui, y, index)
-  end
   inst.msg_rect = nil
   local now_sec = os.time()
   local st = inst.live_steps[it.block_id]
@@ -3053,6 +3069,10 @@ local function render_message(inst, ui, y, index)
   local fresh = d.freshness or {}
   local card = att.card
   local expanded = (inst.msg_expanded == true)
+  local summary = d.summary or msg_fallback_summary(d.blocks, cur, fresh, att)
+  local th = summary.thinking or { count = 0, active = false }
+  local tl = summary.tools or { total = 0, ok = 0, fail = 0, running = 0 }
+  local has_summary = (tonumber(th.count) or 0) > 0 or th.active == true or (tonumber(tl.total) or 0) > 0
 
   -- Row y: symbolic terminal-theme divider (zero hardcoded RGB)
   ui:print(1, y, MSG_P.rule(string.rep("─", w)))
@@ -3120,14 +3140,12 @@ local function render_message(inst, ui, y, index)
 
   -- Error IDs contain only a short prefix. Distinct errors can share it.
   local stream_blocks = {}
-  local has_running_tool = false
   for _, b in ipairs(d.blocks or {}) do
     local pinned = card and b.type == card.type and (
       (b.type == "error_block" and b.title == card.title)
       or (b.type == "prompt_card" and (b.id == card.id or b.question == card.question))
     )
     if not pinned then
-      if b.type == "tool_call" and b.status == "running" then has_running_tool = true end
       stream_blocks[#stream_blocks + 1] = b
     end
   end
@@ -3136,101 +3154,166 @@ local function render_message(inst, ui, y, index)
   local flat_rows = {}
   local rendered_progress_bar = false
   local show_ts = (w >= 72)
-  -- Reply text is bounded by the digest. Let expanded text wrap fully at narrow widths.
-  local reply_max = expanded and math.huge or (stream_budget <= 3 and 1 or (stream_budget <= 6 and 2 or (stream_budget <= 10 and 3 or 5)))
   local show_auto_detail = (tier == "L" and w >= 72)
 
-  local paired_error
-  for i, b in ipairs(stream_blocks) do
-    if b.type == "tool_call" then
-      local row = msg_tool_row(b, w, show_ts)
-      flat_rows[#flat_rows + 1] = row
-      local pct = b.progress and b.progress.pct
-      if b.status == "running" and type(pct) == "number" and stream_budget >= 3 and w >= 48 then
-        rendered_progress_bar = true
-        flat_rows[#flat_rows + 1] = {
-          kind = "progress",
-          pct = pct,
-          pstate = b.progress.state or "normal",
-          label = (b.result and b.result ~= "") and b.result or cap_word(cur.phase or "working"),
-          is_first = false,
-        }
+  if not expanded then
+    -- S1 default collapsed mode: replies + non-pinned errors/prompts; tools & thinking collapse into pinned 1-line summary.
+    local covered_tool_ids, covered_titles = {}, {}
+    if card and card.type == "error_block" then
+      if card.tool_id then covered_tool_ids[card.tool_id] = true end
+      if card.title and card.title ~= "" then covered_titles[card.title] = true end
+    end
+    for _, b in ipairs(stream_blocks) do
+      if b.type == "error_block" then
+        if b.tool_id then covered_tool_ids[b.tool_id] = true end
+        if b.title and b.title ~= "" then covered_titles[b.title] = true end
       end
-      local detail
-      if expanded and type(b.items) == "table" and #b.items > 1 then
-        detail = table.concat(b.items, ", ")
-      elseif expanded or (b.status == "fail" and w < 54) then
-        detail = (b.detail and b.detail ~= "") and b.detail or b.result
-      elseif show_auto_detail and (b.status == "fail" or b.name == "Test") then
-        detail = b.detail
-      end
-      if detail and detail ~= "" and (b.status ~= "fail" or detail ~= row.result) then
-        local lines = expanded and msg_wrap_lines(detail, w - 6, 2) or { fit_p(detail, w - 6) }
-        for _, dl in ipairs(lines) do
-          flat_rows[#flat_rows + 1] = { kind = "detail", text = dl, fail = (b.status == "fail") }
+    end
+    for _, b in ipairs(stream_blocks) do
+      if b.type == "assistant_reply" then
+        local wrapped = msg_wrap_lines(b.text or "", math.max(8, w - 3), math.huge)
+        for li, ln in ipairs(wrapped) do
+          flat_rows[#flat_rows + 1] = {
+            kind = "reply",
+            text = ln,
+            streaming = (b.streaming == true),
+            is_first = (li == 1),
+          }
+        end
+      elseif b.type == "error_block" then
+        flat_rows[#flat_rows + 1] = { kind = "error_block", block = b, is_first = true }
+        if b.detail and b.detail ~= "" and (show_auto_detail or w < 54) then
+          for _, dl in ipairs(msg_wrap_lines(b.detail, math.max(8, w - 6), 2)) do
+            flat_rows[#flat_rows + 1] = { kind = "detail", text = dl, fail = true, is_first = false }
+          end
+        end
+      elseif b.type == "prompt_card" then
+        flat_rows[#flat_rows + 1] = { kind = "prompt_card", block = b, is_first = true }
+      elseif b.type == "tool_call" and b.status == "fail" then
+        local reason = (b.result and b.result ~= "") and b.result or ((b.detail and b.detail ~= "") and b.detail or "failed")
+        local covered = (b.id and covered_tool_ids[b.id]) or covered_titles[reason]
+        if not covered then
+          local label = (b.name or "Tool") .. ((b.target and b.target ~= "") and (" " .. b.target) or "")
+          flat_rows[#flat_rows + 1] = {
+            kind = "error_block",
+            block = { title = label .. ": " .. reason, ts = b.ts },
+            is_first = true,
+          }
         end
       end
-      -- A failed tool can also emit an adjacent error block. Keep independent errors,
-      -- and keep the error when neither column nor detail can display its title.
-      local following = stream_blocks[i + 1]
-      if b.status == "fail" and following and following.type == "error_block"
-        and (following.title == detail or following.title == row.result)
-        and (not following.detail or following.detail == detail) then
-        paired_error = following
+    end
+    if not v.urgent and cur.state == "working" and cur.progress and type(cur.progress.pct) == "number"
+      and (has_summary or #flat_rows > 0) and stream_budget >= (has_summary and 3 or 2) and w >= 48 then
+      rendered_progress_bar = true
+      local plbl = cap_word(cur.phase or "working")
+      if cur.detail and cur.detail ~= "" then plbl = plbl .. " (" .. cur.detail .. ")" end
+      flat_rows[#flat_rows + 1] = {
+        kind = "progress",
+        pct = cur.progress.pct,
+        pstate = cur.progress.state or "normal",
+        label = plbl,
+        is_first = true,
+      }
+    end
+    if has_summary and #flat_rows == 0 and not v.urgent and cur.state == "done"
+      and cur.action and cur.action ~= "" and cur.action ~= "Completed" and cur.action ~= "Done" then
+      for li, ln in ipairs(msg_wrap_lines(cur.action, math.max(8, w - 3), math.huge)) do
+        flat_rows[#flat_rows + 1] = { kind = "reply", text = ln, streaming = false, is_first = (li == 1) }
       end
-    elseif b.type == "assistant_reply" then
-      local wrapped = msg_wrap_lines(b.text or "", math.max(8, w - 3), reply_max)
-      for li, ln in ipairs(wrapped) do
-        flat_rows[#flat_rows + 1] = {
-          kind = "reply",
-          text = ln,
-          streaming = (b.streaming == true),
-          is_first = (li == 1),
-        }
-      end
-    elseif b.type == "error_block" and b ~= paired_error then
-      flat_rows[#flat_rows + 1] = { kind = "error_block", block = b, is_first = true }
-      if b.detail and b.detail ~= "" and (expanded or show_auto_detail or w < 54) then
-        for _, dl in ipairs(msg_wrap_lines(b.detail, math.max(8, w - 6), 2)) do
-          flat_rows[#flat_rows + 1] = { kind = "detail", text = dl, fail = true, is_first = false }
+    end
+  else
+    -- Expanded mode (`e`): unfold full chronological tool calls, details, errors, replies, and thinking.
+    local paired_error
+    for i, b in ipairs(stream_blocks) do
+      if b.type == "tool_call" then
+        local row = msg_tool_row(b, w, show_ts)
+        flat_rows[#flat_rows + 1] = row
+        local pct = b.progress and b.progress.pct
+        if b.status == "running" and type(pct) == "number" and stream_budget >= 3 and w >= 48 then
+          rendered_progress_bar = true
+          flat_rows[#flat_rows + 1] = {
+            kind = "progress",
+            pct = pct,
+            pstate = b.progress.state or "normal",
+            label = (b.result and b.result ~= "") and b.result or cap_word(cur.phase or "working"),
+            is_first = false,
+          }
+        end
+        local detail
+        if type(b.items) == "table" and #b.items > 1 then
+          detail = table.concat(b.items, ", ")
+        else
+          detail = (b.detail and b.detail ~= "") and b.detail or b.result
+        end
+        if detail and detail ~= "" and (b.status ~= "fail" or detail ~= row.result) then
+          local lines = msg_wrap_lines(detail, math.max(8, w - 6), 2)
+          for _, dl in ipairs(lines) do
+            flat_rows[#flat_rows + 1] = { kind = "detail", text = dl, fail = (b.status == "fail") }
+          end
+        end
+        -- A failed tool can also emit an adjacent error block. Keep independent errors,
+        -- and keep the error when neither column nor detail can display its title.
+        local following = stream_blocks[i + 1]
+        if b.status == "fail" and following and following.type == "error_block"
+          and (following.title == detail or following.title == row.result)
+          and (not following.detail or following.detail == detail) then
+          paired_error = following
+        end
+      elseif b.type == "assistant_reply" then
+        local wrapped = msg_wrap_lines(b.text or "", math.max(8, w - 3), math.huge)
+        for li, ln in ipairs(wrapped) do
+          flat_rows[#flat_rows + 1] = {
+            kind = "reply",
+            text = ln,
+            streaming = (b.streaming == true),
+            is_first = (li == 1),
+          }
+        end
+      elseif b.type == "error_block" and b ~= paired_error then
+        flat_rows[#flat_rows + 1] = { kind = "error_block", block = b, is_first = true }
+        if b.detail and b.detail ~= "" then
+          for _, dl in ipairs(msg_wrap_lines(b.detail, math.max(8, w - 6), 2)) do
+            flat_rows[#flat_rows + 1] = { kind = "detail", text = dl, fail = true, is_first = false }
+          end
+        end
+      elseif b.type == "prompt_card" then
+        flat_rows[#flat_rows + 1] = { kind = "prompt_card", block = b, is_first = true }
+      elseif b.type == "thinking" then
+        local is_stalled = (fresh.status == "stalled" or att.level == "warn")
+        if not is_stalled then
+          local ttxt = steps_mod.strip_spinner_and_timer(b.text or "")
+          if ttxt == "" then ttxt = cap_word(b.phase or "thinking") end
+          flat_rows[#flat_rows + 1] = { kind = "thinking", text = ttxt, is_first = true }
         end
       end
-    elseif b.type == "prompt_card" then
-      flat_rows[#flat_rows + 1] = { kind = "prompt_card", block = b, is_first = true }
-    elseif b.type == "thinking" then
-      local is_stalled = (fresh.status == "stalled" or att.level == "warn")
-      if not is_stalled and (expanded or (not has_running_tool and stream_budget >= 4) or #stream_blocks == 1) then
-        local ttxt = steps_mod.strip_spinner_and_timer(b.text or "")
-        if ttxt == "" then ttxt = cap_word(b.phase or "thinking") end
-        flat_rows[#flat_rows + 1] = { kind = "thinking", text = ttxt, is_first = true }
-      end
+    end
+    if not v.urgent and cur.state == "working" and cur.progress and type(cur.progress.pct) == "number"
+      and not rendered_progress_bar and #flat_rows > 0 and stream_budget >= 2 and w >= 48 then
+      local plbl = cap_word(cur.phase or "working")
+      if cur.detail and cur.detail ~= "" then plbl = plbl .. " (" .. cur.detail .. ")" end
+      flat_rows[#flat_rows + 1] = {
+        kind = "progress",
+        pct = cur.progress.pct,
+        pstate = cur.progress.state or "normal",
+        label = plbl,
+        is_first = true,
+      }
     end
   end
 
-  -- If working has OSC 7501 progress % and no running tool already showed a bar, append progress row.
-  if not v.urgent and cur.state == "working" and cur.progress and type(cur.progress.pct) == "number"
-    and not rendered_progress_bar and #flat_rows > 0 and stream_budget >= 2 and w >= 48 then
-    local plbl = cap_word(cur.phase or "working")
-    if cur.detail and cur.detail ~= "" then plbl = plbl .. " (" .. cur.detail .. ")" end
-    flat_rows[#flat_rows + 1] = {
-      kind = "progress",
-      pct = cur.progress.pct,
-      pstate = cur.progress.state or "normal",
-      label = plbl,
-      is_first = true,
-    }
-  end
+  local summary_rows = (not expanded and has_summary and (stream_budget >= 2 or #flat_rows == 0)) and 1 or 0
+  local list_budget = math.max(0, stream_budget - summary_rows)
 
-  -- Expanded replies scroll one rendered line at a time, including the final line.
-  local max_scroll = math.max(0, #flat_rows - stream_budget)
+  -- Replies scroll one rendered line at a time, including the final line.
+  local max_scroll = math.max(0, #flat_rows - list_budget)
   local eff_scroll = math.max(0, math.min(max_scroll, inst.msg_scroll or 0))
   inst.msg_scroll = eff_scroll
   inst.msg_max_scroll = max_scroll
   local end_i = #flat_rows - eff_scroll
-  local start_i = math.max(1, end_i - stream_budget + 1)
+  local start_i = math.max(1, end_i - list_budget + 1)
 
-  if not expanded and eff_scroll == 0 and start_i > 1 and flat_rows[start_i] and not flat_rows[start_i].is_first then
-    -- In the compact view, prefer a whole later block over an earlier partial one.
+  if not expanded and eff_scroll == 0 and start_i > 1 and flat_rows[start_i]
+    and not flat_rows[start_i].is_first and flat_rows[start_i].kind ~= "reply" then
     for k = start_i + 1, end_i do
       if flat_rows[k].is_first then start_i = k; break end
     end
@@ -3347,9 +3430,13 @@ local function render_message(inst, ui, y, index)
 
   local bottom_limit = show_tier_l_dir and (h - 1) or h
 
-  -- ZONE 2: Chronological Typed-Block Stream OR Calm Fallback Hero (idle / unknown / no blocks yet)
-  if #flat_rows > 0 and stream_budget > 0 then
+  -- ZONE 2: Pinned 1-line Collapsed Summary + Chronological Stream OR Calm Fallback Hero
+  if (summary_rows > 0 or #flat_rows > 0) and stream_budget > 0 then
     local stream_end_row = bottom_limit - done_cue_rows
+    if summary_rows > 0 and line <= stream_end_row then
+      print_runs(ui, 2, line, math.max(1, w - 1), msg_summary_runs(th, tl, w))
+      line = line + 1
+    end
     for i = start_i, end_i do
       if line > stream_end_row then break end
       local r = flat_rows[i]
@@ -3444,12 +3531,8 @@ local function render_help(ui)
     { "←→ / h l / j k", "Select previous / next agent" },
     { "↑ / ↓", "Move between card rows" },
     { "Enter / Dbl-click", "Jump to target pane" },
-    { "m", "Switch between live terminal and Steps" },
-    { "i / Click live", "Interact with live terminal" },
-    { "Ctrl+]", "Exit Interact back to board" },
-    { "H J K L / 0", "Pan live view / resume follow" },
-    { "[ ] / PgUp PgDn", "Scroll Steps by line / page" },
-    { "e", "Expand / collapse Steps details" },
+    { "[ ] / PgUp PgDn", "Scroll replies & steps by line / page" },
+    { "e", "Expand / collapse tools & thinking" },
     { "d / x / r", "Details / dismiss / refresh" },
     { "? / Esc / q", "Help / back / close pane" },
   }
@@ -3523,31 +3606,16 @@ local function render_board(inst, ui, sel_idx)
 end
 
 local function render_footer(inst, ftr, w)
-  if inst.interact then
-    local sel = find_item_by_id(inst, inst.selected_id)
-    local target_name = sel and sel.agent or "agent"
-    ftr:hints({
-      { key = "Ctrl+]", label = "exit" },
-      { key = "Live", label = target_name },
-    })
-    return
-  end
   local hints = {
     { key = w < 56 and "↑↓" or "←→↑↓", label = "move" },
     { key = "Enter", label = "jump" },
   }
-  if inst.message_mode == "live" then
-    hints[#hints + 1] = { key = "i", label = "interact" }
-    if w >= 48 then hints[#hints + 1] = { key = "m", label = "steps" } end
-  else
-    hints[#hints + 1] = { key = "m", label = "live" }
-    if w >= 48 then hints[#hints + 1] = { key = "[]", label = "scroll" } end
-    if w >= 58 then hints[#hints + 1] = { key = "e", label = inst.msg_expanded and "compact" or "expand" } end
-  end
-  if w >= 58 then hints[#hints + 1] = { key = "d", label = inst.detail_open and "less" or "info" } end
+  if w >= 44 then hints[#hints + 1] = { key = "[]", label = "scroll" } end
+  if w >= 52 then hints[#hints + 1] = { key = "e", label = inst.msg_expanded and "compact" or "expand" } end
+  if w >= 60 then hints[#hints + 1] = { key = "d", label = inst.detail_open and "less" or "info" } end
   if w >= 68 then hints[#hints + 1] = { key = "x", label = "clear" } end
-  if w >= 80 then hints[#hints + 1] = { key = "r", label = "refresh" } end
   if w >= 74 then hints[#hints + 1] = { key = "?", label = "help" } end
+  if w >= 80 then hints[#hints + 1] = { key = "r", label = "refresh" } end
   hints[#hints + 1] = { key = "q", label = "quit" }
   ftr:hints(hints)
 end
@@ -3888,51 +3956,25 @@ end
 
 local function set_message_mode(inst, mode)
   if inst.dev_owner or inst.dev_main then return { ok = false, message_mode = inst.message_mode } end
-  if mode ~= "live" and mode ~= "steps" then return { ok = false, message_mode = inst.message_mode } end
-  if inst.message_mode == mode then return { ok = true, message_mode = inst.message_mode } end
-  inst.message_mode = mode
-  inst.msg_rect = nil
   if mode == "steps" then
-    exit_interact(inst)
-    steps_mod.on_select(get_live_state(inst, inst.selected_id, true), os.time())
+    return { ok = true, message_mode = "steps", interact = false }
   end
-  inst.vt_next_poll = 0
-  sample_selected_active(inst, false)
-  sync_live_timer(inst)
-  inst.render_seq = inst.render_seq + 1
-  inst.block:redraw()
-  return { ok = true, message_mode = inst.message_mode, interact = inst.interact }
+  return { ok = false, message_mode = "steps", interact = false }
 end
 
 local function set_interact(inst, enabled)
-  if inst.dev_owner or inst.dev_main then return { ok = false, interact = inst.interact } end
-  if not enabled then
-    if exit_interact(inst) then inst.block:redraw() end
-    return { ok = true, interact = false, message_mode = inst.message_mode }
+  if not is_live_allowed(inst) then
+    if not enabled then
+      if exit_interact(inst) then inst.block:redraw() end
+      return { ok = true, interact = false, message_mode = inst.message_mode }
+    end
+    return { ok = false, interact = false, reason = "live_disabled", message_mode = inst.message_mode }
   end
-  if inst.help_open then inst.help_open = false end
-  local target, reason = verify_live_agent_target(inst, nil)
-  if not target then
-    fail_interact(inst, inst.block, reason)
-    return { ok = false, interact = false, reason = reason }
-  end
-  if inst.message_mode ~= "live" then
-    inst.message_mode = "live"
-  end
-  inst.interact = true
-  inst.interact_target = target
-  inst.notice = nil
-  inst.vt_poll_interval = VT.INTERACT_POLL_SEC
-  inst.vt_next_poll = 0
-  sample_selected_vt(inst, false)
-  sync_live_timer(inst)
-  inst.render_seq = inst.render_seq + 1
-  inst.block:redraw()
-  return { ok = true, interact = true, message_mode = inst.message_mode }
+  return { ok = false, interact = inst.interact }
 end
 
 local function pan_vt(inst, dx, dy, follow)
-  if inst.message_mode ~= "live" then return false end
+  if not is_live_allowed(inst) or inst.message_mode ~= "live" then return false end
   if follow == true then
     inst.vt_follow = true
     inst.vt_pan_x, inst.vt_pan_y = 0, 0
@@ -4034,7 +4076,7 @@ local function handle_key(b, ev)
     end
   end
 
-  if inst.interact then
+  if inst.interact and is_live_allowed(inst) then
     if k_low == "ctrl+]" or k_low == "ctrl+bracketright" then
       set_interact(inst, false)
       return true
@@ -4043,53 +4085,21 @@ local function handle_key(b, ev)
     return true
   end
 
-  if inst.message_mode == "steps" then
-    if k_low == "e" then
-      toggle_expand(inst)
-      return true
-    elseif k == "[" or ch == "[" or k_low == "pageup" then
-      scroll_message(inst, k_low == "pageup" and 3 or 1)
-      return true
-    elseif k == "]" or ch == "]" or k_low == "pagedown" then
-      scroll_message(inst, k_low == "pagedown" and -3 or -1)
-      return true
-    end
-  end
-
-  if k_low == "j" or k_low == "right" or k_low == "l" then
-    if ch == "J" or ch == "L" or k_low == "shift+j" or k_low == "shift+l" then
-      if inst.message_mode == "live" then
-        pan_vt(inst, (ch == "L" or k_low == "shift+l") and 8 or 0, (ch == "J" or k_low == "shift+j") and 3 or 0, false)
-        return true
-      end
-    end
+  if k_low == "e" then
+    toggle_expand(inst)
+    return true
+  elseif k == "[" or ch == "[" or k_low == "pageup" then
+    scroll_message(inst, k_low == "pageup" and 3 or 1)
+    return true
+  elseif k == "]" or ch == "]" or k_low == "pagedown" then
+    scroll_message(inst, k_low == "pagedown" and -3 or -1)
+    return true
+  elseif k_low == "j" or k_low == "right" or k_low == "l" then
     move_selection(inst, 1)
     return true
   elseif k_low == "k" or k_low == "left" or k_low == "h" then
-    if ch == "K" or ch == "H" or k_low == "shift+k" or k_low == "shift+h" then
-      if inst.message_mode == "live" then
-        pan_vt(inst, (ch == "H" or k_low == "shift+h") and -8 or 0, (ch == "K" or k_low == "shift+k") and -3 or 0, false)
-        return true
-      end
-    end
     move_selection(inst, -1)
     return true
-  elseif k_low == "shift+j" then
-    return pan_vt(inst, 0, 3, false)
-  elseif k_low == "shift+k" then
-    return pan_vt(inst, 0, -3, false)
-  elseif k_low == "shift+h" then
-    return pan_vt(inst, -8, 0, false)
-  elseif k_low == "shift+l" then
-    return pan_vt(inst, 8, 0, false)
-  elseif k_low == "pagedown" then
-    local _, mh = estimate_msg_size(inst)
-    return pan_vt(inst, 0, math.max(1, math.floor(mh / 2)), false)
-  elseif k_low == "pageup" then
-    local _, mh = estimate_msg_size(inst)
-    return pan_vt(inst, 0, -math.max(1, math.floor(mh / 2)), false)
-  elseif k == "0" or ch == "0" then
-    return pan_vt(inst, 0, 0, true)
   elseif k_low == "down" then
     move_selection(inst, 1, true)
     return true
@@ -4099,12 +4109,6 @@ local function handle_key(b, ev)
   elseif k_low == "enter" then
     local result = jump_to_item(inst)
     if result.ok and result.board_layer_id and not inst.image_target then b:close() end
-    return true
-  elseif k_low == "i" and ch ~= "I" then
-    set_interact(inst, true)
-    return true
-  elseif k_low == "m" and ch ~= "M" then
-    set_message_mode(inst, inst.message_mode == "live" and "steps" or "live")
     return true
   elseif k_low == "d" then
     inst.detail_open = not inst.detail_open
@@ -4121,7 +4125,7 @@ local function handle_key(b, ev)
       inst.help_open = false
       inst.render_seq = inst.render_seq + 1
       b:redraw()
-    elseif inst.message_mode == "steps" and (inst.msg_scroll > 0 or inst.msg_expanded) then
+    elseif inst.msg_scroll > 0 or inst.msg_expanded then
       inst.msg_scroll = 0
       inst.msg_expanded = false
       inst.render_seq = inst.render_seq + 1
@@ -4277,7 +4281,7 @@ end
 
 local function forward_wheel_event(inst, b, x, y, dx, dy, mods)
   local r = inst.msg_rect
-  local in_msg = (inst.message_mode == "live" and r and x and y
+  local in_msg = (is_live_allowed(inst) and inst.message_mode == "live" and r and x and y
     and x >= r.x1 and x <= r.x1 + r.w - 1
     and y >= r.y1 and y <= r.y1 + r.h - 1)
   if not in_msg then return false, "out_of_msg" end
@@ -4338,7 +4342,7 @@ bt.on.mouse = function(b, ev)
   end
 
   local r = inst.msg_rect
-  local in_msg = (inst.message_mode == "live" and r and x and y
+  local in_msg = (is_live_allowed(inst) and inst.message_mode == "live" and r and x and y
     and x >= r.x1 and x <= r.x1 + r.w - 1
     and y >= r.y1 and y <= r.y1 + r.h - 1)
 

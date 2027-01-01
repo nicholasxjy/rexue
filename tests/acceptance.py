@@ -1192,6 +1192,32 @@ class Rexue(RexueBase):
         self.assertEqual(frame["target"], pbid)
         bee, = [image for image in frame["images"] if image["agent"] == "pi"]
         self.assertEqual((bee["cols"], bee["rows"], bee["x"]), (6, 3, 3))
+        # Kitty PNG footprint (x=3..8, y..y+2) must keep default bg (no reverse bleed-through).
+        ctrl_vt_lines = self.agent_call(controller, "format", {"format": "vt"})["content"].splitlines()
+        for row_idx in range(bee["y"] - 1, bee["y"] + bee["rows"] - 1):
+            bee_vt_slice = ctrl_vt_lines[row_idx]
+            col, rev, bg = 1, False, False
+            pos = 0
+            while pos < len(bee_vt_slice):
+                if bee_vt_slice[pos] == "\x1b" and bee_vt_slice[pos + 1:pos + 2] == "[":
+                    end = bee_vt_slice.find("m", pos)
+                    if end != -1:
+                        codes = [c for c in bee_vt_slice[pos + 2:end].split(";") if c]
+                        if not codes or "0" in codes:
+                            rev, bg = False, False
+                        if "7" in codes:
+                            rev = True
+                        if "27" in codes:
+                            rev = False
+                        if any(c in ("48",) or (c.isdigit() and (40 <= int(c) <= 47 or 100 <= int(c) <= 107)) for c in codes):
+                            bg = True
+                        pos = end + 1
+                        continue
+                if bee["x"] <= col < bee["x"] + bee["cols"]:
+                    self.assertEqual(bee_vt_slice[pos], " ", f"non-space in PNG cell ({col},{row_idx+1}): {bee_vt_slice!r}")
+                    self.assertFalse(rev or bg, f"styled bg/reverse leaked onto PNG cell ({col},{row_idx+1}): {bee_vt_slice!r}")
+                col += 1
+                pos += 1
         self.assertNotIn("▗▖▘██▖", screen)
         self.wait(lambda: any(i["agent"] == "pi" and i["pose"] != bee["pose"]
                               for i in self.agent_call(controller, "image_frame")["images"]))
@@ -1734,6 +1760,9 @@ end
             self.agent_call(pbid, "resize", {"columns": width, "rows": 35})
             lines = capture()
             top = next(i for i, ln in enumerate(lines) if ln.startswith("Roster")) + 1
+            self.assertTrue(lines[top].startswith("┏"), lines[top])
+            self.assertTrue(lines[top + 1].startswith("┃"), lines[top + 1])
+            self.assertTrue(lines[top + 2].startswith("┗"), lines[top + 2])
             self.assertEqual(lines[top + 1][2:8], poses["claude"][1])
             self.assertTrue(lines[top][9:].startswith("claude"))
             if columns > 1:
@@ -1745,6 +1774,7 @@ end
         rgb_re = re.compile(r"\x1b\[[0-9;]*(?:38|48);2;")
         light_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;[1-6]m")
         dark_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;(?:9|10|11|12|13|14)m")
+        rev_re = re.compile(r"\x1b\[[0-9;]*7(?:;|m)")
         vts = {}
         for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
             self.agent_call(pbid, "set_theme", {"scheme": scheme})
@@ -1752,6 +1782,11 @@ end
             vt = self.agent_call(pbid, "format", {"format": "vt"})["content"]
             self.assertIsNone(rgb_re.search(vt), f"RGB leaked in {scheme} board:\n{vt!r}")
             self.assertIsNotNone(ansi_re.search(vt), f"missing ANSI palette in {scheme} board:\n{vt!r}")
+            vt_lines = vt.splitlines()
+            card_vt = next(ln for ln in vt_lines if "┏" in ln and "claude" in ln)
+            act_vt = next(ln for ln in vt_lines if "› #1" in re.sub(r"\x1b\[[0-9;]*m", "", ln))
+            self.assertIsNotNone(rev_re.search(card_vt), f"selected card header missing reverse in {scheme}: {card_vt!r}")
+            self.assertIsNotNone(rev_re.search(act_vt), f"selected activity row missing reverse in {scheme}: {act_vt!r}")
             self.assertIn("permission", capture()[10])
             vts[scheme] = vt
         self.assertNotEqual(vts["light"], vts["dark"])
@@ -1791,6 +1826,7 @@ end
         self.assertIn(poses["opencode"][1], short)
         self.agent_call(pbid, "resize", {"columns": 17, "rows": 8})
         small = "\n".join(capture())
+        self.assertIn("▸", small)
         self.assertIn("open", small)
         self.assertNotRegex(small, "[▖▗▘▝▜▟▀▄█]")
         compact_vts = {}
@@ -2469,13 +2505,17 @@ end
                               next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == agy_bid)))
         cap_wide = self.rex("capture", "-b", panel, "--trim", raw=True)
         self.assertIn("Message", cap_wide)
-        self.assertIn("Read /Users/example/", cap_wide)
+        self.assertIn("⚙ 2 tools", cap_wide)
         self.assertIn("Error: assertion failed", cap_wide)
         self.assertNotIn("EVIL_OSC", cap_wide)
         self.assertNotIn("_Ga=T", cap_wide)
         self.assertNotIn("esc cancel", cap_wide)
 
-        # Narrow Layout (Dev) 34x24: Message retains timeline space and shortens long paths cleanly.
+        # Expanded mode (`e`) unfolds individual tools and shortens long paths cleanly at narrow 34x24.
+        self.agent_call(panel, "toggle_expand")
+        cap_wide_exp = self.rex("capture", "-b", panel, "--trim", raw=True)
+        self.assertIn("Read /Users/example/", cap_wide_exp)
+        self.assertIn("Error: assertion failed", cap_wide_exp)
         self.agent_call(panel, "resize", {"columns": 34, "rows": 24})
         cap_narrow = self.rex("capture", "-b", panel, "--trim", raw=True)
         self.assertIn("Message", cap_narrow)
@@ -2647,8 +2687,13 @@ end
             self.assertEqual(e_item["state"], "unknown", e_item)
             self.assertEqual(e_item["steps"], ["Reading plan.py"], e_item["steps"])
             e_msg = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
-            self.assertIn("Read plan.py", e_msg)
+            self.assertIn("⚙ 1 tool", e_msg)
             self.assertNotIn(draft, e_msg)
+            self.agent_call(panel, "toggle_expand")
+            e_msg_exp = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+            self.assertIn("Read plan.py", e_msg_exp)
+            self.assertNotIn(draft, e_msg_exp)
+            self.agent_call(panel, "toggle_expand")
         self.agent_call(panel, "select", {"block_id": eok_bid})
         eok_msg = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
         self.assertIn("Do you want to allow this? [y/n]", eok_msg)
@@ -2669,7 +2714,11 @@ end
         agy_steps = next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == agy_bid)
         self.assertTrue(all("\ufffd" not in st for st in agy_steps), agy_steps)
         cap_agy = self.rex("capture", "-b", panel, "--trim", raw=True)
-        self.assertIn("final_tail_step.lua", cap_agy)
+        self.assertIn("⚙ 1 tool", cap_agy)
+        self.agent_call(panel, "toggle_expand")
+        cap_agy_exp = self.rex("capture", "-b", panel, "--trim", raw=True)
+        self.assertIn("final_tail_step.lua", cap_agy_exp)
+        self.agent_call(panel, "toggle_expand")
 
         self.agent_call(panel, "select", {"block_id": pi_bid})
         self.wait(lambda: (
@@ -2736,10 +2785,18 @@ end
         self.assertIn("Ran 2 commands", sub_item["steps"])
         self.assertFalse(any("提交改动" in st for st in sub_item["steps"]), sub_item["steps"])
         self.assertEqual(sum(1 for st in sub_item["steps"] if "工作区已干净" in st), 1, sub_item["steps"])
+        cap_sub_collapsed = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+        self.assertIn("⚙ 2 tools", cap_sub_collapsed)
+        self.assertIn("1✓", cap_sub_collapsed)
+        self.assertIn("1✕", cap_sub_collapsed)
+        self.assertIn("Skill commit", cap_sub_collapsed)
+        self.assertIn("两个提交，尚未推送", cap_sub_collapsed)
+        self.agent_call(panel, "toggle_expand")
         self.wait(lambda: (
             lambda msg: any("✕" in ln and "Skill commit" in ln for ln in msg)
             and any("✓" in ln and "Bash 2 commands" in ln for ln in msg)
         )(self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1].splitlines()))
+        self.agent_call(panel, "toggle_expand")
 
         # Item 5: generic L1 status deduplicates only against an exact full-title match (never substring).
         l1_cases = (
@@ -2963,7 +3020,11 @@ end
                               next(it["steps"] for it in self.agent_call(panel, "snapshot")["items"] if it["block_id"] == unk_bid)))
         cap_unk = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
         self.assertIn("? UNKNOWN", cap_unk)
-        self.assertIn("notes.md", cap_unk)
+        self.assertIn("⚙ 1 tool", cap_unk)
+        self.agent_call(panel, "toggle_expand")
+        cap_unk_exp = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
+        self.assertIn("notes.md", cap_unk_exp)
+        self.agent_call(panel, "toggle_expand")
 
         # Closed-pane retained exited error shows `x Dismiss` instead of `↵ Enter`.
         self.rex("window", "close", "-s", self.sid, err_wid, raw=True)
@@ -3182,12 +3243,12 @@ end
         # 2. Read-only scroll (`[`, `]`, PgUp, PgDn), expand (`e`), and Esc cascade in text mode.
         self.agent_call(panel, "select", {"block_id": bid_a})
         self.agent_call(panel, "resize", {"columns": 76, "rows": 13})
+        self.rex("send-key", "-b", panel, "e", raw=True)
         self.wait(lambda: (
             self.rex("capture", "-b", panel, "--trim", raw=True),
-            self.agent_call(panel, "snapshot")["msg_max_scroll"] > 0,
+            self.agent_call(panel, "snapshot")["msg_expanded"] is True
+            and self.agent_call(panel, "snapshot")["msg_max_scroll"] > 0,
         )[1])
-        self.rex("send-key", "-b", panel, "e", raw=True)
-        self.wait(lambda: self.agent_call(panel, "snapshot")["msg_expanded"] is True)
         cap_exp = self.rex("capture", "-b", panel, "--trim", raw=True).split("Message", 1)[1]
         self.assertIn("DETAIL", cap_exp)
 
@@ -3250,6 +3311,9 @@ end
         def message():
             return self.rex("capture", "-b", panel, "--trim", raw=True).partition("Message")[2]
 
+        self.wait(lambda: "⚙ 2 tools" in message() and "45%" in message())
+        self.assertIn("━", message())
+        self.agent_call(panel, "toggle_expand")
         self.wait(lambda: "make test" in message() and "45%" in message())
         rows = message().splitlines()
         setup = next(i for i, row in enumerate(rows) if "make setup" in row)
@@ -3283,10 +3347,18 @@ end
                                               and len(it["digest"]["blocks"]) >= 4 for it in s["items"]))
         for columns in (50, 54, 80):
             self.agent_call(panel, "resize", {"columns": columns, "rows": 38})
+            # Default collapsed mode: summary shows 3 tools (2✓ 1✕) and NEVER hides failed tool error.
             cap = message()
             self.assertEqual(cap.count("Error: build failed"), 1, cap)
-            self.assertEqual(cap.count("Bash make"), 2, cap)
-            self.assertIn("Edit main.c", cap)
+            self.assertIn("2✓", cap)
+            self.assertIn("1✕", cap)
+            # Expanded mode (`e`): shows both Bash make calls, Edit main.c, and deduplicated paired error.
+            self.agent_call(panel, "toggle_expand")
+            cap_exp = message()
+            self.assertEqual(cap_exp.count("Error: build failed"), 1, cap_exp)
+            self.assertEqual(cap_exp.count("Bash make"), 2, cap_exp)
+            self.assertIn("Edit main.c", cap_exp)
+            self.agent_call(panel, "toggle_expand")
         # Error IDs are derived from a short prefix. A different suffix must stay visible.
         self.rex("send-key", "-b", bid, "Enter", raw=True)
         self.wait_agents(panel, lambda s: any(it["block_id"] == bid and it["state"] == "error"
@@ -3534,7 +3606,7 @@ end
         self.assertEqual(prompt["digest"]["attention"]["card"]["options"], ["1. Yes", "2. Allow always", "3. No"])
         self.assertEqual(next(ln.strip() for ln in message().splitlines() if ln.strip().startswith("┃")), "┃ " + question)
 
-        # Verify #6: repeated make fail -> Edit main.c -> make ok in both the digest and Message.
+        # Verify #6: repeated make fail -> Edit main.c -> make ok in digest, collapsed summary+error, and expanded Message.
         self.agent_call(panel, "select", {"block_id": rep_bid})
         self.wait(lambda: any(b["type"] == "tool_call" and b["target"] == "make" and b["status"] == "fail"
                               for b in blocks(rep_bid)))
@@ -3543,12 +3615,19 @@ end
         rep_tools = [b for b in blocks(rep_bid) if b["type"] == "tool_call"]
         self.assertEqual([(b["name"], b["target"], b["status"]) for b in rep_tools],
                          [("Bash", "make", "fail"), ("Edit", "main.c", "ok"), ("Bash", "make", "ok")])
+        cap_rep_collapsed = message()
+        self.assertIn("⚙ 3 tools", cap_rep_collapsed)
+        self.assertIn("2✓", cap_rep_collapsed)
+        self.assertIn("1✕", cap_rep_collapsed)
+        self.assertIn("Error: build failed", cap_rep_collapsed)
+        self.agent_call(panel, "toggle_expand")
         cap_rep = message().splitlines()
         i_fail = next(i for i, ln in enumerate(cap_rep) if "✕" in ln and "Bash make" in ln)
         i_edit = next(i for i, ln in enumerate(cap_rep) if "✓" in ln and "Edit main.c" in ln)
         i_ok = next(i for i, ln in enumerate(cap_rep) if "✓" in ln and "Bash make" in ln)
         self.assertLess(i_fail, i_edit)
         self.assertLess(i_edit, i_ok)
+        self.agent_call(panel, "toggle_expand")
 
         # Verify #7: non-pinned independent error_block renders in Message under L1 done.
         self.agent_call(panel, "select", {"block_id": ed_bid})
@@ -3561,9 +3640,14 @@ end
         self.agent_call(panel, "select", {"block_id": ord_bid})
         self.wait(lambda: any(b["type"] == "tool_call" and b["target"] == "pytest" for b in blocks(ord_bid)))
         self.assertEqual([b["type"] for b in blocks(ord_bid)], ["assistant_reply", "tool_call"])
+        cap_ord_collapsed = message()
+        self.assertIn("I will now run the test suite.", cap_ord_collapsed)
+        self.assertIn("⚙ 1 tool", cap_ord_collapsed)
+        self.agent_call(panel, "toggle_expand")
         cap_ord = message()
         self.assertLess(cap_ord.index("I will now run the test suite."), cap_ord.index("Bash pytest"), cap_ord)
         self.assertIn("12 passed", cap_ord)
+        self.agent_call(panel, "toggle_expand")
 
         # Verify #9: expanded 8-line reply in 3-row viewport reaches final line (8/8) & scrolls monotonically to line 1.
         self.agent_call(panel, "select", {"block_id": long_bid})
@@ -3589,16 +3673,18 @@ end
         self.assertGreater(self.agent_call(panel, "snapshot")["msg_max_scroll"], 5)
         self.agent_call(panel, "toggle_expand")
 
-        # Verify #10: 54-col panel with 53-col ASCII & wide CJK tool result never overwrites status/verb/target.
-        self.agent_call(panel, "resize", {"columns": 54, "rows": 24})
+        # Verify #10: 54-col panel with 53-col ASCII & wide CJK tool result never overwrites status/verb/target (expanded).
+        self.agent_call(panel, "resize", {"columns": 54, "rows": 48})
         self.agent_call(panel, "select", {"block_id": w54_bid})
         self.wait(lambda: any(b["type"] == "tool_call" and b["target"] == "check cjk" for b in blocks(w54_bid)))
+        self.agent_call(panel, "toggle_expand")
         cap_w54 = message()
         self.assertNotIn("\ufffd", cap_w54)
         make_ln = next(ln for ln in cap_w54.splitlines() if "make test" in ln)
         cjk_ln = next(ln for ln in cap_w54.splitlines() if "check cjk" in ln)
         self.assertRegex(make_ln, r"^\s*✓\s+Bash\s+make test\s+RES_X+…$", make_ln)
         self.assertRegex(cjk_ln, r"^\s*✓\s+Bash\s+check cjk\s+中文.+…$", cjk_ln)
+        self.agent_call(panel, "toggle_expand")
 
         self.rex("block", "close", "-s", self.sid, panel, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
@@ -3712,7 +3798,10 @@ end
 
     def test_agents_steps_scroll_and_live_input_routing(self):
         rx = self.home / "message_input.bin"
-        reply = " ".join(f"SEG{i:02d}_alpha_beta_gamma_delta_word" for i in range(1, 9))
+        reply = (
+            " ".join(f"SEG{i:02d}_alpha_beta_gamma_delta_word" for i in range(1, 7))
+            + " 已修复窄屏截断问题并补充了中文宽度测试 FINAL_CJK_SEG08"
+        )
         cli = self.make_fake_cli("claude",
             "import os, sys, tty\n"
             "tty.setraw(0)\n"
@@ -3721,9 +3810,24 @@ end
             f"print({reply!r}, end='\\r\\n', flush=True)\n"
             f"with open({str(rx)!r}, 'wb', buffering=0) as log:\n"
             "    while data := os.read(0, 4096): log.write(data)\n")
+        _, bid = self.open_agent_pane("message-routing", cli)
+
+        # All standalone scopes (tab, session, all) are strictly steps-only with ZERO VT polling.
+        for action, target_bid in (("agents", bid), ("agents_session", self.bid), ("agents_all", self.bid)):
+            p = self.invoke(action=action, bid=target_bid)["created"]["block_id"]
+            self.wait_agents(p, lambda s: any(it["block_id"] == bid and it["source"] == "L1" for it in s["items"]))
+            s0 = self.agent_call(p, "snapshot")
+            self.assertEqual(s0["message_mode"], "steps", action)
+            self.assertFalse(s0["interact"], action)
+            self.assertEqual(s0["stats"]["vt_format_calls"], 0, action)
+            self.assertEqual(s0["stats"]["cache_sizes"]["vt_cache"], 0, action)
+            self.assertFalse(self.agent_call(p, "set_message_mode", {"mode": "live"})["ok"], action)
+            self.assertTrue(self.agent_call(p, "set_message_mode", {"mode": "steps"})["ok"], action)
+            self.assertFalse(self.agent_call(p, "set_interact", {"enabled": True})["ok"], action)
+            self.rex("block", "close", "-s", self.sid, p, raw=True)
+
         panel = self.invoke(action="agents_session")["created"]["block_id"]
         self.agent_call(panel, "resize", {"columns": 50, "rows": 11})
-        _, bid = self.open_agent_pane("message-routing", cli)
         self.wait_agents(panel, lambda s: any(it["block_id"] == bid and it["source"] == "L1" for it in s["items"]))
         self.agent_call(panel, "select", {"block_id": bid})
 
@@ -3736,50 +3840,42 @@ end
         def screen():
             return self.rex("capture", "-b", panel, "--trim", raw=True)
 
-        self.assertEqual(snapshot()["message_mode"], "live")
-        press("pageup")
-        self.wait(lambda: not snapshot()["vt_follow"])
-        self.assertEqual(snapshot()["msg_scroll"], 0)
-        press("0")
-        self.wait(lambda: snapshot()["vt_follow"])
-        press("m")
-        self.wait(lambda: snapshot()["message_mode"] == "steps")
-        press("e")
-        self.wait(lambda: "SEG08" in screen() and snapshot()["msg_max_scroll"] >= 3)
+        # Full current-turn reply wraps (including CJK) and scrolls in DEFAULT (unexpanded) mode!
+        self.wait(lambda: "FINAL_CJK_SEG08" in screen() and snapshot()["msg_max_scroll"] >= 3)
+        self.assertEqual(snapshot()["message_mode"], "steps")
+        self.assertFalse(snapshot()["msg_expanded"])
+        self.assertNotIn("\ufffd", screen())
 
-        # A click on the expanded reply must keep the board in read-only steps mode.
-        y = next(i for i, line in enumerate(screen().splitlines()) if "SEG08" in line)
+        # Clicking Message or pressing i / m / 0 must keep the board read-only and never poll VT.
+        y = next(i for i, line in enumerate(screen().splitlines()) if "FINAL_CJK_SEG08" in line)
         for action in ("press", "release"):
             self.rex("api", "call", "block.event", json.dumps({
                 "session_id": self.sid, "block_id": panel,
                 "event": {"type": "mouse", "payload": {"action": action, "button": "left", "x": 5, "y": y}},
             }), raw=True)
+        for key in ("i", "m", "0"):
+            press(key)
+        time.sleep(0.15)
         self.assertFalse(snapshot()["interact"])
+        self.assertEqual(snapshot()["message_mode"], "steps")
+        self.assertEqual(snapshot()["stats"]["vt_format_calls"], 0)
+
         for key, offset in (("[", 1), ("]", 0), ("pageup", 3), ("pagedown", 0), ("[", 1)):
             press(key)
             self.wait(lambda: snapshot()["msg_scroll"] == offset)
-        self.assertTrue(snapshot()["vt_follow"])
+        press("e")
+        self.wait(lambda: snapshot()["msg_expanded"])
         press("Escape")
         self.wait(lambda: not snapshot()["msg_expanded"] and not snapshot()["msg_scrolled"])
         self.assertEqual(snapshot()["message_mode"], "steps")
+        self.assertEqual(snapshot()["stats"]["vt_format_calls"], 0)
         self.assertEqual(rx.read_bytes(), b"")
-
-        # Only explicit Interact forwards these same keys, including the mode toggle.
-        press("i")
-        self.wait(lambda: snapshot()["interact"])
-        self.assertEqual(snapshot()["message_mode"], "live")
-        for key in "e[]m":
-            press(key)
-        self.wait(lambda: rx.read_bytes() == b"e[]m")
-        press("ctrl+]")
-        self.wait(lambda: not snapshot()["interact"])
-        self.assertEqual(snapshot()["message_mode"], "live")
-        self.assertEqual(rx.read_bytes(), b"e[]m")
         self.rex("block", "close", "-s", self.sid, panel, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_agents_live_vt_fidelity_and_adversarial_isolation(self):
         # Styled corpus with RGB, 256, ANSI, bold/dim/italic/undercurl/strike/reverse, CJK, emoji, OSC 8, 58;2, and cursor.
+        self.wait_for_diff_plugin()
         corpus_cli = self.make_fake_cli("claude",
             "import sys, time\n"
             "sys.stdout.write('\\x1b]7501;state=working:app=claude-code\\x1b\\\\')\n"
@@ -3802,16 +3898,20 @@ end
             "sys.stdout.flush()\n"
             "time.sleep(60)\n", "vt_adv")
 
-        panel = self.invoke(action="agents_session")["created"]["block_id"]
-        self.agent_call(panel, "resize", {"columns": 70, "rows": 20})
+        wid, main = self.focus()
         _, cbid = self.open_agent_pane("vt-fid", corpus_cli)
         _, abid = self.open_agent_pane("vt-adv", adv_cli)
         self.rex("api", "call", "block.method", json.dumps({
             "session_id": self.sid, "block_id": cbid, "method": "resize", "args": {"columns": 100, "rows": 30},
         }), raw=True)
-
-        self.wait_agents(panel, lambda s: len(s["items"]) == 2)
-        self.agent_call(panel, "select", {"block_id": cbid})
+        self.rex("focus", main, raw=True)
+        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        self.wait_agents(strip, lambda s: len(s["items"]) == 2)
+        self.agent_call(strip, "select", {"block_id": cbid})
+        self.agent_call(strip, "jump", {"block_id": cbid})
+        self.wait(lambda: len(self.agents_layers(wid)) == 2)
+        panel = self.agents_layers(wid)[1]["layout"]["block_id"]
+        self.agent_call(panel, "resize", {"columns": 70, "rows": 20})
         self.wait(lambda: "RED_CURL" in self.rex("capture", "-b", panel, "--trim", raw=True))
         snap = self.agent_call(panel, "snapshot")
         self.assertEqual(snap["message_mode"], "live")
@@ -3822,7 +3922,7 @@ end
         sz = json.loads(self.rex("block", "call", "-s", self.sid, "-b", cbid, "size", raw=True))
         self.assertEqual((sz["columns"], sz["rows"]), (100, 30))
 
-        # Cell-by-cell comparison over the Message viewport rectangle (expect 100% char match, TrueColor/256/undercurl->underline preserved).
+        # Cell-by-cell comparison over the Dev view VT rectangle (TrueColor/256/undercurl->underline preserved).
         src_vt = json.loads(self.rex("block", "call", "-s", self.sid, "-b", cbid, "format", json.dumps({
             "format": "vt",
             "area": {"from": {"tag": "active", "x": 0, "y": 0}, "to": {"tag": "active", "x": rect["w"] - 1, "y": rect["h"] - 1}, "rectangle": True},
@@ -3843,21 +3943,21 @@ end
             self.assertIn(line, src_plain)
             self.assertIn(line, dst_plain)
 
-        # Adversarial frame must not corrupt header/roster/footer or emit U+FFFD.
-        self.agent_call(panel, "select", {"block_id": abid})
+        # Adversarial frame must not corrupt Dev view bar or emit U+FFFD.
+        self.agent_call(strip, "select", {"block_id": abid})
+        self.agent_call(strip, "jump", {"block_id": abid})
         self.wait(lambda: "ADV_SAFE_MARKER" in self.rex("capture", "-b", panel, "--trim", raw=True))
         adv_cap = self.rex("capture", "-b", panel, "--trim", raw=True)
-        adv_lines = adv_cap.splitlines()
-        self.assertTrue(adv_lines[0].startswith("Agents"), adv_lines[0])
-        self.assertIn("Roster", adv_cap)
-        self.assertIn("Message", adv_cap)
+        self.assertIn("Ctrl+] Agents", adv_cap)
         self.assertNotIn("\ufffd", adv_cap)
         self.assertNotIn("ZXZpbA", adv_cap)
         self.assertNotIn("_Ga=T", adv_cap)
-        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.rex("block", "close", "-s", self.sid, strip, raw=True)
+        self.rex("block", "close", "-s", self.sid, diff, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_agents_live_interact_roundtrip_focus_and_pan(self):
+        self.wait_for_diff_plugin()
         rx_log = self.home / "tui_rx.jsonl"
         tui_cli = self.make_fake_cli("pi",
             "import sys, os, tty, termios, select, json, time\n"
@@ -3905,40 +4005,31 @@ end
             "    sys.stdout.write('\\x1b[?1000;1006l\\x1b[?2004l\\x1b[?1049l'); sys.stdout.flush()\n"
             "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n", "vt_tui")
 
-        panel = self.invoke(action="agents_session")["created"]["block_id"]
-        self.agent_call(panel, "resize", {"columns": 50, "rows": 20})
+        wid, main = self.focus()
         wid_t, tbid = self.open_agent_pane("vt-tui", tui_cli)
         self.rex("api", "call", "block.method", json.dumps({
             "session_id": self.sid, "block_id": tbid, "method": "resize", "args": {"columns": 100, "rows": 30},
         }), raw=True)
-
-        self.wait_agents(panel, lambda s: any(it["block_id"] == tbid for it in s["items"]))
-        self.agent_call(panel, "select", {"block_id": tbid})
+        self.rex("focus", main, raw=True)
+        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        self.wait_agents(strip, lambda s: any(it["block_id"] == tbid for it in s["items"]))
+        self.agent_call(strip, "select", {"block_id": tbid})
+        self.agent_call(strip, "jump", {"block_id": tbid})
+        self.wait(lambda: len(self.agents_layers(wid)) == 2)
+        panel = self.agents_layers(wid)[1]["layout"]["block_id"]
+        self.agent_call(panel, "resize", {"columns": 50, "rows": 20})
         self.wait(lambda: "TUI_HDR" in self.rex("capture", "-b", panel, "--trim", raw=True))
         rect = self.agent_call(panel, "image_frame")["msg_rect"]
         self.assertIsNotNone(rect)
 
-        # Pan right with L and re-anchor with 0.
+        # Pan right via vt_pan and re-anchor with follow=True.
         self.agent_call(panel, "vt_pan", {"dx": 60})
         self.wait(lambda: not self.agent_call(panel, "snapshot")["vt_follow"])
-        self.assertIn("· pan", self.rex("capture", "-b", panel, "--trim", raw=True))
-        self.rex("send-key", "-s", self.sid, "-b", panel, "0", raw=True)
+        self.assertIn("RIGHT_EDGE", self.rex("capture", "-b", panel, "--trim", raw=True))
+        self.agent_call(panel, "vt_pan", {"follow": True})
         self.wait(lambda: self.agent_call(panel, "snapshot")["vt_follow"])
 
-        # First click full gesture (press + release) inside Message only enters Interact mode (must NOT forward).
-        self.rex("api", "call", "block.event", json.dumps({
-            "session_id": self.sid, "block_id": panel,
-            "event": {"type": "mouse", "payload": {"button": "left", "action": "press", "x": rect["x1"] + 3, "y": rect["y1"] + 1}},
-        }), raw=True)
-        self.rex("api", "call", "block.event", json.dumps({
-            "session_id": self.sid, "block_id": panel,
-            "event": {"type": "mouse", "payload": {"button": "left", "action": "release", "x": rect["x1"] + 3, "y": rect["y1"] + 1}},
-        }), raw=True)
-        self.wait(lambda: self.agent_call(panel, "snapshot")["interact"])
-        self.assertFalse(rx_log.exists() and rx_log.read_text().strip(), "first click leaked to target PTY")
-        self.assertIn("[INTERACT]", self.rex("capture", "-b", panel, "--trim", raw=True))
-
-        # Second click full gesture (press + release) inside Message (target row 2 = Beta) forwards M then lowercase m.
+        # Click inside Dev view (target row 2 = Beta) forwards SGR M then lowercase m.
         self.rex("api", "call", "block.event", json.dumps({
             "session_id": self.sid, "block_id": panel,
             "event": {"type": "mouse", "payload": {"button": "left", "action": "press", "x": rect["x1"] + 3, "y": rect["y1"] + 1}},
@@ -3949,7 +4040,7 @@ end
         }), raw=True)
         self.wait(lambda: rx_log.exists() and "5;3M" in rx_log.read_text() and "5;3m" in rx_log.read_text())
 
-        # Drive arrows, Enter, bracketed paste, confirm, Ctrl+C, then Ctrl+] to exit Interact cleanly.
+        # Drive arrows, Enter, bracketed paste, confirm, Ctrl+C, then Ctrl+] returns focus to Dev strip.
         for k in ("down", "enter"):
             self.rex("send-key", "-s", self.sid, "-b", panel, k, raw=True)
             time.sleep(0.05)
@@ -3965,40 +4056,24 @@ end
         self.assertIn("hi|中文", self.rex("capture", "-b", panel, "--trim", raw=True))
 
         self.rex("send-key", "-s", self.sid, "-b", panel, "ctrl+]", raw=True)
-        self.wait(lambda: not self.agent_call(panel, "snapshot")["interact"])
+        self.assertEqual(self.focus(), (wid, strip))
         rx_items = [json.loads(ln)["rx"] for ln in rx_log.read_text().splitlines()]
         self.assertIn("\x1b[B", rx_items)
         self.assertIn("\x1b[200~hi\n中文\x1b[201~", rx_items)
         self.assertIn("\x03", rx_items)
         self.assertNotIn("\x1d", rx_items)
 
-        # Clicking outside Message exits Interact mode too.
-        self.rex("send-key", "-s", self.sid, "-b", panel, "i", raw=True)
-        self.wait(lambda: self.agent_call(panel, "snapshot")["interact"])
-        self.rex("api", "call", "block.event", json.dumps({
-            "session_id": self.sid, "block_id": panel,
-            "event": {"type": "mouse", "payload": {"button": "left", "kind": "press", "x": 1, "y": 1}},
-        }), raw=True)
-        self.wait(lambda: not self.agent_call(panel, "snapshot")["interact"])
-
-        # m toggles live <-> steps cleanly.
-        self.rex("send-key", "-s", self.sid, "-b", panel, "m", raw=True)
-        self.wait(lambda: self.agent_call(panel, "snapshot")["message_mode"] == "steps")
-        self.rex("send-key", "-s", self.sid, "-b", panel, "m", raw=True)
-        self.wait(lambda: self.agent_call(panel, "snapshot")["message_mode"] == "live")
-
-        # Closing target while interacting forces interact=false without server warnings.
-        self.rex("send-key", "-s", self.sid, "-b", panel, "i", raw=True)
-        self.wait(lambda: self.agent_call(panel, "snapshot")["interact"])
+        # Closing target while Dev view is active forces interact=false without resizing target or server warnings.
         sz = json.loads(self.rex("block", "call", "-s", self.sid, "-b", tbid, "size", raw=True))
         self.assertEqual((sz["columns"], sz["rows"]), (100, 30))
         self.rex("window", "close", "-s", self.sid, wid_t, raw=True)
         self.wait(lambda: not self.agent_call(panel, "snapshot")["interact"])
-
-        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.rex("block", "close", "-s", self.sid, strip, raw=True)
+        self.rex("block", "close", "-s", self.sid, diff, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_agents_live_vt_o1_background_and_kitty_interact(self):
+        self.wait_for_diff_plugin()
         self.install_test_bees()
         bg_cli = self.make_fake_cli("pi",
             "import sys, time\n"
@@ -4029,41 +4104,62 @@ end
             "    sys.stdout.write('\\x1b[?1049l'); sys.stdout.flush()\n"
             "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n", "vt_kitty_echo")
 
+        wid, main = self.focus()
         _, bg_bid = self.open_agent_pane("vt-bg", bg_cli)
         _, echo_bid = self.open_agent_pane("vt-echo", echo_cli)
+
+        # 1. Standalone Kitty Agents (Session) is strictly steps-only (0 VT polls, i/m ignored, e expands).
         panel = self.invoke(action="agents_session", bid=echo_bid)["created"]
         host = panel["block_id"]
         self.wait(lambda: len(self.agents_controllers()) == 1)
         controller, = self.agents_controllers()
         self.wait_agents(controller, lambda s: len(s["items"]) == 2)
         self.agent_call(controller, "select", {"block_id": echo_bid})
-        self.wait(lambda: "ECHO_READY" in self.rex("capture", "-s", self.sid, "-b", host, "--trim", raw=True))
+        for key in ("i", "m"):
+            self.rex("send-key", "-s", self.sid, "-b", host, key, raw=True)
+        time.sleep(0.5)
+        ksnap = self.agent_call(controller, "snapshot")
+        self.assertEqual(ksnap["message_mode"], "steps")
+        self.assertFalse(ksnap["interact"])
+        self.assertEqual(ksnap["stats"]["vt_format_calls"], 0)
+        self.assertEqual(ksnap["stats"]["live_format_other"], 0)
+        self.rex("send-key", "-s", self.sid, "-b", host, "e", raw=True)
+        self.wait(lambda: self.agent_call(controller, "snapshot")["msg_expanded"])
+        self.rex("send-key", "-s", self.sid, "-b", host, "q", raw=True)
+        self.wait(lambda: not self.agents_controllers())
 
-        # Background pane never receives live VT format polling; quiet selected pane triggers 0 redraws.
-        s0 = self.agent_call(controller, "snapshot")["stats"]
-        time.sleep(1.5)
-        s1 = self.agent_call(controller, "snapshot")["stats"]
+        # 2. Layout (Dev) retains live VT + O(1) background isolation + interactive input forwarding.
+        self.rex("focus", main, raw=True)
+        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        self.wait(lambda: len(self.agents_controllers()) == 1)
+        sctrl, = self.agents_controllers()
+        self.wait_agents(sctrl, lambda s: len(s["items"]) == 2)
+        self.agent_call(sctrl, "select", {"block_id": echo_bid})
+        self.rex("send-key", "-s", self.sid, "-b", strip, "enter", raw=True)
+        self.wait(lambda: len(self.agents_layers(wid)) == 2)
+        dev_view = self.agents_layers(wid)[1]["layout"]["block_id"]
+        self.agent_call(dev_view, "resize", {"columns": 64, "rows": 20})
+        self.wait(lambda: "ECHO_READY" in self.rex("capture", "-s", self.sid, "-b", dev_view, "--trim", raw=True))
+        s0 = self.agent_call(dev_view, "snapshot")["stats"]
+        time.sleep(1.0)
+        s1 = self.agent_call(dev_view, "snapshot")["stats"]
         self.assertEqual(s1["live_format_other"], 0)
         self.assertEqual(s1["live_format_targets"].get(bg_bid, 0) - s0["live_format_targets"].get(bg_bid, 0), 0)
         self.assertEqual(s1["vt_redraws"] - s0["vt_redraws"], 0)
-
-        # Enter Interact mode via Kitty host, send text + Ctrl+C, exit via Ctrl+], toggle steps via m.
-        self.rex("send-key", "-s", self.sid, "-b", host, "i", raw=True)
-        self.wait(lambda: self.agent_call(controller, "snapshot")["interact"])
-        self.rex("send", "-s", self.sid, "-b", host, "hello", raw=True)
-        self.wait(lambda: "RX:hello" in self.rex("capture", "-s", self.sid, "-b", host, "--trim", raw=True))
-        self.rex("send-key", "-s", self.sid, "-b", host, "ctrl+c", raw=True)
-        self.wait(lambda: "GOT_CTRL_C" in self.rex("capture", "-s", self.sid, "-b", host, "--trim", raw=True))
-        self.rex("send-key", "-s", self.sid, "-b", host, "ctrl+]", raw=True)
-        self.wait(lambda: not self.agent_call(controller, "snapshot")["interact"])
-        self.rex("send-key", "-s", self.sid, "-b", host, "m", raw=True)
-        self.wait(lambda: self.agent_call(controller, "snapshot")["message_mode"] == "steps")
-        self.rex("send-key", "-s", self.sid, "-b", host, "q", raw=True)
+        self.rex("send", "-s", self.sid, "-b", dev_view, "hello", raw=True)
+        self.wait(lambda: "RX:hello" in self.rex("capture", "-s", self.sid, "-b", dev_view, "--trim", raw=True))
+        self.rex("send-key", "-s", self.sid, "-b", dev_view, "ctrl+c", raw=True)
+        self.wait(lambda: "GOT_CTRL_C" in self.rex("capture", "-s", self.sid, "-b", dev_view, "--trim", raw=True))
+        self.rex("send-key", "-s", self.sid, "-b", dev_view, "ctrl+]", raw=True)
+        self.rex("send-key", "-s", self.sid, "-b", strip, "q", raw=True)
         self.wait(lambda: not self.agents_controllers())
+        self.rex("block", "close", "-s", self.sid, diff, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_agents_live_interact_identity_and_scope_guards(self):
-        # 1. Normal agent child subprocess works; execv() into non-agent immediately blocks forwarding.
+        self.wait_for_diff_plugin()
+        # 1. Standalone board rejects interact/write/paste outright (steps-only).
+        # 2. Layout (Dev) dev_owner forwards to normal child subprocess, and blocks forwarding on execv() into non-agent.
         child_log = self.home / "pi_child.log"
         recv_log = self.home / "non_agent_recv.log"
         exec_flag = self.home / "do_exec"
@@ -4112,20 +4208,32 @@ end
             f"subprocess.call([sys.executable, {str(child_py)!r}])\n"
             f"os.execv(sys.executable, [sys.executable, {str(recv_py)!r}])\n", "pi_exec_guard")
 
-        panel = self.invoke(action="agents_session")["created"]["block_id"]
-        self.agent_call(panel, "resize", {"columns": 60, "rows": 20})
+        wid, main = self.focus()
         wid_pi, pi_bid = self.open_agent_pane("pi-guard", pi_cli)
-        self.wait_agents(panel, lambda s: any(it["block_id"] == pi_bid for it in s["items"]))
-        self.agent_call(panel, "select", {"block_id": pi_bid})
+
+        # Standalone board must reject interact/write/paste outright.
+        board = self.invoke(action="agents_session")["created"]["block_id"]
+        self.wait_agents(board, lambda s: any(it["block_id"] == pi_bid for it in s["items"]))
+        self.agent_call(board, "select", {"block_id": pi_bid})
+        self.assertFalse(self.agent_call(board, "set_interact", {"enabled": True})["ok"])
+        self.assertFalse(self.agent_call(board, "interact_write", {"data": "nope"})["ok"])
+        self.assertFalse(self.agent_call(board, "interact_paste", {"text": "nope"})["ok"])
+        self.rex("block", "close", "-s", self.sid, board, raw=True)
+
+        # Layout (Dev) dev_owner forwards to normal child subprocess and blocks immediately on execv() into non-agent.
+        self.rex("focus", main, raw=True)
+        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        self.wait_agents(strip, lambda s: any(it["block_id"] == pi_bid for it in s["items"]))
+        self.agent_call(strip, "select", {"block_id": pi_bid})
+        self.agent_call(strip, "jump", {"block_id": pi_bid})
+        self.wait(lambda: len(self.agents_layers(wid)) == 2)
+        panel = self.agents_layers(wid)[1]["layout"]["block_id"]
+        self.agent_call(panel, "resize", {"columns": 60, "rows": 20})
         self.wait(lambda: "CHILD_READY" in self.rex("capture", "-b", panel, "--trim", raw=True))
 
-        # Enter Interact and verify input reaches normal child subprocess under pi.
-        self.rex("send-key", "-s", self.sid, "-b", panel, "i", raw=True)
-        self.wait(lambda: self.agent_call(panel, "snapshot")["interact"])
         self.rex("send", "-s", self.sid, "-b", panel, "ok", raw=True)
         self.wait(lambda: child_log.exists() and b"ok" in child_log.read_bytes())
 
-        # Trigger execv into non-agent receiver; immediately send 'y' once RECEIVER_READY appears.
         exec_flag.write_text("go")
         self.wait(lambda: "RECEIVER_READY" in self.rex("capture", "-s", self.sid, "-b", pi_bid, "--trim", raw=True))
         self.rex("send-key", "-s", self.sid, "-b", panel, "y", raw=True)
@@ -4134,97 +4242,12 @@ end
         self.assertEqual(recv_log.read_bytes() if recv_log.exists() else b"", b"")
         self.assertIn("Agent exited", self.rex("capture", "-b", panel, "--trim", raw=True))
         self.rex("window", "close", "-s", self.sid, wid_pi, raw=True)
-
-        # 2. Tab-scope guard: moving agent pane to another tab while interacting blocks forwarding immediately.
-        scope_log = self.home / "scope_recv.log"
-        codex_cli = self.make_fake_cli("codex",
-            "import sys, os, tty, termios, select\n"
-            f"out = {str(scope_log)!r}\n"
-            "fd = sys.stdin.fileno()\n"
-            "old = termios.tcgetattr(fd)\n"
-            "try:\n"
-            "    tty.setraw(fd)\n"
-            "    sys.stdout.write('\\x1b]7501;state=working:app=codex\\x1b\\\\\\x1b[2J\\x1b[HSCOPE_READY\\r\\n')\n"
-            "    sys.stdout.flush()\n"
-            "    while True:\n"
-            "        r, _, _ = select.select([fd], [], [], 0.05)\n"
-            "        if not r: continue\n"
-            "        d = os.read(fd, 1024)\n"
-            "        if not d: break\n"
-            "        with open(out, 'ab') as f: f.write(d)\n"
-            "finally:\n"
-            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n", "codex_scope")
-        wid_c, c_bid = self.open_agent_pane("codex-tab", codex_cli)
-        tab_panel = self.invoke(action="agents", bid=c_bid)["created"]["block_id"]
-        self.agent_call(tab_panel, "resize", {"columns": 70, "rows": 24})
-        self.wait_agents(tab_panel, lambda s: any(it["block_id"] == c_bid for it in s["items"]))
-        self.agent_call(tab_panel, "select", {"block_id": c_bid})
-        self.wait(lambda: "SCOPE_READY" in self.rex("capture", "-b", tab_panel, "--trim", raw=True))
-        self.rex("send-key", "-s", self.sid, "-b", tab_panel, "i", raw=True)
-        self.wait(lambda: self.agent_call(tab_panel, "snapshot")["interact"])
-        # Move codex block out of tab_panel's tab into self.bid's tab, then immediately send 'z'.
-        self.rex("api", "call", "session.move_block", json.dumps({
-            "session_id": self.sid, "block_id": c_bid, "anchor_block_id": self.bid,
-            "direction": "horizontal", "side": "after",
-        }), raw=True)
-        self.rex("send-key", "-s", self.sid, "-b", tab_panel, "z", raw=True)
-        time.sleep(0.2)
-        self.assertFalse(self.agent_call(tab_panel, "snapshot")["interact"])
-        self.assertEqual(scope_log.read_bytes() if scope_log.exists() else b"", b"")
-        self.rex("block", "close", "-s", self.sid, tab_panel, raw=True)
-        self.rex("block", "close", "-s", self.sid, panel, raw=True)
-        self.rex("block", "close", "-s", self.sid, c_bid, raw=True)
-
-        # 3. Kitty host interact_write / interact_paste also reject execv() into non-agent.
-        self.install_test_bees()
-        k_exec_flag = self.home / "k_do_exec"
-        k_recv_log = self.home / "k_recv.log"
-        k_recv_py = self.home / "k_receiver.py"
-        k_recv_py.write_text(
-            "import sys, os, tty, termios, select\n"
-            f"out = {str(k_recv_log)!r}\n"
-            "fd = sys.stdin.fileno()\n"
-            "old = termios.tcgetattr(fd)\n"
-            "try:\n"
-            "    tty.setraw(fd)\n"
-            "    sys.stdout.write('\\x1b[2J\\x1b[HK_RECV_READY\\r\\n')\n"
-            "    sys.stdout.flush()\n"
-            "    while True:\n"
-            "        r, _, _ = select.select([fd], [], [], 0.05)\n"
-            "        if not r: continue\n"
-            "        d = os.read(fd, 1024)\n"
-            "        if not d: break\n"
-            "        with open(out, 'ab') as f: f.write(d)\n"
-            "finally:\n"
-            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
-        )
-        k_cli = self.make_fake_cli("pi",
-            "import os, sys, time\n"
-            f"flag = {str(k_exec_flag)!r}\n"
-            "sys.stdout.write('\\x1b]7501;state=working:app=pi\\x1b\\\\\\x1b[2J\\x1b[HK_PI_READY\\r\\n')\n"
-            "sys.stdout.flush()\n"
-            "while not os.path.exists(flag): time.sleep(0.02)\n"
-            f"os.execv(sys.executable, [sys.executable, {str(k_recv_py)!r}])\n", "k_exec_guard")
-        kwid, kbid = self.open_agent_pane("k-guard", k_cli)
-        kpanel = self.invoke(action="agents_session", bid=kbid)["created"]["block_id"]
-        self.wait(lambda: len(self.agents_controllers()) == 1)
-        kctrl, = self.agents_controllers()
-        self.wait_agents(kctrl, lambda s: any(it["block_id"] == kbid for it in s["items"]))
-        self.agent_call(kctrl, "select", {"block_id": kbid})
-        self.wait(lambda: "K_PI_READY" in self.rex("capture", "-s", self.sid, "-b", kpanel, "--trim", raw=True))
-        self.rex("send-key", "-s", self.sid, "-b", kpanel, "i", raw=True)
-        self.wait(lambda: self.agent_call(kctrl, "snapshot")["interact"])
-        k_exec_flag.write_text("go")
-        self.wait(lambda: "K_RECV_READY" in self.rex("capture", "-s", self.sid, "-b", kbid, "--trim", raw=True))
-        self.assertFalse(self.agent_call(kctrl, "interact_write", {"data": "y"})["ok"])
-        self.assertFalse(self.agent_call(kctrl, "interact_paste", {"text": "blocked"})["ok"])
-        self.assertEqual(k_recv_log.read_bytes() if k_recv_log.exists() else b"", b"")
-        self.wait(lambda: "[INTERACT]" not in self.rex("capture", "-s", self.sid, "-b", kpanel, "--trim", raw=True))
-        self.rex("send-key", "-s", self.sid, "-b", kpanel, "q", raw=True)
-        self.wait(lambda: not self.agents_controllers())
+        self.rex("block", "close", "-s", self.sid, strip, raw=True)
+        self.rex("block", "close", "-s", self.sid, diff, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_agents_live_mouse_gesture_action_and_wheel(self):
+        self.wait_for_diff_plugin()
         rx_log = self.home / "mouse_rx.jsonl"
         mouse_cli = self.make_fake_cli("pi",
             "import sys, os, tty, termios, select, json\n"
@@ -4252,15 +4275,20 @@ end
             "sys.stdout.flush()\n"
             "time.sleep(60)\n", "mouse_plain")
 
-        panel = self.invoke(action="agents_session")["created"]["block_id"]
-        self.agent_call(panel, "resize", {"columns": 60, "rows": 20})
+        wid, main = self.focus()
         _, mbid = self.open_agent_pane("mouse-on", mouse_cli)
         _, pbid = self.open_agent_pane("mouse-off", plain_cli)
         self.rex("api", "call", "block.method", json.dumps({
             "session_id": self.sid, "block_id": mbid, "method": "resize", "args": {"columns": 80, "rows": 26},
         }), raw=True)
-        self.wait_agents(panel, lambda s: len(s["items"]) == 2)
-        self.agent_call(panel, "select", {"block_id": mbid})
+        self.rex("focus", main, raw=True)
+        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        self.wait_agents(strip, lambda s: len(s["items"]) == 2)
+        self.agent_call(strip, "select", {"block_id": mbid})
+        self.agent_call(strip, "jump", {"block_id": mbid})
+        self.wait(lambda: len(self.agents_layers(wid)) == 2)
+        panel = self.agents_layers(wid)[1]["layout"]["block_id"]
+        self.agent_call(panel, "resize", {"columns": 60, "rows": 20})
         self.wait(lambda: "ROW_24" in self.rex("capture", "-b", panel, "--trim", raw=True))
         rect = self.agent_call(panel, "image_frame")["msg_rect"]
         sy = self.agent_call(panel, "snapshot")["vt_pan_y"]
@@ -4268,17 +4296,7 @@ end
         expected_tx = (cx - (rect["x1"] - 1)) + 1
         expected_ty = (cy - (rect["y1"] - 1)) + sy + 1
 
-        # First click full gesture (press -> motion -> release) MUST be swallowed completely.
-        for action, dx in (("press", 0), ("motion", 1), ("release", 1)):
-            self.rex("api", "call", "block.event", json.dumps({
-                "session_id": self.sid, "block_id": panel,
-                "event": {"type": "mouse", "payload": {"action": action, "button": "left", "x": cx + dx, "y": cy}},
-            }), raw=True)
-        self.wait(lambda: self.agent_call(panel, "snapshot")["interact"])
-        time.sleep(0.15)
-        self.assertEqual(rx_log.read_text() if rx_log.exists() else "", "", "first-click gesture leaked to target")
-
-        # Second click full gesture MUST deliver uppercase M then lowercase m.
+        # Click gesture delivers uppercase M then lowercase m.
         for action in ("press", "release"):
             self.rex("api", "call", "block.event", json.dumps({
                 "session_id": self.sid, "block_id": panel,
@@ -4302,8 +4320,9 @@ end
         self.assertIn(f"\x1b[<64;{expected_tx};{expected_ty}M", got)
         self.assertIn(f"\x1b[<65;{expected_tx};{expected_ty}M", got)
 
-        # Target without mouse reporting scrolls local Message viewport instead.
-        self.agent_call(panel, "select", {"block_id": pbid})
+        # Target without mouse reporting scrolls local Dev view viewport instead.
+        self.agent_call(strip, "select", {"block_id": pbid})
+        self.agent_call(strip, "jump", {"block_id": pbid})
         self.wait(lambda: "PLAIN_" in self.rex("capture", "-b", panel, "--trim", raw=True))
         rect2 = self.agent_call(panel, "image_frame")["msg_rect"]
         self.rex("api", "call", "block.event", json.dumps({
@@ -4311,7 +4330,8 @@ end
             "event": {"type": "wheel", "payload": {"x": rect2["x1"] + 1, "y": rect2["y1"] + 1, "delta_y": -3, "delta_x": 0}},
         }), raw=True)
         self.wait(lambda: not self.agent_call(panel, "snapshot")["vt_follow"])
-        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.rex("block", "close", "-s", self.sid, strip, raw=True)
+        self.rex("block", "close", "-s", self.sid, diff, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_agents_kitty_host_bracketed_paste_and_mouse(self):
@@ -4324,8 +4344,8 @@ end
             "old = termios.tcgetattr(fd)\n"
             "try:\n"
             "    tty.setraw(fd)\n"
-            "    sys.stdout.write('\\x1b]7501;state=working:app=pi\\x1b\\\\\\x1b[?1049h\\x1b[?2004h\\x1b[?1000;1002;1006h\\x1b[2J\\x1b[H')\n"
-            "    for i in range(1, 20): sys.stdout.write(f'KROW_{i:02d}\\r\\n')\n"
+            "    sys.stdout.write('\\x1b]7501;state=working:app=pi\\x1b\\\\\\x1b[?1049h\\x1b[?2004h\\x1b[2J\\x1b[H')\n"
+            "    sys.stdout.write('Kitty host reply line for steps mode.\\r\\n')\n"
             "    sys.stdout.flush()\n"
             "    while True:\n"
             "        r, _, _ = select.select([fd], [], [], 0.05)\n"
@@ -4334,7 +4354,7 @@ end
             "        if not d: break\n"
             "        with open(out, 'a') as f: f.write(json.dumps(d.decode('utf-8', errors='replace')) + '\\n')\n"
             "finally:\n"
-            "    sys.stdout.write('\\x1b[?1006l\\x1b[?1002l\\x1b[?1000l\\x1b[?2004l\\x1b[?1049l'); sys.stdout.flush()\n"
+            "    sys.stdout.write('\\x1b[?2004l\\x1b[?1049l'); sys.stdout.flush()\n"
             "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n", "kitty_host_pm")
 
         _, tbid = self.open_agent_pane("k-pm", target_cli)
@@ -4344,28 +4364,31 @@ end
         ctrl, = self.agents_controllers()
         self.wait_agents(ctrl, lambda s: any(it["block_id"] == tbid for it in s["items"]))
         self.agent_call(ctrl, "select", {"block_id": tbid})
-        self.wait(lambda: "KROW_" in self.rex("capture", "-s", self.sid, "-b", host, "--trim", raw=True))
+        self.wait(lambda: "Kitty host reply line" in self.rex("capture", "-s", self.sid, "-b", host, "--trim", raw=True))
 
-        # Kitty host itself must enable 1000, 1002, 1006, and 2004.
+        # Kitty host enables mouse (1000/1002/1006) and bracketed paste (2004) while running steps-only.
         modes = json.loads(self.rex("block", "call", "-s", self.sid, "-b", host, "modes", raw=True))["modes"]
         on_nums = {m["number"] for m in modes if m.get("set")}
         for num in (1000, 1002, 1006, 2004):
             self.assertIn(num, on_nums, on_nums)
+        self.assertEqual(self.agent_call(ctrl, "snapshot")["message_mode"], "steps")
+        self.assertEqual(self.agent_call(ctrl, "snapshot")["stats"]["vt_format_calls"], 0)
 
-        # Board-mode paste must be discarded (never quits host or enters interact or hits target).
+        # Board-mode paste must be drained & discarded (never quits host, never leaks to target).
         self.rex("api", "call", "block.event", json.dumps({
             "session_id": self.sid, "block_id": host,
             "event": {"type": "paste", "payload": {"text": "qix\n"}},
         }), raw=True)
         time.sleep(0.2)
+        self.assertEqual(len(self.agents_controllers()), 1)
         self.assertFalse(self.agent_call(ctrl, "snapshot")["interact"])
         self.assertEqual(rx_log.read_text() if rx_log.exists() else "", "")
 
-        # Oversized (>256 KiB) paste in Board mode MUST drain until ESC[201~ and discard completely (no 'i' leak!).
+        # Oversized (>256 KiB) paste in Board mode MUST drain until ESC[201~ and discard completely.
         oversized_lua = (
             f'local r, e = rex.call("block.method", {{ session_id = {json.dumps(self.sid)}, '
             f'block_id = {json.dumps(host)}, method = "input", '
-            'args = { parts = { { paste = string.rep("a", 262144) .. "i\\nTAIL" } } } }); '
+            'args = { parts = { { paste = string.rep("a", 262144) .. "q\\nTAIL" } } } }); '
             'assert(r and r.bytes_written and r.bytes_written > 262144, tostring(e)); return r'
         )
         res_b = self.rex("do", "-s", self.sid, "-e", oversized_lua)
@@ -4374,68 +4397,22 @@ end
         self.assertFalse(self.agent_call(ctrl, "snapshot")["interact"])
         self.assertEqual(rx_log.read_text() if rx_log.exists() else "", "")
 
-        # First click full gesture on Kitty host enters Interact and leaks 0 bytes to target.
-        rect = self.agent_call(ctrl, "image_frame")["msg_rect"]
-        sy = self.agent_call(ctrl, "snapshot")["vt_pan_y"]
-        cx, cy = rect["x1"] + 2, rect["y1"] + 1  # 0-based event coords
-        tx = (cx - (rect["x1"] - 1)) + 1
-        ty = (cy - (rect["y1"] - 1)) + sy + 1
+        # Clicking inside Message on Kitty host keeps steps-only mode and leaks 0 bytes to target.
         for action in ("press", "release"):
             self.rex("api", "call", "block.event", json.dumps({
                 "session_id": self.sid, "block_id": host,
-                "event": {"type": "mouse", "payload": {"action": action, "button": "left", "x": cx, "y": cy}},
+                "event": {"type": "mouse", "payload": {"action": action, "button": "left", "x": 5, "y": 12}},
             }), raw=True)
-        self.wait(lambda: self.agent_call(ctrl, "snapshot")["interact"])
-        self.wait(lambda: "Paste too large" not in self.rex("capture", "-s", self.sid, "-b", host, "--trim", raw=True))
         time.sleep(0.15)
-        self.assertEqual(rx_log.read_text() if rx_log.exists() else "", "", "Kitty host first click leaked")
-
-        # Oversized (>256 KiB) paste in Interact mode MUST also drain and discard completely (no partial text, no ESC[201~).
-        res_i = self.rex("do", "-s", self.sid, "-e", oversized_lua)
-        self.assertGreater(res_i["bytes_written"], 262144, res_i)
-        self.wait(lambda: "Paste too large" in self.rex("capture", "-s", self.sid, "-b", host, "--trim", raw=True), timeout=15)
-        self.assertTrue(self.agent_call(ctrl, "snapshot")["interact"])
-        self.assertEqual(rx_log.read_text() if rx_log.exists() else "", "", "oversized paste leaked in Interact mode")
-
-        # Subsequent normal multi-line paste in Interact mode preserves exact bracketed paste framing.
-        self.rex("api", "call", "block.event", json.dumps({
-            "session_id": self.sid, "block_id": host,
-            "event": {"type": "paste", "payload": {"text": "Hi\n中文"}},
-        }), raw=True)
-        self.wait(lambda: rx_log.exists() and any(
-            "\x1b[200~Hi\n中文\x1b[201~" in json.loads(ln) for ln in rx_log.read_text().splitlines()
-        ))
-        paste_got = [json.loads(ln) for ln in rx_log.read_text().splitlines()]
-        self.assertIn("\x1b[200~Hi\n中文\x1b[201~", paste_got)
-
-        # Second click full gesture + wheel on Kitty host forward exact SGR M/m and 64M.
-        for action in ("press", "release"):
-            self.rex("api", "call", "block.event", json.dumps({
-                "session_id": self.sid, "block_id": host,
-                "event": {"type": "mouse", "payload": {"action": action, "button": "left", "x": cx, "y": cy}},
-            }), raw=True)
-        self.rex("api", "call", "block.event", json.dumps({
-            "session_id": self.sid, "block_id": host,
-            "event": {"type": "wheel", "payload": {"x": cx, "y": cy, "delta_y": -3, "delta_x": 0}},
-        }), raw=True)
-        self.wait(lambda: len(rx_log.read_text().splitlines()) >= 4)
-        all_got = [json.loads(ln) for ln in rx_log.read_text().splitlines()]
-        self.assertIn(f"\x1b[<0;{tx};{ty}M", all_got)
-        self.assertIn(f"\x1b[<0;{tx};{ty}m", all_got)
-        self.assertIn(f"\x1b[<64;{tx};{ty}M", all_got)
-
-        # Clicking outside Message exits Interact mode via Kitty host.
-        for action in ("press", "release"):
-            self.rex("api", "call", "block.event", json.dumps({
-                "session_id": self.sid, "block_id": host,
-                "event": {"type": "mouse", "payload": {"action": action, "button": "left", "x": 0, "y": 0}},
-            }), raw=True)
-        self.wait(lambda: not self.agent_call(ctrl, "snapshot")["interact"])
+        self.assertFalse(self.agent_call(ctrl, "snapshot")["interact"])
+        self.assertEqual(self.agent_call(ctrl, "snapshot")["stats"]["vt_format_calls"], 0)
+        self.assertEqual(rx_log.read_text() if rx_log.exists() else "", "")
         self.rex("send-key", "-s", self.sid, "-b", host, "q", raw=True)
         self.wait(lambda: not self.agents_controllers())
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_agents_live_vt_size_refresh_without_event_and_cjk_left_crop(self):
+        self.wait_for_diff_plugin()
         rx_log = self.home / "cjk_crop_rx.jsonl"
         cjk_cli = self.make_fake_cli("pi",
             "import sys, os, tty, termios, select, json\n"
@@ -4457,19 +4434,24 @@ end
             "    sys.stdout.write('\\x1b[?1006l\\x1b[?1000l\\x1b[?1049l'); sys.stdout.flush()\n"
             "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n", "cjk_crop_cli")
 
-        panel = self.invoke(action="agents_session")["created"]["block_id"]
-        self.agent_call(panel, "resize", {"columns": 60, "rows": 24})
+        wid, main = self.focus()
         _, tbid = self.open_agent_pane("cjk-crop", cjk_cli)
         self.rex("api", "call", "block.method", json.dumps({
             "session_id": self.sid, "block_id": tbid, "method": "resize", "args": {"columns": 80, "rows": 24},
         }), raw=True)
-        self.wait_agents(panel, lambda s: any(it["block_id"] == tbid for it in s["items"]))
-        self.agent_call(panel, "select", {"block_id": tbid})
+        self.rex("focus", main, raw=True)
+        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        self.wait_agents(strip, lambda s: any(it["block_id"] == tbid for it in s["items"]))
+        self.agent_call(strip, "select", {"block_id": tbid})
+        self.agent_call(strip, "jump", {"block_id": tbid})
+        self.wait(lambda: len(self.agents_layers(wid)) == 2)
+        panel = self.agents_layers(wid)[1]["layout"]["block_id"]
+        self.agent_call(panel, "resize", {"columns": 60, "rows": 24})
         self.wait(lambda: "BBBBBBBB" in self.rex("capture", "-b", panel, "--trim", raw=True))
         rect = self.agent_call(panel, "image_frame")["msg_rect"]
         self.assertIsNotNone(rect)
 
-        # Issue #5: terminal.size_changed is dropped by before_server_start wrapper.
+        # terminal.size_changed is dropped by before_server_start wrapper.
         # Resize target 80x24 -> 120x40; after >1s polling, vt_pan clamps to real (120-w, 40-h), NOT (80-w, 24-h).
         self.rex("api", "call", "block.method", json.dumps({
             "session_id": self.sid, "block_id": tbid, "method": "resize", "args": {"columns": 120, "rows": 40},
@@ -4478,9 +4460,9 @@ end
         panned = self.agent_call(panel, "vt_pan", {"dx": 999, "dy": 999})
         self.assertEqual((panned["vt_pan_x"], panned["vt_pan_y"]), (120 - rect["w"], 40 - rect["h"]), panned)
 
-        # Issue #6: pan to exact sx=8, sy=0 so '测' (cols 7..8) straddles the left crop edge.
+        # Pan to exact sx=8, sy=0 so '测' (cols 7..8) straddles the left crop edge.
         self.agent_call(panel, "vt_pan", {"follow": True})
-        self.rex("send-key", "-s", self.sid, "-b", panel, "shift+l", raw=True)
+        self.agent_call(panel, "vt_pan", {"dx": 8, "dy": 0})
         self.wait(lambda: self.agent_call(panel, "snapshot")["vt_pan_x"] == 8)
         cap_lines = self.rex("capture", "-b", panel, "--trim", raw=True).splitlines()
         row0 = cap_lines[rect["y1"] - 1]
@@ -4488,9 +4470,7 @@ end
         self.assertTrue(row0.startswith(" 试0123456789"), f"row0 shifted: {row0!r}")
         self.assertTrue(row1.startswith("123456789"), f"row1 mismatch: {row1!r}")
 
-        # Enter Interact with 'i', click visible '0' (viewport col 3, row 0) -> target MUST receive SGR col 12 (NOT 13).
-        self.rex("send-key", "-s", self.sid, "-b", panel, "i", raw=True)
-        self.wait(lambda: self.agent_call(panel, "snapshot")["interact"])
+        # Click visible '0' (viewport col 3, row 0) -> target MUST receive SGR col 12 (NOT 13).
         click_x = (rect["x1"] - 1) + 3
         click_y = rect["y1"] - 1
         for action in ("press", "release"):
@@ -4501,7 +4481,8 @@ end
         self.wait(lambda: rx_log.exists() and len(rx_log.read_text().splitlines()) >= 2)
         got = [json.loads(ln) for ln in rx_log.read_text().splitlines()]
         self.assertEqual(got[:2], ["\x1b[<0;12;1M", "\x1b[<0;12;1m"], got)
-        self.rex("block", "close", "-s", self.sid, panel, raw=True)
+        self.rex("block", "close", "-s", self.sid, strip, raw=True)
+        self.rex("block", "close", "-s", self.sid, diff, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
 

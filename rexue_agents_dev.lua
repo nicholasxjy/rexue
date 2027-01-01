@@ -103,6 +103,7 @@ function M.bind(inst, strip)
   local item = link and link.block_id == inst.block_id and link.target
   if not item then return end
   inst.items, inst.selected_id = { item }, item.block_id
+  inst.message_mode = "live"
   inst.interact, inst.interact_target, inst.notice = true, item, nil
   inst.vt_cache, inst.vt_order, inst.vt_next_poll = {}, {}, 0
   inst.vt_follow, inst.vt_pan_x, inst.vt_pan_y = true, 0, 0

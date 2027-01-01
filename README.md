@@ -7,8 +7,8 @@ A Rex Lua extension for opening Git projects, managing worktrees in tabs, inspec
 | **Projects** | `rexue_projects` | Open a Git repository in a new Rex session |
 | **Worktrees** | `rexue_worktrees` | Switch, create, or delete Git worktrees as tabs |
 | **Diff** | `rexue_diff` | Read-only repository diff in a right split pane |
-| **Agents** | `rexue_agents` | Live coding agent board for the current tab |
-| **Agents (Session)** | `rexue_agents_session` | Live coding agent board for the current session |
+| **Agents** | `rexue_agents` | Coding agent board for the current tab |
+| **Agents (Session)** | `rexue_agents_session` | Coding agent board for the current session |
 | **Agents (All)** | `rexue_agents_all` | Floating coding agent board across all sessions |
 | **Layout (Dev)** | `rexue_layout_dev` | Switch session agents above the current workspace (80% width) with a full-height **Diff** (20%) |
 | **Notes** | `rexue_notes` | Two-page Markdown notes list, preview, and editor in a floating pane |
@@ -129,9 +129,8 @@ Diff checks Git status and the active worktree file about every half second. It 
 ![Rexue Agents live dashboard](docs/agents-board.png)
 
 - **Detection**: Matches `pi`, `agy` (`antigravity` / `antigravity-cli`), `codex`, `claude` (`claude-code`), `opencode`, and `grok` (`grok-<ver>-*`, `grok-build-cli`) via live process tree, using OSC 7501 (`program_status`) with conservative active-viewport terminal-text fallback.
-- **Live terminal** opens by default in **Message**. It follows the selected agent's cursor or the bottom of the screen without resizing the target terminal. The view preserves ANSI, 256-color and truecolor text. Undercurl appears as an underline. Underline color, hyperlinks, blink and inline Kitty graphics are unsupported. Press `i` or click inside the live terminal to interact. The first click focuses the terminal and subsequent clicks are forwarded. Press `Ctrl+]` to return to the board.
-- **Steps** is the read-only timeline. Press `m` to switch views. Steps samples the selected pane every half second and shows replies, tool calls with results, thinking, permission prompts and errors in terminal theme colors. For local Claude sessions, it also reads JSONL when it can verify the PID, working directory and session. Prompts and stalled tasks stay visible above the scrolling history. On compact panes, **Activity** gives up rows first to keep **Message** readable.
-- **Theme**: All Agents panels (board, **Steps**, help overlay, footer, and **Layout (Dev)** strip/bar) inherit the terminal theme palette dynamically, keeping default backgrounds and mapping semantic roles and agent identities to ANSI colors (`1–6` on light themes, `9–14` on dark themes). Target terminal truecolor inside the live **Message** stream and optional Kitty PNG icons remain untouched.
+- **Message (Steps)** is the read-only timeline for standalone boards. It samples only the selected pane every half second and keeps the agent's replies as the main content, collapsing thinking phases and tool calls into a compact 1-line summary (`◌` thinking count + `⚙` tool pass/fail/running counts) while keeping permission prompts, errors (including failed tools), and stalled tasks visible. Press `e` to expand or collapse individual tool calls and details, and `[` / `]` or `PgUp` / `PgDn` to scroll long replies. For local Claude sessions, it also reads JSONL when it can verify the PID, working directory, and session. On compact panes, **Activity** gives up rows first to keep **Message** readable. (Interactive live VT forwarding lives exclusively in **Layout (Dev)**.)
+- **Theme**: All Agents panels (board, **Message**, help overlay, footer, and **Layout (Dev)** strip/bar) inherit the terminal theme palette dynamically, keeping default backgrounds and mapping semantic roles and agent identities to ANSI colors (`1–6` on light themes, `9–14` on dark themes). The selected agent uses high-contrast reverse highlights on Roster card headers, Activity rows, and compact rows without touching optional Kitty PNG icon cells.
 - **Urgency & lifecycle**: Sorted `blocked > error > working > done > idle > unknown`. Unread `done` and exited `error` rows remain until jumped (`Enter`) or dismissed (`x`); switches to a compact list below 28 columns.
 
 | Key / Input | Action |
@@ -139,14 +138,11 @@ Diff checks Git status and the active worktree file about every half second. It 
 | `←` / `→`, `h` / `l`, `j` / `k` | Select previous / next agent |
 | `↑` / `↓` | Move by card row (or 1 row in compact list) |
 | `Enter` | Recheck live state, clear unread, and focus target pane |
-| `m` | Switch between the live terminal and Steps |
-| `i` / Click live terminal | Enter Interact mode |
-| `Ctrl+]` / Click outside | Exit Interact mode and return to the board |
-| `H` / `J` / `K` / `L`, `PgUp` / `PgDn`, `0` | Pan or scroll the live terminal, or resume following with `0` |
-| `[` / `]`, `PgUp` / `PgDn`, `e` | Scroll Steps by line or page, or expand and collapse tool details and replies with `e` |
-| Mouse | Click a card to select, double-click to jump, or use the wheel to move selection or scroll the live terminal |
+| `[` / `]`, `PgUp` / `PgDn` | Scroll replies and steps by line or page |
+| `e` | Expand or collapse individual tool calls, thinking, and details |
+| Mouse | Click a card or activity row to select, double-click to jump, or use the wheel to move selection |
 | `d` / `x` / `r` | Toggle details · dismiss unread/exited error · refresh |
-| `?` / `Esc` / `q` | Toggle help · close help → reset Steps scroll and expansion → close details → close floating **Agents (All)** · close pane |
+| `?` / `Esc` / `q` | Toggle help · close help → reset scroll and expansion → close details → close floating **Agents (All)** · close pane |
 
 ### Layout (Dev)
 
@@ -213,6 +209,6 @@ python3 tests/notes_markdown.py
 
 1. **Projects & Worktrees**: Open a project; create, reuse, and delete a worktree (confirm branch preserved and **← Back** creates nothing).
 2. **Diff**: Scroll down in a patch, focus the adjacent terminal, then save several edits to the same file, including an equal-length replacement. Check that the preview updates without input, flicker, focus changes, or scroll jumps. Verify that `git add` and `git restore` update the list and `r` still works. Check grouped/combined scopes, resize across `104 → 103 → 79 → 40 → 180` cols, `b`/`/`/`v`/`z`, horizontal `◂`/`▸`, drag preview, and overview rail. In `auto`, switch between two dark themes, then two light themes, then back to the original dark theme with Diff open. Check gutters, syntax, word highlights, and conflict markers in unified and side-by-side views. Use `c` to check both built-in themes and return to `auto`.
-3. **Agents**: Open tab/session/floating all scopes (with and without `rexue_bees.json`) side by side with a live agent pane. Switch between dark and light terminal themes (and two distinct palettes of each) with the board, help overlay, compact list, and **Layout (Dev)** strip/bar open to confirm all UI chrome, sprites, and labels follow the terminal theme. Check live **Message** stream fidelity (24-bit colors, CJK alignment, cursor, `undercurl` → `underline`, original agent size unchanged), `i` / first-click focus-only → second-click forwarding / typing / paste / `Ctrl+C` → `Ctrl+]` exit, `m` toggle between **live** and **steps**, `H`/`J`/`K`/`L` pan + `0` follow, `d` details, `Enter` jump (including renamed tab & cross-session close), wheel scrolling, `?`, and `Esc`.
+3. **Agents**: Open tab/session/floating all scopes (with and without `rexue_bees.json`) side by side with a live agent pane. Switch between dark and light terminal themes (and two distinct palettes of each) with the board, help overlay, compact list, and **Layout (Dev)** strip/bar open to confirm all UI chrome, selected-agent highlights (Roster card headers, Activity rows, compact rows), sprites, and labels follow the terminal theme without overlapping Kitty PNG icons. Check **Message** collapsed thinking/tool summaries + full CJK/ASCII reply wrapping, pinned prompts/errors/stalls, `[` / `]` / `PgUp` / `PgDn` scrolling, `e` expand/collapse, `d` details, `Enter` jump (including renamed tab & cross-session close), wheel selection, `?`, and `Esc`.
 4. **Notes**: Check floating Page 1 → Page 2 flow, CJK editing/wrapping at narrow widths (`24`, `32`, `40`), delete/undo, `c` light/dark toggle, and `rex notes` reuse.
 5. **Layout (Dev)**: Arrange a split tab while another tab already shows Diff. Check initial terminal focus, 80/20 width and 15/85 height. With and without `rexue_bees.json`, resize across `80×24`, `120×40`, `180×50`, `240×60` with 0, 1, 5, 10, 20 and 50 session agents. Check wrapping, duplicate names, row navigation and overflow. Switch between two agents via `Enter` and `Ctrl+]`, type and paste, and verify the active tab, other terminals and Diff stay put. Use `Esc` in the strip to reveal the original splits. Drag both borders and re-run after a config reload; check proportions, focus and no duplicates.

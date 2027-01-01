@@ -17,8 +17,6 @@ local current_scheme = nil
 local cur_width, cur_height = nil, nil
 local last_detail_open = false
 local last_msg_expanded = false
-local last_message_mode = "live"
-local is_interact = false
 local needs_redraw = false
 local ESC, ST = "\27", "\27\\"
 local function apc(command)
@@ -114,11 +112,6 @@ local function open_controller(sid_for_ctrl, wid_for_ctrl)
       session_id = sid_for_ctrl, block_id = bid, method = "toggle_detail",
     })
   end
-  if last_message_mode and last_message_mode ~= "live" then
-    rex.call("block.method", {
-      session_id = sid_for_ctrl, block_id = bid, method = "set_message_mode", args = { mode = last_message_mode },
-    })
-  end
   if last_msg_expanded then
     rex.call("block.method", {
       session_id = sid_for_ctrl, block_id = bid, method = "toggle_expand",
@@ -146,7 +139,6 @@ local function migrate_controller(new_sid)
             old_selected = snap.selected_id
             if type(snap.detail_open) == "boolean" then last_detail_open = snap.detail_open end
             if type(snap.msg_expanded) == "boolean" then last_msg_expanded = snap.msg_expanded end
-            if snap.message_mode == "live" or snap.message_mode == "steps" then last_message_mode = snap.message_mode end
           end
         end
       end
@@ -413,10 +405,6 @@ local function run()
     if now >= next_draw or not last then
       local frame = controller_method("image_frame")
       if frame then
-        is_interact = (frame.interact == true)
-        if frame.message_mode == "live" or frame.message_mode == "steps" then
-          last_message_mode = frame.message_mode
-        end
         local seq, draw_seq = frame.seq, frame.draw_seq
         local slots = rex.json.encode(frame.images)
         if not last or seq == nil or seq ~= last_seq or draw_seq ~= last_draw_seq or slots ~= last_slots then
@@ -428,12 +416,11 @@ local function run()
           end
         end
       end
-      next_draw = now + (is_interact and 0.06 or 0.3)
+      next_draw = now + 0.3
     end
     local MAX_PASTE_BYTES = 262144
     local PASTE_END = { 27, 91, 50, 48, 49, 126 } -- "\27[201~"
     local function drain_bracketed_paste()
-      local buf = {}
       local total = 0
       local match = 0
       local oversized = false
@@ -458,9 +445,6 @@ local function run()
             total = total + 1
             if total > MAX_PASTE_BYTES + #PASTE_END then
               oversized = true
-              buf = nil
-            else
-              buf[#buf + 1] = byte
             end
           end
           if match == #PASTE_END then
@@ -474,24 +458,10 @@ local function run()
         last, last_seq, last_draw_seq, next_draw = nil, nil, nil, 0
         return
       end
-      local text = ""
-      if not oversized then
-        text = table.concat(buf):sub(1, -#PASTE_END - 1)
-        if #text > MAX_PASTE_BYTES then
-          oversized = true
-        end
-      end
       if oversized then
         notice = "Paste too large (>256 KiB), discarded"
         last, last_seq, last_draw_seq, next_draw = nil, nil, nil, 0
         return
-      end
-      if is_interact and text ~= "" then
-        local pr = controller_method("interact_paste", { text = text })
-        if pr and pr.ok == false then
-          is_interact = false
-        end
-        notice, last, last_seq, last_draw_seq, next_draw = nil, nil, nil, nil, 0
       end
     end
     local function handle_sgr_mouse(seq)
@@ -519,9 +489,6 @@ local function run()
           local payload = { x = x0, y = y0, delta_y = dy, delta_x = dx }
           if mods then payload.mods = mods end
           controller_event({ type = "wheel", payload = payload })
-        elseif dx ~= 0 then
-          local wr = controller_method("interact_wheel", { x = cx, y = cy, delta_x = dx, delta_y = 0, mods = mods })
-          if wr and wr.ok == false and is_interact then is_interact = false end
         end
         notice, last, last_seq, last_draw_seq, next_draw = nil, nil, nil, nil, 0
         return true
@@ -533,81 +500,10 @@ local function run()
       local payload = { action = action, button = button, x = x0, y = y0 }
       if mods then payload.mods = mods end
       controller_event({ type = "mouse", payload = payload })
-      if action == "press" or action == "release" then
-        local fr = controller_method("image_frame")
-        if fr then is_interact = (fr.interact == true) end
-      end
       notice, last, last_seq, last_draw_seq, next_draw = nil, nil, nil, nil, 0
       return true
     end
-    local function handle_interact_key(k0)
-      local raw_seq = k0
-      if k0 == ESC then
-        local seq = tty:read(1) or ""
-        if seq == "" then
-          raw_seq = ESC
-        elseif seq == "[" or seq == "O" then
-          repeat
-            local byte = tty:read(1)
-            if not byte then break end
-            seq = seq .. byte
-          until byte:match("[@-~]") or #seq > 32
-          theme(seq)
-          if seq == "[200~" then
-            drain_bracketed_paste()
-            return
-          elseif handle_sgr_mouse(seq) then
-            return
-          elseif seq:match("^%[93;5[:%d]*u$") then
-            controller_method("set_interact", { enabled = false })
-            is_interact = false
-            notice, last, last_seq, last_draw_seq, next_draw = nil, nil, nil, nil, 0
-            return
-          elseif seq:match("^%[%?997;[12]n$") then
-            return
-          else
-            raw_seq = ESC .. seq
-          end
-        elseif seq == "_" or seq == "]" or seq == "P" then
-          local prev = ""
-          for _ = 1, 256 do
-            local byte = tty:read(1)
-            if not byte or byte == "\7" or (prev == ESC and byte == "\\") then break end
-            prev = byte
-          end
-          return
-        else
-          raw_seq = ESC .. seq
-        end
-      elseif k0 == "\29" then
-        controller_method("set_interact", { enabled = false })
-        is_interact = false
-        notice, last, last_seq, last_draw_seq, next_draw = nil, nil, nil, nil, 0
-        return
-      else
-        local b0 = k0:byte(1)
-        if b0 and b0 >= 0xC2 and b0 <= 0xF4 then
-          local need = (b0 >= 0xF0 and 3) or (b0 >= 0xE0 and 2) or 1
-          for _ = 1, need do
-            local cont = tty:read(1)
-            if not cont then break end
-            raw_seq = raw_seq .. cont
-          end
-        end
-      end
-      if raw_seq and raw_seq ~= "" then
-        local wr = controller_method("interact_write", { data = raw_seq })
-        if wr and wr.ok == false then
-          is_interact = false
-        end
-        notice, last, last_seq, last_draw_seq, next_draw = nil, nil, nil, nil, 0
-      end
-    end
     local key = tty:read(1)
-    if key and is_interact then
-      handle_interact_key(key)
-      key = nil
-    end
     if key == "q" or key == "\3" then break end
     if key == ESC then
       local seq = tty:read(1) or ""
@@ -656,7 +552,7 @@ local function run()
       last, last_seq, last_draw_seq = nil, nil, nil
     elseif key == "\27" then
       local snap = controller_method("snapshot")
-      local reset_message = snap and snap.message_mode == "steps" and (snap.msg_scrolled or snap.msg_expanded)
+      local reset_message = snap and (snap.msg_scrolled or snap.msg_expanded)
       if dev_main then
         controller_method("write", { data = "\27" })
       elseif snap and (snap.help_open or reset_message or snap.detail_open) then
@@ -672,24 +568,9 @@ local function run()
       elseif (snap and snap.scope == "all") or (not snap and scope == "all") then
         break
       end
-    elseif key == "i" and not dev_main then
-      local res = controller_method("set_interact", { enabled = true })
-      is_interact = (res and res.interact == true) or false
-      if is_interact then last_message_mode = "live" end
-      notice, last, last_seq, last_draw_seq, next_draw = nil, nil, nil, nil, 0
-    elseif key == "m" and not dev_main then
-      local next_mode = (last_message_mode == "live") and "steps" or "live"
-      local res = controller_method("set_message_mode", { mode = next_mode })
-      if res and (res.message_mode == "live" or res.message_mode == "steps") then
-        last_message_mode = res.message_mode
-      else
-        last_message_mode = next_mode
-      end
-      notice, last, last_seq, last_draw_seq, next_draw = nil, nil, nil, nil, 0
-    elseif key and (#key > 1 or key:match("[hjklHJKL0rdxe%[%]?]")) then
-      -- The controller routes board keys using its current mode, which can change between frames.
-      if key == "d" then last_detail_open = not last_detail_open end
-      if key == "e" and last_message_mode == "steps" then last_msg_expanded = not last_msg_expanded end
+    elseif key and (#key > 1 or key:match("[hjklrdxe%[%]?]")) then
+      if key == "d" and not dev_main then last_detail_open = not last_detail_open end
+      if key == "e" and not dev_main then last_msg_expanded = not last_msg_expanded end
       controller_method("write", { data = key })
       notice, last, last_seq, last_draw_seq = nil, nil, nil, nil
     end

@@ -1652,6 +1652,359 @@ class AgentsSteps(RexueBase):
               "split-frame dwell inverted reply and tool")
         """)
 
+    def test_summary_thinking_stability_phase_boundaries_and_turn_reset(self):
+        self.check(r"""
+            -- Nil state still produces a valid zeroed summary.
+            local d_nil = steps.build_digest(nil, { agent = "pi", state = "idle", source = "L1", msg = "" }, 10)
+            assert(d_nil.summary and d_nil.summary.thinking.count == 0 and d_nil.summary.thinking.active == false)
+            assert(d_nil.summary.tools.total == 0 and d_nil.summary.replies == 0)
+
+            -- 0.5s spinner ticks + 1-frame blank blink + 7-read batch with bottom spinner all stay thinking.count == 1.
+            local st = steps.new_state({ dwell_sec = 0 })
+            local item = { agent = "agy", state = "working", source = "L1" }
+            steps.ingest_l1(st, { state = "working", title = "Audit" }, 100)
+            assert(steps.ingest_frame(st, "agy", "▸ Reading a.lua\n⠋ Thinking... (1s)", 100.0))
+            local d0 = steps.build_digest(st, item, 100.0)
+            assert(d0.summary.thinking.count == 1 and d0.summary.thinking.active == true)
+            local fp0 = d0.meta.fp
+
+            -- Repeated 0.5s spinner ticks: zero inflation, zero fp churn.
+            assert(not steps.ingest_frame(st, "agy", "▸ Reading a.lua\n⠙ Thinking... (1.5s)", 100.5))
+            assert(not steps.ingest_frame(st, "agy", "▸ Reading a.lua\n⠹ Thinking... (2.0s)", 101.0))
+            assert(steps.fingerprint(st, item, 101.0) == fp0, "spinner tick churned fp")
+
+            -- Transient 1-frame blank blink must not inflate thinking count or churn fp.
+            assert(not steps.ingest_frame(st, "agy", "", 101.5))
+            assert(not steps.ingest_frame(st, "agy", "▸ Reading a.lua\n⠸ Thinking... (2.5s)", 102.0))
+            assert(steps.build_digest(st, item, 102.0).summary.thinking.count == 1)
+            assert(steps.fingerprint(st, item, 102.0) == fp0)
+
+            -- 7 consecutive unsettled Read frames with persistent bottom spinner stay 1 thinking burst.
+            local lines = { "▸ Reading a.lua" }
+            for idx, name in ipairs({ "b.lua", "c.lua", "d.lua", "e.lua", "f.lua", "g.lua" }) do
+              lines[#lines + 1] = "▸ Reading " .. name
+              steps.ingest_frame(st, "agy", table.concat(lines, "\n") .. "\n⠼ Working... (" .. tostring(idx + 3) .. "s)", 102.0 + idx * 0.5)
+            end
+            local d_reads = steps.build_digest(st, item, 106.0)
+            assert(d_reads.summary.thinking.count == 1, "read batch inflated thinking: " .. d_reads.summary.thinking.count)
+            assert(d_reads.summary.tools.total == 7 and d_reads.summary.tools.ok == 7)
+
+            -- Settled tool result + subsequent spinner opens thinking phase #2.
+            lines[#lines + 1] = "▸ Running command: pytest tests/a.py"
+            lines[#lines + 1] = "10 passed in 1.2s"
+            steps.ingest_frame(st, "agy", table.concat(lines, "\n") .. "\n⠴ Working... (7s)", 107.0)
+            local d_p2 = steps.build_digest(st, item, 107.0)
+            assert(d_p2.summary.thinking.count == 2, "expected thinking=2 after settled tool, got " .. d_p2.summary.thinking.count)
+
+            -- New assistant_reply + subsequent spinner opens thinking phase #3.
+            lines[#lines + 1] = ""
+            lines[#lines + 1] = "I found the root cause and will patch it now."
+            steps.ingest_frame(st, "agy", table.concat(lines, "\n") .. "\n⠦ Working... (8s)", 108.0)
+            local d_p3 = steps.build_digest(st, item, 108.0)
+            assert(d_p3.summary.thinking.count == 3, "expected thinking=3 after reply, got " .. d_p3.summary.thinking.count)
+
+            -- Spinner-only arrival when non-spinner content is unchanged still opens a thinking phase.
+            local st_sp = steps.new_state({ dwell_sec = 0 })
+            steps.ingest_frame(st_sp, "codex", "• Ran pytest tests\n  └ 5 passed", 10)
+            assert(steps.build_digest(st_sp, { agent = "codex", state = "working", source = "L1" }, 10).summary.thinking.count == 0)
+            assert(steps.ingest_frame(st_sp, "codex", "• Ran pytest tests\n  └ 5 passed\n⠋ Working (1s)", 11))
+            local d_sp = steps.build_digest(st_sp, { agent = "codex", state = "working", source = "L1" }, 11)
+            assert(d_sp.summary.thinking.count == 1 and d_sp.summary.thinking.active == true)
+            assert(not steps.ingest_frame(st_sp, "codex", "• Ran pytest tests\n  └ 5 passed\n⠙ Working (2s)", 12))
+
+            -- Done state clears active thinking; L1 done -> working resets turn thinking count to 0.
+            steps.ingest_l1(st, { state = "done", msg = "Done" }, 110)
+            local d_done = steps.build_digest(st, { agent = "agy", state = "done", source = "L1" }, 110)
+            assert(d_done.summary.thinking.active == false and d_done.summary.thinking.count == 3)
+            steps.ingest_l1(st, { state = "working", title = "Next" }, 120)
+            local d_reset = steps.build_digest(st, { agent = "agy", state = "working", source = "L1" }, 120)
+            assert(d_reset.summary.thinking.count == 0 and d_reset.summary.tools.total == 0)
+        """)
+
+    def test_summary_claude_jsonl_thinking_and_hybrid_dedup(self):
+        self.check(r"""
+            local home = rex.fs.home_dir()
+            local repo = home .. "/think-repo"
+            local enc = repo:gsub("[/_%.]", "-")
+            rex.fs.mkdir(home .. "/.claude/sessions")
+            rex.fs.mkdir(home .. "/.claude/projects/" .. enc)
+
+            -- 1. Pure Claude JSONL: thinking -> tool_use -> tool_result -> redacted_thinking -> text => thinking.count == 2
+            local j1 = home .. "/.claude/projects/" .. enc .. "/th1.jsonl"
+            rex.fs.write(home .. "/.claude/sessions/8101.json", rex.json.encode({ pid = 8101, sessionId = "th1", cwd = repo }))
+            rex.fs.write(j1, table.concat({
+              rex.json.encode({ type = "assistant", message = { content = {
+                { type = "thinking", thinking = "Inspecting tests first..." },
+                { type = "tool_use", id = "tu1", name = "Read", input = { file_path = "a.lua" } },
+              } } }),
+              rex.json.encode({ type = "user", message = { content = {
+                { type = "tool_result", tool_use_id = "tu1", content = "ok", is_error = false },
+              } } }),
+              rex.json.encode({ type = "assistant", message = { content = {
+                { type = "redacted_thinking", data = "opaque" },
+                { type = "text", text = "Read completed cleanly." },
+              } } }),
+            }, "\n") .. "\n")
+
+            local st1 = steps.new_state({ dwell_sec = 0 })
+            local it1 = { agent = "claude", pid = 8101, cwd = repo, state = "done", source = "L1" }
+            assert(steps.ingest_local_stream(st1, it1, 10, { home_dir = home }))
+            local d1 = steps.build_digest(st1, it1, 10)
+            assert(d1.summary.thinking.count == 2 and d1.summary.thinking.active == false,
+              "expected 2 JSONL thinking phases, got " .. d1.summary.thinking.count)
+            assert(d1.summary.tools.total == 1 and d1.summary.tools.ok == 1 and d1.summary.replies == 1)
+            -- Internal thinking_phase must NOT leak into legacy digest.blocks.
+            assert(#d1.blocks == 2 and d1.blocks[1].type == "tool_call" and d1.blocks[2].type == "assistant_reply")
+
+            -- 2. Hybrid TUI-first then JSONL: must pair to thinking.count == 1 (zero double-count).
+            local j2 = home .. "/.claude/projects/" .. enc .. "/th2.jsonl"
+            rex.fs.write(home .. "/.claude/sessions/8102.json", rex.json.encode({ pid = 8102, sessionId = "th2", cwd = repo }))
+            rex.fs.write(j2, rex.json.encode({ type = "assistant", message = { content = {
+              { type = "thinking", thinking = "Planning read..." },
+              { type = "tool_use", id = "tu2", name = "Read", input = { file_path = "a.lua" } },
+            } } }) .. "\n")
+            local st2 = steps.new_state({ dwell_sec = 0 })
+            local it2 = { agent = "claude", pid = 8102, cwd = repo, state = "working", source = "L1" }
+            steps.ingest_frame(st2, "claude", "⠋ Thinking… (1s)\n⏺ Read(a.lua)", 20)
+            steps.ingest_local_stream(st2, it2, 21, { home_dir = home })
+            local d2 = steps.build_digest(st2, it2, 21)
+            assert(d2.summary.thinking.count == 1, "TUI-first hybrid double-counted thinking: " .. d2.summary.thinking.count)
+            assert(d2.summary.tools.total == 1)
+
+            -- 3. Hybrid JSONL-first then TUI: must pair to thinking.count == 1 (zero double-count).
+            local st3 = steps.new_state({ dwell_sec = 0 })
+            steps.ingest_local_stream(st3, it2, 30, { home_dir = home })
+            steps.ingest_frame(st3, "claude", "⏺ Read(a.lua)\n⠋ Thinking… (1s)", 31)
+            local d3 = steps.build_digest(st3, it2, 31)
+            assert(d3.summary.thinking.count == 1, "JSONL-first hybrid double-counted thinking: " .. d3.summary.thinking.count)
+            assert(d3.summary.tools.total == 1)
+        """)
+
+    def test_summary_tool_aggregation_invariants_and_done_running_settlement(self):
+        self.check(r"""
+            -- Read x3 (merged in digest.blocks) + Edit + Bash(fail) + standalone error_block + Bash(running).
+            local st = steps.new_state({ dwell_sec = 0 })
+            steps.ingest_frame(st, "pi", table.concat({
+              "Error: disk quota warning",
+              "  │ ✓ Read a.lua",
+              "  │ ✓ Read b.lua",
+              "  │ ✓ Read c.lua",
+              "  │ ✓ Edit a.lua",
+              "  ┃ ✗ Bash",
+              "  ┃ $ make test",
+              "  ┃ Error: unit test failed",
+              "  │ ● Bash pytest tests/slow.py",
+            }, "\n"), 10)
+
+            local d_work = steps.build_digest(st, { agent = "pi", state = "working", source = "L1" }, 10)
+            -- digest.blocks folds Read x3 into 1 display block, while summary counts all 6 invocations pre-merge.
+            assert(d_work.blocks[1].type == "error_block" and d_work.blocks[1].tool_id == nil)
+            assert(d_work.blocks[2].name == "Read" and d_work.blocks[2].count == 3)
+            local t = d_work.summary.tools
+            assert(t.total == 6 and t.ok == 4 and t.fail == 1 and t.running == 1,
+              string.format("bad tools summary: total=%d ok=%d fail=%d run=%d", t.total, t.ok, t.fail, t.running))
+            assert(t.total == t.ok + t.fail + t.running)
+            assert(t.active_label == "Bash pytest tests/slow.py", tostring(t.active_label))
+            -- 2 error_blocks (1 paired + 1 standalone), neither inflates tools.fail!
+            assert(d_work.summary.errors == 2, "expected 2 errors, got " .. d_work.summary.errors)
+
+            -- When turn finishes (done/idle), lingering running tool never produces a phantom running count.
+            local d_done = steps.build_digest(st, { agent = "pi", state = "done", source = "L1" }, 11)
+            assert(d_done.summary.tools.running == 0 and d_done.summary.tools.active_label == nil)
+            assert(d_done.summary.tools.total == 6 and d_done.summary.tools.ok == 5 and d_done.summary.tools.fail == 1)
+            local d_idle = steps.build_digest(st, { agent = "pi", state = "idle", source = "L1" }, 12)
+            assert(d_idle.summary.tools.running == 0 and d_idle.summary.tools.total == 6)
+        """)
+
+    def test_summary_smart_eviction_preserves_replies_errors_and_counts(self):
+        self.check(r"""
+            -- Reply #1 + 30 Read calls + failed Bash + Reply #2 (> MAX_BLOCKS=24):
+            -- Smart eviction keeps BOTH replies, the failed tool, and its error_block, while preserving exact total=31!
+            local st = steps.new_state({ dwell_sec = 0 })
+            steps.ingest_l1(st, { state = "working", title = "DeepAudit" }, 10)
+            steps.ingest_frame(st, "claude", "I will inspect all 30 source files first.", 10)
+            for i = 1, 30 do
+              steps.ingest_frame(st, "claude", string.format("⏺ Read(src/file_%02d.lua)", i), 10 + i)
+            end
+            steps.ingest_frame(st, "claude", "⏺ Bash(make check)\n  ⎿  Error: lint failed\n\nFinished auditing all files.", 45)
+            local d = steps.build_digest(st, { agent = "claude", state = "done", source = "L1" }, 46)
+            assert(d.summary.tools.total == 31 and d.summary.tools.ok == 30 and d.summary.tools.fail == 1 and d.summary.tools.running == 0,
+              string.format("bad evicted totals: total=%d ok=%d fail=%d", d.summary.tools.total, d.summary.tools.ok, d.summary.tools.fail))
+            assert(d.summary.replies == 2, "reply evicted by tool burst: " .. d.summary.replies)
+            assert(d.summary.errors == 1, "error evicted by tool burst: " .. d.summary.errors)
+            local saw_r1, saw_r2, saw_err = false, false, false
+            for _, b in ipairs(d.blocks) do
+              if b.type == "assistant_reply" and b.text:find("inspect all 30", 1, true) then saw_r1 = true end
+              if b.type == "assistant_reply" and b.text:find("Finished auditing", 1, true) then saw_r2 = true end
+              if b.type == "error_block" and b.title == "Error: lint failed" then saw_err = true end
+            end
+            assert(saw_r1 and saw_r2 and saw_err, "lost reply or error under >MAX_BLOCKS tool burst")
+
+            -- New turn resets evicted_summary too.
+            steps.ingest_l1(st, { state = "done", msg = "Done" }, 47)
+            steps.ingest_l1(st, { state = "working", title = "Turn2" }, 50)
+            local d2 = steps.build_digest(st, { agent = "claude", state = "working", source = "L1" }, 50)
+            assert(d2.summary.tools.total == 0 and d2.summary.replies == 0 and d2.summary.errors == 0)
+        """)
+
+    def test_summary_failed_tool_visibility_tool_id_and_jsonl_empty_error(self):
+        self.check(r"""
+            -- 1. All 6 CLIs tag paired error_block.tool_id == tc.id; standalone errors keep tool_id == nil.
+            local fail_frames = {
+              claude   = "⏺ Bash(cargo test)\n  ⎿  error[E0308]: mismatched types",
+              codex    = "• Ran cargo test\n  └ error[E0308]: mismatched types",
+              agy      = "▸ Running command: cargo test\nerror[E0308]: mismatched types",
+              pi       = "  ┃ ✗ Bash cargo test\n  ┃ error[E0308]: mismatched types",
+              opencode = "┃ Bash(cargo test)\nerror[E0308]: mismatched types",
+              grok     = "$ cargo test\nerror[E0308]: mismatched types",
+            }
+            for cli, frame in pairs(fail_frames) do
+              local st = steps.new_state({ dwell_sec = 0 })
+              steps.ingest_frame(st, cli, frame .. "\n\nError: standalone failure", 10)
+              local d = steps.build_digest(st, { agent = cli, state = "error", source = "L3" }, 10)
+              local tc, paired_eb, stand_eb
+              for _, b in ipairs(d.blocks) do
+                if b.type == "tool_call" then tc = b end
+                if b.type == "error_block" and b.title:find("E0308", 1, true) then paired_eb = b end
+                if b.type == "error_block" and b.title:find("standalone", 1, true) then stand_eb = b end
+              end
+              assert(tc and paired_eb and paired_eb.tool_id == tc.id, cli .. " missing tool_id on paired error")
+              assert(stand_eb and stand_eb.tool_id == nil, cli .. " standalone error wrongly got tool_id")
+            end
+
+            -- 2. Claude JSONL: empty content with is_error=true emits fallback error_block with tool_id;
+            --    non-adjacent parallel tool_result failure still binds the exact tool_id!
+            local home = rex.fs.home_dir()
+            local repo = home .. "/err-repo"
+            local enc = repo:gsub("[/_%.]", "-")
+            rex.fs.mkdir(home .. "/.claude/sessions")
+            rex.fs.mkdir(home .. "/.claude/projects/" .. enc)
+            local jp = home .. "/.claude/projects/" .. enc .. "/e1.jsonl"
+            rex.fs.write(home .. "/.claude/sessions/8201.json", rex.json.encode({ pid = 8201, sessionId = "e1", cwd = repo }))
+            rex.fs.write(jp, table.concat({
+              rex.json.encode({ type = "assistant", message = { content = {
+                { type = "tool_use", id = "p1", name = "Bash", input = { command = "make lint" } },
+                { type = "tool_use", id = "p2", name = "Read", input = { file_path = "ok.lua" } },
+              } } }),
+              rex.json.encode({ type = "user", message = { content = {
+                { type = "tool_result", tool_use_id = "p1", content = "", is_error = true },
+                { type = "tool_result", tool_use_id = "p2", content = "20 lines", is_error = false },
+              } } }),
+            }, "\n") .. "\n")
+
+            local stj = steps.new_state({ dwell_sec = 0 })
+            local itj = { agent = "claude", pid = 8201, cwd = repo, state = "working", source = "L1" }
+            assert(steps.ingest_local_stream(stj, itj, 20, { home_dir = home }))
+            local dj = steps.build_digest(stj, itj, 20)
+            assert(dj.summary.tools.total == 2 and dj.summary.tools.fail == 1 and dj.summary.tools.ok == 1)
+            assert(dj.summary.errors == 1, "empty JSONL tool_result error was silently hidden!")
+            local eb = dj.blocks[#dj.blocks]
+            assert(eb.type == "error_block" and eb.tool_id == "jsonl:p1" and eb.title:find("make lint", 1, true),
+              rex.json.encode(eb))
+        """)
+
+    def test_reply_quality_claude_codex_bullets_streaming_dwell_and_cross_cli_summary(self):
+        self.check(r"""
+            -- 1. Claude ⏺ and Codex • non-tool prose route to assistant_reply (not tool_call("Tool")).
+            local st_c = steps.new_state({ dwell_sec = 0 })
+            steps.ingest_frame(st_c, "claude", table.concat({
+              "⏺ Read(rexue_agents.lua)",
+              "⏺ I have updated the highlight styles and verified both themes.",
+              "All 24 acceptance checks passed.",
+            }, "\n"), 10)
+            local dc = steps.build_digest(st_c, { agent = "claude", state = "done", source = "L1" }, 10)
+            assert(dc.summary.tools.total == 1 and dc.summary.replies == 1, rex.json.encode(dc.summary))
+            assert(dc.blocks[2].type == "assistant_reply"
+              and dc.blocks[2].text:find("updated the highlight styles", 1, true)
+              and dc.blocks[2].text:find("24 acceptance checks", 1, true), dc.blocks[2].text)
+
+            local st_x = steps.new_state({ dwell_sec = 0 })
+            steps.ingest_frame(st_x, "codex", table.concat({
+              "• Ran pytest tests/agents_steps.py",
+              "  └ 22 passed",
+              "• All unit tests pass and the diff is ready for review.",
+            }, "\n"), 10)
+            local dx = steps.build_digest(st_x, { agent = "codex", state = "done", source = "L1" }, 10)
+            assert(dx.summary.tools.total == 1 and dx.summary.replies == 1, rex.json.encode(dx.summary))
+            assert(dx.blocks[2].type == "assistant_reply"
+              and dx.blocks[2].text:find("ready for review", 1, true), dx.blocks[2].text)
+
+            -- 2. Continuous 0.5s streaming reply under default dwell_sec=1.0 flushes within 1s (no starvation!)
+            --    with streaming=true, merges in place (replies==1), and settles streaming=false on quiet/done.
+            local st_s = steps.new_state() -- default dwell_sec = 1.0
+            local it_s = { agent = "codex", state = "working", source = "L1" }
+            steps.ingest_frame(st_s, "codex", "I am updating", 100.0)
+            assert(steps.build_digest(st_s, it_s, 100.0).summary.replies == 0)
+            steps.ingest_frame(st_s, "codex", "I am updating the parser", 100.5)
+            assert(steps.build_digest(st_s, it_s, 100.5).summary.replies == 0)
+            steps.ingest_frame(st_s, "codex", "I am updating the parser and tests", 101.0)
+            local ds1 = steps.build_digest(st_s, it_s, 101.0)
+            assert(ds1.summary.replies == 1 and ds1.blocks[1].streaming == true,
+              "streaming reply starved or missing streaming flag")
+            steps.ingest_frame(st_s, "codex", "I am updating the parser and tests right now.", 101.5)
+            steps.ingest_frame(st_s, "codex", "I am updating the parser and tests right now. Done.", 102.5)
+            local ds2 = steps.build_digest(st_s, it_s, 102.5)
+            assert(ds2.summary.replies == 1 and ds2.blocks[1].text:find("Done.", 1, true))
+            local ds_done = steps.build_digest(st_s, { agent = "codex", state = "done", source = "L1" }, 103.0)
+            assert(ds_done.summary.replies == 1 and ds_done.blocks[1].streaming == false)
+
+            -- Digit-boundary guard in pending_reply: "Step 1" must not be swallowed by "Step 10".
+            local st_dig = steps.new_state()
+            steps.ingest_frame(st_dig, "pi", "Finished Step 1", 10.0)
+            steps.ingest_frame(st_dig, "pi", "Finished Step 1\n\nFinished Step 10", 10.5)
+            local d_dig = steps.build_digest(st_dig, { agent = "pi", state = "done", source = "L1" }, 12.0)
+            assert(d_dig.summary.replies == 2, "expected 2 replies across digit boundary, got " .. d_dig.summary.replies)
+
+            -- Streaming reply + persistent bottom spinner (both dwell_sec=1.0 and dwell_sec=0):
+            -- Must merge in place (replies==1), keep thinking.count==1, and clear streaming=false on quiet dwell!
+            local st_sp1 = steps.new_state() -- default dwell_sec = 1.0
+            local it_sp1 = { agent = "codex", state = "working", source = "L1" }
+            steps.ingest_frame(st_sp1, "codex", "I am updating\n⠋ Working (1s)", 100.0)
+            steps.ingest_frame(st_sp1, "codex", "I am updating the parser\n⠙ Working (1.5s)", 100.5)
+            steps.ingest_frame(st_sp1, "codex", "I am updating the parser and tests\n⠹ Working (2s)", 101.0)
+            steps.ingest_frame(st_sp1, "codex", "I am updating the parser and tests right now.\n⠸ Working (2.5s)", 101.5)
+            steps.ingest_frame(st_sp1, "codex", "I am updating the parser and tests right now. Done.\n⠼ Working (3.5s)", 102.5)
+            local dsp1 = steps.build_digest(st_sp1, it_sp1, 102.5)
+            assert(dsp1.summary.replies == 1, "dwell=1+spinner duplicated replies: " .. dsp1.summary.replies)
+            assert(dsp1.summary.thinking.count == 1, "dwell=1+spinner inflated thinking: " .. dsp1.summary.thinking.count)
+            assert(dsp1.blocks[1].type == "assistant_reply" and dsp1.blocks[1].text:find("Done.", 1, true)
+              and dsp1.blocks[1].streaming == true)
+            -- Quiet dwell (spinner keeps ticking with no new reply text) settles streaming=false!
+            steps.ingest_frame(st_sp1, "codex", "I am updating the parser and tests right now. Done.\n⠴ Working (5.5s)", 104.5)
+            local dsp1_quiet = steps.build_digest(st_sp1, it_sp1, 104.5)
+            assert(dsp1_quiet.summary.replies == 1 and dsp1_quiet.summary.thinking.count == 1)
+            assert(dsp1_quiet.blocks[1].streaming == false, "streaming stayed true after quiet dwell with trailing spinner")
+
+            local st_sp0 = steps.new_state({ dwell_sec = 0 })
+            local it_sp0 = { agent = "agy", state = "working", source = "L1" }
+            steps.ingest_frame(st_sp0, "agy", "Updating the steps module\n⠋ Thinking... (1s)", 10.0)
+            steps.ingest_frame(st_sp0, "agy", "Updating the steps module and unit tests\n⠙ Thinking... (2s)", 11.0)
+            steps.ingest_frame(st_sp0, "agy", "Updating the steps module and unit tests cleanly.\n⠹ Thinking... (3s)", 12.0)
+            local dsp0 = steps.build_digest(st_sp0, it_sp0, 12.0)
+            assert(dsp0.summary.replies == 1, "dwell=0+spinner duplicated replies: " .. dsp0.summary.replies)
+            assert(dsp0.summary.thinking.count == 1, "dwell=0+spinner inflated thinking: " .. dsp0.summary.thinking.count)
+            assert(dsp0.blocks[1].type == "assistant_reply" and dsp0.blocks[1].text:find("cleanly.", 1, true))
+
+            -- 3. All 6 CLIs produce 100% identical digest.summary on the canonical trajectory.
+            local frames = {
+              claude   = "⏺ Bash(pytest)\n  ⎿  10 passed\n\nAll checks passed cleanly.\n⠋ Thinking… (5s)",
+              codex    = "• Ran pytest\n  └ 10 passed\n\nAll checks passed cleanly.\n⠋ Working (5s • esc to interrupt)",
+              agy      = "▸ Running command: pytest\n10 passed\n\nAll checks passed cleanly.\n⠋ Thinking... 5.0s",
+              pi       = "  ┃ ✓ Bash pytest\n  ┃ 10 passed\n\nAll checks passed cleanly.\n⠋ Thinking... 5s",
+              opencode = "┃ Bash(pytest)\n10 passed\n\nAll checks passed cleanly.\n⠋ Working...",
+              grok     = "$ pytest\n10 passed\n\nAll checks passed cleanly.\n⠋ Thinking... (5s)",
+            }
+            local ref_json
+            for _, cli in ipairs({ "claude", "codex", "agy", "pi", "opencode", "grok" }) do
+              local s = steps.new_state({ dwell_sec = 0 })
+              steps.ingest_frame(s, cli, frames[cli], 50)
+              local d = steps.build_digest(s, { agent = cli, state = "working", source = "L1" }, 50)
+              local enc_sum = rex.json.encode(d.summary)
+              if not ref_json then ref_json = enc_sum end
+              assert(enc_sum == ref_json, cli .. " summary mismatch: " .. enc_sum .. " vs " .. ref_json)
+            end
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()
