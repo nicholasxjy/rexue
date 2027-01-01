@@ -707,11 +707,11 @@ class Rexue(RexueBase):
         self.assertEqual(state["stats"]["vt_format_calls"], 0)
         self.agent_call(strip, "select", {"index": 1})
         below_rows = screen(64, 10).splitlines()
-        self.assertIn("pi·3", below_rows[3])
-        self.assertIn("unknown", below_rows[4])
-        self.assertIn("pi·4", below_rows[8])
-        self.assertIn("pi·6", below_rows[8])
-        self.assertIn("unknown", below_rows[9])
+        self.assertIn("unknown", below_rows[3])
+        self.assertIn("pi·3", below_rows[4])
+        self.assertIn("unknown", below_rows[8])
+        self.assertIn("pi·4", below_rows[9])
+        self.assertIn("pi·6", below_rows[9])
         rows = screen(64, 8).splitlines()
         self.assertIn("pi·2", rows[0])
         self.assertIn("unknown", rows[1])
@@ -791,8 +791,8 @@ class Rexue(RexueBase):
         # below mode: 161 x 5 -> left=52, w=109, cols=10, rows=5, width=10
         below = screen(161, 5).splitlines()
         for agent, st, _ in specs:
-            self.assertIn(agent, below[3])
-            self.assertIn(st, below[4])
+            self.assertIn(st, below[3])
+            self.assertIn(agent, below[4])
 
         # side mode (width=16): 144 x 4 -> left=48, w=96, cols=6, rows=3, width=16
         side16 = screen(144, 4).splitlines()

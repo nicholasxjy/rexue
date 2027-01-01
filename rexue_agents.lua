@@ -2534,19 +2534,19 @@ local function draw_dev_strip(inst, ui, sel)
       draw_bee(inst, ui, bx, y, it, state)
       if is_active then ui:print(x, y, P.working("◆")) end
       if selected then ui:print(x, y + 1, P.accent("›")) end
-      local label = trunc(name, width - suffix_w) .. trunc(suffix, width)
-      if selected and rex.text.width(label) + 2 <= width then label = " " .. label .. " " end
-      local label_x = x + math.floor((width - rex.text.width(label)) / 2)
-      ui:print(label_x, y + CARD_ROWS, agent_style(name, variant)(label))
       local st_room = width - (width >= 10 and 1 or 0)
       local st_fit = trunc(status, math.max(0, st_room - 2))
       local st_w = st_fit ~= "" and (2 + rex.text.width(st_fit)) or 1
       local st_x = x + math.floor((width - st_w) / 2)
       if st_fit ~= "" then
-        ui:print(st_x, y + CARD_ROWS + 1, mark, st_style(" " .. st_fit))
+        ui:print(st_x, y + CARD_ROWS, mark, st_style(" " .. st_fit))
       else
-        ui:print(st_x, y + CARD_ROWS + 1, mark)
+        ui:print(st_x, y + CARD_ROWS, mark)
       end
+      local label = trunc(name, width - suffix_w) .. trunc(suffix, width)
+      if selected and rex.text.width(label) + 2 <= width then label = " " .. label .. " " end
+      local label_x = x + math.floor((width - rex.text.width(label)) / 2)
+      ui:print(label_x, y + CARD_ROWS + 1, agent_style(name, variant)(label))
     elseif mode == "side" then
       local bx = x + 1
       draw_bee(inst, ui, bx, y, it, state)

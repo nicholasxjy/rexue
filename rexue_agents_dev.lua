@@ -118,8 +118,8 @@ function M.header_width(inst)
   return math.min(w - 9, math.max(28, math.min(52, math.floor(w / 3))))
 end
 
--- Ten columns leave room for a centered bee, name and status label below.
--- Prefer names and status below when at least five rows are available; use
+-- Ten columns leave room for a centered bee, status and name label below.
+-- Prefer status and names below when at least five rows are available; use
 -- three-row side cards on shorter strips or when they fit more agents on screen.
 function M.grid(inst)
   local w, h = inst.width - M.header_width(inst), inst.height
