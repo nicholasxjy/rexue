@@ -2,7 +2,7 @@
 do
   local dir = rex.fs.script_dir()
   -- Enabling both Diff and Agents also registers rexue_layout_dev.
-  dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml", { diff = true, agents = true, notes = true })
+  dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml", { diff = true, agents = true, notes = true, tasks = true })
 end
 
 -- Optional shortcut for Agents (All)

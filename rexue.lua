@@ -6,6 +6,7 @@ local terminal = "com.superlogical.terminal"
 local diff_flavor = "com.rexue.diff.view"
 local agents_flavor = "rexue.agents.view"
 local notes_flavor = "com.rexue.notes.view"
+local tasks_flavor = "com.rexue.tasks.view"
 local script_dir = fs.script_dir()
 
 local function check(value, message)
@@ -569,6 +570,52 @@ local function open_notes(ctx)
   return created
 end
 
+local function find_tasks_block(window, host)
+  for _, layer in ipairs(window.layers or {}) do
+    for _, b in ipairs(layer.blocks or {}) do
+      if b.flavor == tasks_flavor and b.host_id == host then return b.block_id, layer end
+    end
+  end
+end
+
+-- A CLI action has no client to switch tabs, so use the invoking pane's window.
+local function open_tasks(ctx)
+  check(ctx.session_id and not ctx.server, "Open Tasks from a local Rex session")
+  local sid = ctx.session_id
+  local wid, window = find_block_window(sid, ctx.block_id)
+  check(window, "Open Tasks from a pane in this session")
+  local host = check(rex.call("server.status")).host_id
+  local bid, layer = find_tasks_block(window, host)
+  if bid then
+    if layer.kind ~= "tiled" then
+      -- Focusing restores a minimized layer but leaves its stacking order unchanged.
+      check(rex.session.raise_layer{ session_id = sid, layer_id = layer.layer_id })
+    end
+    check(rex.session.focus_block{ session_id = sid, block_id = bid })
+    local refreshed, err = rex.call("block.method", {
+      session_id = sid, block_id = bid, method = "refresh",
+    })
+    if not refreshed or refreshed.error then
+      error("Could not refresh Tasks. " .. tostring(refreshed and refreshed.error or err), 0)
+    end
+    return { session_id = sid, window_id = wid, block_ids = { bid }, reused = true }
+  end
+  local root = window.layers and window.layers[1] and window.layers[1].layout
+  local anchor = (root and (root.block_id or (root.split and root.split.split_id))) or ctx.block_id
+  check(anchor, "Open Tasks from a pane in this session")
+  local created, err = rex.session.new_split{
+    session_id = sid,
+    anchor_id = anchor,
+    direction = "horizontal",
+    side = "after",
+    ratio = 0.7,
+    focus = true,
+    layout = rex.layout.block{ flavor = tasks_flavor, label = "Tasks" },
+  }
+  if not created then error("Could not open Tasks. " .. tostring(err), 0) end
+  return created
+end
+
 local function agents_label(scope)
   if scope == "session" then return "Agents (Session)" end
   if scope == "all" then return "Agents (All)" end
@@ -839,6 +886,10 @@ return function(config, opts)
   if opts and opts.notes == true then
     rex.plugin{ name = "rexue_notes", module = "rexue_notes" }
     rex.action{ name = "rexue_notes", title = "Notes", category = "Rexue", run = open_notes }
+  end
+  if opts and opts.tasks == true then
+    rex.plugin{ name = "rexue_tasks", module = "rexue_tasks" }
+    rex.action{ name = "rexue_tasks", title = "Tasks", category = "Rexue", run = open_tasks }
   end
   if opts and opts.agents == true then
     rex.plugin{ name = "rexue_agents", module = "rexue_agents" }

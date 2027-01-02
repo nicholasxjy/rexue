@@ -36,6 +36,8 @@ class RexueBase(unittest.TestCase):
             shutil.copy(module, home)
         for module in ROOT.glob("rexue_notes*.lua"):
             shutil.copy(module, home)
+        for module in ROOT.glob("rexue_tasks*.lua"):
+            shutil.copy(module, home)
         self.settings = home / "rexue.toml"
         self.before_server_start()
         self.log = (home / "server.log").open("w+")
@@ -282,13 +284,15 @@ class Rexue(RexueBase):
         self.assertEqual({a["name"] for a in report["actions"]},
                          {"rexue_projects", "rexue_worktrees", "rexue_diff",
                           "rexue_agents", "rexue_agents_session", "rexue_agents_all", "rexue_notes",
-                          "rexue_layout_dev"})
+                          "rexue_tasks", "rexue_layout_dev"})
         layout = next(a for a in report["actions"] if a["name"] == "rexue_layout_dev")
         self.assertEqual((layout["category"], layout["title"]), ("Rexue", "Layout (Dev)"))
         notes = next(a for a in report["actions"] if a["name"] == "rexue_notes")
         self.assertEqual((notes["category"], notes["title"]), ("Rexue", "Notes"))
+        tasks = next(a for a in report["actions"] if a["name"] == "rexue_tasks")
+        self.assertEqual((tasks["category"], tasks["title"]), ("Rexue", "Tasks"))
         plugins = report.get("plugins") or []
-        self.assertEqual({p["name"] for p in plugins}, {"rexue_diff", "rexue_agents", "rexue_notes"})
+        self.assertEqual({p["name"] for p in plugins}, {"rexue_diff", "rexue_agents", "rexue_notes", "rexue_tasks"})
         self.assertTrue(all(p.get("enabled") for p in plugins))
         self.settings.write_text('projects = []')
         self.invoke(action="projects", failure="No Git projects")
@@ -7049,6 +7053,446 @@ class RexueDiff(RexueBase):
         # Resizing wide restores sidebar automatically with filter preserved.
         self.diff_resize(bid, 120, 24)
         self.wait_capture(bid, lambda s: "Tab files" in s.splitlines()[-1] and "alpha.lua" in s and "beta.lua" not in s)
+
+
+class RexueTasks(RexueBase):
+    # Exercise the installed rexue_tasks action and block plugin on a private Rex server.
+    config = "init.lua"
+
+    def setUp(self):
+        super().setUp()
+        self.wait_for_plugin("com.rexue.tasks.view")
+        self.tasks_file = self.home / ".rex/tasks/tasks.md"
+        self.original = self.focus()
+        # Use a session outside any Git repository for Tasks checks.
+        non_git = self.home / "plain"
+        non_git.mkdir()
+        self.plain_sid = self.rex("new", "plain", "-c", non_git)["session_id"]
+        self.plain_bid = self.focus(self.plain_sid)[1]
+        self.ready(self.plain_bid, non_git)
+        self.pane = self.open_tasks("cli", self.plain_sid, self.plain_bid)["block_ids"][0]
+        self.resize(44, 24)
+
+    def open_tasks(self, origin="cli", sid=None, bid=None):
+        return self.rex("do", "rexue_tasks", "--origin", origin, "-s", sid or self.plain_sid,
+                        "-b", bid or self.plain_bid)
+
+    def call(self, method, args=None, bid=None, sid=None):
+        raw = self.rex("block", "call", "-s", sid or self.plain_sid,
+                       "-b", bid or self.pane, method,
+                       *([json.dumps(args)] if args is not None else []), raw=True)
+        return json.loads(raw)
+
+    def info(self, bid=None, sid=None):
+        return self.call("info", bid=bid, sid=sid)
+
+    def resize(self, cols, rows=24, bid=None):
+        self.call("resize", {"columns": cols, "rows": rows}, bid=bid)
+
+    def screen(self, bid=None, trim=True):
+        args = ["capture", "-s", self.plain_sid, "-b", bid or self.pane]
+        if trim:
+            args.append("--trim")
+        return self.rex(*args, raw=True)
+
+    def keys(self, *args, bid=None):
+        self.rex("send-key", "-s", self.plain_sid, "-b", bid or self.pane, *args, raw=True)
+
+    def enter_text(self, text, bid=None):
+        self.rex("send", "-s", self.plain_sid, "-b", bid or self.pane, "--", text, raw=True)
+
+    def paste_event(self, text, bid=None):
+        event = {"type": "paste", "payload": {"text": text}}
+        self.rex("api", "call", "-s", self.plain_sid, "block.event",
+                 json.dumps({"block_id": bid or self.pane, "event": event}), raw=True)
+
+    def click_at(self, x, y, bid=None):
+        # block.event uses zero-based coordinates.
+        event = {"type": "mouse", "payload": {"button": "left", "kind": "press", "x": x, "y": y}}
+        self.rex("api", "call", "-s", self.plain_sid, "block.event",
+                 json.dumps({"block_id": bid or self.pane, "event": event}), raw=True)
+
+    def wheel_at(self, x, y, dy, bid=None):
+        event = {"type": "mouse", "payload": {"kind": "wheel", "x": x, "y": y, "dy": dy}}
+        self.rex("api", "call", "-s", self.plain_sid, "block.event",
+                 json.dumps({"block_id": bid or self.pane, "event": event}), raw=True)
+
+    def server_warn_errors(self):
+        self.log.flush()
+        self.log.seek(0)
+        return [
+            line for line in self.log.read().splitlines()
+            if " WARN " in line or " ERROR " in line or "lua error" in line.lower()
+        ]
+
+    def cell_width(self, text):
+        import unicodedata
+        total = 0
+        for ch in text:
+            if unicodedata.combining(ch):
+                continue
+            total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        return total
+
+    def test_open_outside_git_reuse_float_and_persist(self):
+        # Opened outside any Git repo as a right split (ratio 0.7).
+        window, = self.snapshot(self.plain_sid)["windows"]
+        tiled, = window["layers"]
+        self.assertEqual(tiled["kind"], "tiled")
+        split = tiled["layout"]["split"]
+        self.assertEqual(split["direction"], "horizontal")
+        self.assertAlmostEqual(split["ratio"], 0.7, places=2)
+        self.assertEqual(split["before"]["block_id"], self.plain_bid)
+        self.assertEqual(split["after"]["block_id"], self.pane)
+        self.assertEqual(self.focus(self.plain_sid), (window["window_id"], self.pane))
+
+        # Add a task and verify persistence across close & reopen.
+        self.keys("a")
+        self.enter_text("First task")
+        self.keys("enter")
+        self.wait(lambda: self.info()["count"] == 1)
+        self.assertTrue(self.tasks_file.exists())
+        self.assertIn("- [ ] First task", self.tasks_file.read_text())
+
+        # Reuse from both Palette and CLI focuses and refreshes existing pane.
+        self.tasks_file.write_text("- [ ] First task\n- [x] External task\n")
+        self.rex("focus", self.plain_bid, "-s", self.plain_sid, raw=True)
+        for origin in ("palette", "cli"):
+            again = self.open_tasks(origin, self.plain_sid, self.plain_bid)
+            self.assertTrue(again["reused"])
+            self.assertEqual(again["block_ids"], [self.pane])
+            self.assertEqual(self.focus(self.plain_sid), (window["window_id"], self.pane))
+        self.wait(lambda: self.info()["count"] == 2 and self.info()["done_count"] == 1)
+
+        # Float + minimize existing Tasks block, then reuse raises/restores and focuses it.
+        self.rex("api", "call", "-s", self.plain_sid, "session.float_block",
+                 json.dumps({"block_id": self.pane, "bounds": [0.1, 0.1, 0.6, 0.6]}), raw=True)
+        flayer = self.snapshot(self.plain_sid)["windows"][0]["layers"][1]
+        self.rex("api", "call", "-s", self.plain_sid, "session.set_layer_state",
+                 json.dumps({"layer_id": flayer["layer_id"], "state": "minimized"}), raw=True)
+        self.assertEqual(self.focus(self.plain_sid), (window["window_id"], self.plain_bid))
+        restored = self.open_tasks("palette", self.plain_sid, self.plain_bid)
+        self.assertTrue(restored["reused"])
+        self.assertEqual(restored["block_ids"], [self.pane])
+        self.assertEqual(self.focus(self.plain_sid), (window["window_id"], self.pane))
+        self.assertEqual(self.snapshot(self.plain_sid)["windows"][0]["layers"][1].get("state", "normal"), "normal")
+
+        # Separate tab opens its own Tasks pane without stealing the first tab's pane.
+        tab2 = self.rex("window", "new", "tab2", "-s", self.plain_sid, "-c", self.home)
+        bid2 = tab2["block_ids"][0]
+        pane2 = self.open_tasks("palette", self.plain_sid, bid2)["block_ids"][0]
+        self.assertNotEqual(pane2, self.pane)
+
+        # Close and reopen persists ~/.rex/tasks/tasks.md.
+        self.rex("focus", self.pane, "-s", self.plain_sid, raw=True)
+        self.rex("block", "send-key", "-s", self.plain_sid, "-b", self.pane,
+                 "--action", "press", "q", raw=True)
+        self.wait(lambda: self.focus(self.plain_sid) == (window["window_id"], self.plain_bid))
+        reopened = self.open_tasks("cli", self.plain_sid, self.plain_bid)["block_ids"][0]
+        self.assertNotEqual(reopened, self.pane)
+        self.wait(lambda: self.info(bid=reopened)["count"] == 2)
+        self.assertEqual([t["text"] for t in self.info(bid=reopened)["tasks"]],
+                         ["First task", "External task"])
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_zero_rgb_theme_and_strikethrough(self):
+        self.keys("a")
+        self.enter_text("Open item")
+        self.keys("enter")
+        self.keys("a")
+        self.enter_text("Done item")
+        self.keys("enter", "space")
+        self.wait(lambda: self.info()["count"] == 2 and self.info()["done_count"] == 1)
+
+        rgb_re = re.compile(r"\x1b\[[0-9;]*(?:38|48);2;")
+        light_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;[1-6]m")
+        dark_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;(?:9|10|11|12|13|14)m")
+        dim_re = re.compile(r"\x1b\[(?:[0-9;]*;)?2(?:;|m)")
+        rev_re = re.compile(r"\x1b\[(?:[0-9;]*;)?7(?:;|m)")
+        ansi_strip = re.compile(r"\x1b\[[0-9;]*m")
+
+        vts = {}
+        for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
+            self.call("set_theme", {"scheme": scheme})
+            self.call("refresh")
+            vt = self.call("format", {"format": "vt"})["content"]
+            self.assertIsNone(rgb_re.search(vt), f"RGB leaked in {scheme} tasks:\n{vt!r}")
+            self.assertIsNotNone(ansi_re.search(vt), f"missing ANSI palette in {scheme} tasks:\n{vt!r}")
+            self.assertNotIn("▎", vt, f"unexpected left indicator bar in {scheme} tasks")
+            plain_lines = [ansi_strip.sub("", ln) for ln in vt.splitlines()]
+            vt_lines = vt.splitlines()
+            done_idx = next(i for i, ln in enumerate(plain_lines) if "Done item" in ln)
+            open_idx = next(i for i, ln in enumerate(plain_lines) if "Open item" in ln)
+            hdr_idx = next(i for i, ln in enumerate(plain_lines) if "◔" in ln)
+            add_idx = next(i for i, ln in enumerate(plain_lines) if "Add a task" in ln)
+            foot1_idx = next(i for i, ln in enumerate(plain_lines) if "add" in ln and "edit" in ln)
+            foot2_idx = next(i for i, ln in enumerate(plain_lines) if "move up" in ln)
+            # Single left axis alignment across header, checkboxes, + Add a task, and footer keys.
+            axes = {
+                plain_lines[hdr_idx].index("◔"),
+                plain_lines[open_idx].index("☐"),
+                plain_lines[done_idx].index("✓"),
+                plain_lines[add_idx].index("+"),
+                plain_lines[foot1_idx].index("a"),
+                plain_lines[foot2_idx].index("K"),
+            }
+            self.assertEqual(len(axes), 1, f"left axis misaligned at {scheme}: {axes}")
+            # Spacious vertical rhythm on tall panes (h=24): top/bottom margins and blank row between tasks.
+            self.assertEqual(self.info()["last_height"], 24)
+            self.assertEqual(plain_lines[0].strip(), "")
+            self.assertEqual(hdr_idx, 1)
+            self.assertEqual(plain_lines[hdr_idx + 1].strip(), "")
+            self.assertEqual(plain_lines[open_idx + 1].strip(), "")
+            # Footer row 2 sits on 0-based row 22 (leaving row 23 as blank bottom padding).
+            self.assertEqual(foot2_idx, 22)
+            if len(plain_lines) == 24:
+                self.assertEqual(plain_lines[23].strip(), "")
+            else:
+                self.assertEqual(len(plain_lines), 23)
+            # Completed item uses filled accent ✓ (reverse + ANSI blue) and dimmed text; selected row uses reverse.
+            done_line = vt_lines[done_idx]
+            self.assertIsNotNone(dim_re.search(done_line), f"done line missing dim in {scheme}: {done_line!r}")
+            self.assertIsNotNone(rev_re.search(done_line), f"done/selected line missing reverse in {scheme}: {done_line!r}")
+            vts[scheme] = vt
+        self.assertNotEqual(vts["light"], vts["dark"])
+
+        # Help overlay also emits zero RGB and tracks light/dark ANSI palettes.
+        self.keys("shift+/")
+        self.wait(lambda: self.info()["help"])
+        hvts = {}
+        for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
+            self.call("set_theme", {"scheme": scheme})
+            self.call("refresh")
+            hvt = self.call("format", {"format": "vt"})["content"]
+            self.assertIsNone(rgb_re.search(hvt), f"RGB leaked in {scheme} help:\n{hvt!r}")
+            self.assertIsNotNone(ansi_re.search(hvt), f"missing ANSI palette in {scheme} help:\n{hvt!r}")
+            hvts[scheme] = hvt
+        self.assertNotEqual(hvts["light"], hvts["dark"])
+        self.keys("esc")
+        self.wait(lambda: not self.info()["help"])
+
+    def test_add_edit_sanitize_toggle_reorder_delete_undo(self):
+        # Empty add submits silently without creating a task.
+        self.keys("a", "enter")
+        self.wait(lambda: not self.info()["editing"])
+        self.assertEqual(self.info()["count"], 0)
+
+        # Inline add with CJK + ASCII + ZWJ emoji & atomic grapheme cursor navigation.
+        sample = "a中👨\u200d👩\u200d👧\u200db"
+        self.keys("a")
+        self.paste_event(sample)
+        self.wait(lambda: self.info()["edit_text"] == sample)
+        end_pos = len(sample.encode("utf-8"))
+        self.assertEqual(self.info()["edit_cursor"], end_pos)
+        # Verify exact atomic step back over 'b', ZWJ family, '中', 'a'.
+        positions = [self.info()["edit_cursor"]]
+        for _ in range(4):
+            self.keys("left")
+            positions.append(self.info()["edit_cursor"])
+        self.assertEqual(positions, [end_pos, end_pos - 1, 4, 1, 0])
+        self.keys("enter")
+        self.wait(lambda: self.info()["count"] == 1)
+
+        # Paste newline/tab normalization & control-char rejection.
+        self.keys("a")
+        self.paste_event("line1\nline2\tpart3")
+        self.wait(lambda: self.info()["edit_text"] == "line1 line2 part3")
+        self.paste_event("bad\x1b[31m\x07")
+        self.wait(lambda: "control characters" in (self.info().get("notice") or ""))
+        self.assertEqual(self.info()["edit_text"], "line1 line2 part3")
+        self.keys("enter")
+        self.wait(lambda: self.info()["count"] == 2)
+
+        # Esc cancels edit; empty submit on edit keeps original text.
+        self.keys("e")
+        self.paste_event(" draft")
+        self.wait(lambda: self.info()["edit_text"].endswith(" draft"))
+        self.keys("esc")
+        self.wait(lambda: not self.info()["editing"])
+        self.assertEqual(self.info()["tasks"][1]["text"], "line1 line2 part3")
+
+        self.keys("e", "ctrl+a", "ctrl+k", "enter")
+        self.wait(lambda: not self.info()["editing"])
+        self.assertEqual(self.info()["tasks"][1]["text"], "line1 line2 part3")
+        self.assertIn("kept original", self.info().get("notice") or "")
+
+        # Add a third task, toggle done (stays in place, header counter updates).
+        self.keys("a")
+        self.paste_event("Third")
+        self.keys("enter")
+        self.wait(lambda: self.info()["count"] == 3)
+        self.keys("k")  # select index 2 ("line1 line2 part3")
+        self.wait(lambda: self.info()["selected_index"] == 2)
+        self.keys("space")
+        self.wait(lambda: self.info()["done_count"] == 1)
+        self.assertEqual([t["done"] for t in self.info()["tasks"]], [False, True, False])
+        self.assertIn("1 done", next(ln for ln in self.screen().splitlines() if "Tasks" in ln))
+
+        # K/J reorder and boundary no-ops.
+        self.keys("shift+k")
+        self.wait(lambda: self.info()["tasks"][0]["text"] == "line1 line2 part3")
+        self.assertEqual(self.info()["selected_index"], 1)
+        self.keys("shift+k")  # boundary no-op at top
+        self.assertEqual(self.info()["selected_index"], 1)
+        self.assertEqual(self.info()["tasks"][0]["text"], "line1 line2 part3")
+        self.keys("shift+j", "shift+j")
+        self.wait(lambda: self.info()["tasks"][2]["text"] == "line1 line2 part3")
+        self.assertEqual(self.info()["selected_index"], 3)
+        self.keys("shift+j")  # boundary no-op at bottom
+        self.assertEqual(self.info()["selected_index"], 3)
+
+        # Delete immediately (no confirmation), undo restores at original index with done state.
+        self.keys("k")  # index 2 ("Third")
+        self.wait(lambda: self.info()["selected_index"] == 2)
+        self.keys("d")
+        self.wait(lambda: self.info()["count"] == 2 and self.info()["can_undo_delete"])
+        self.assertEqual([t["text"] for t in self.info()["tasks"]], [sample, "line1 line2 part3"])
+        self.keys("u")
+        self.wait(lambda: self.info()["count"] == 3 and not self.info()["can_undo_delete"])
+        self.assertEqual([t["text"] for t in self.info()["tasks"]], [sample, "Third", "line1 line2 part3"])
+        self.assertEqual(self.info()["selected_index"], 2)
+
+        # Delete & undo done task preserves done flag at index 3.
+        self.keys("j", "d")
+        self.wait(lambda: self.info()["count"] == 2 and self.info()["done_count"] == 0)
+        self.keys("u")
+        self.wait(lambda: self.info()["count"] == 3 and self.info()["done_count"] == 1)
+        self.assertTrue(self.info()["tasks"][2]["done"])
+
+    def test_resize_indent_gutter_footer_and_scroll_anchor(self):
+        items = [
+            f"- [{'x' if i in (1, 4) else ' '}] Task {i}: 中英文混排 wrapping check for long sidebar line {i} 🚀"
+            for i in range(1, 13)
+        ]
+        self.tasks_file.parent.mkdir(parents=True, exist_ok=True)
+        self.tasks_file.write_text("\n".join(items) + "\n")
+        self.call("refresh")
+        self.wait(lambda: self.info()["count"] == 12)
+
+        for w in (24, 32, 44, 80):
+            with self.subTest(width=w):
+                self.resize(w, 12)
+                self.wait(lambda: self.info()["last_width"] == w)
+                lines = self.screen(trim=False).splitlines()
+                self.assertEqual(self.info()["last_height"], 12)
+                self.assertIn(len(lines), (11, 12))
+                self.assertEqual(lines[0].strip(), "")
+                self.assertEqual(lines[2].strip(), "")
+                pad_x = 2 if w >= 36 else (1 if w >= 26 else 0)
+                gap_after_icon = 2 if w >= 32 else 1
+                text_col = pad_x + 1 + gap_after_icon
+                # h=12 has 1 top pad, 1 hdr, 1 hdr_gap, body, 2 footer, 1 bot pad (trailing blank may be trimmed by capture).
+                has_bot_pad = len(lines) == 12
+                if has_bot_pad:
+                    self.assertEqual(lines[-1].strip(), "")
+                body = lines[3:-3] if has_bot_pad else lines[3:-2]
+                for ln in body:
+                    if not ln.strip():
+                        continue
+                    # 1-col right gutter before scrollbar rail when scrollbar is visible.
+                    if ln.endswith(("┃", "│")):
+                        before_rail = ln[:-1]
+                        self.assertEqual(self.cell_width(before_rail), w - 1, f"w={w} line={ln!r}")
+                        self.assertTrue(before_rail.endswith(" "), f"missing gutter before rail at w={w}: {ln!r}")
+                    # Continuation lines align under text start (hanging indent).
+                    if "☐" not in ln and "✓" not in ln and "Add a task" not in ln:
+                        self.assertEqual(ln[:text_col], " " * text_col, f"bad hanging indent at w={w}: {ln!r}")
+                # Footer rows never overflow and show all 6 actions without mid-label truncation.
+                footer = lines[-3:-1] if has_bot_pad else lines[-2:]
+                for fl in footer:
+                    self.assertLessEqual(self.cell_width(fl), w, f"footer overflow at w={w}: {fl!r}")
+                joined_footer = " ".join(footer)
+                for key in ("a", "e", "␣", "d", "K", "J"):
+                    self.assertIn(key, joined_footer, f"missing key {key!r} at w={w}: {footer!r}")
+
+        # Scroll anchor stability across resize: 80 -> 44 -> 32 -> 24 -> 80.
+        self.resize(80, 10)
+        self.wait(lambda: self.info()["last_width"] == 80)
+        for _ in range(4):
+            self.keys("j")
+        self.wheel_at(5, 3, 3)
+        self.wait(lambda: self.info()["scroll_row"] > 1)
+        anchor_id = self.info()["anchor_id"]
+        anchor_sub = self.info()["anchor_subline"]
+        self.assertIsNotNone(anchor_id)
+        for w in (44, 32, 24, 80):
+            self.resize(w, 10)
+            self.wait(lambda: self.info()["last_width"] == w)
+            st = self.info()
+            self.assertEqual((st["anchor_id"], st["anchor_subline"]), (anchor_id, anchor_sub),
+                             f"scroll anchor drifted at w={w}: {st}")
+
+        # Toggle & insert above viewport; anchor stays locked on the same task and subline.
+        prev_scroll = self.info()["scroll_row"]
+        items[0] = items[0].replace("- [x]", "- [ ]", 1)
+        items.insert(0, "- [ ] Newly inserted above viewport")
+        self.tasks_file.write_text("\n".join(items) + "\n")
+        self.call("refresh")
+        st = self.info()
+        self.assertGreater(st["scroll_row"], prev_scroll)
+        self.assertEqual((st["anchor_id"], st["anchor_subline"]), (anchor_id, anchor_sub),
+                         f"scroll anchor drifted after change above viewport: {st}")
+
+    def test_mouse_checkbox_and_add_row(self):
+        self.tasks_file.parent.mkdir(parents=True, exist_ok=True)
+        self.tasks_file.write_text("- [ ] Alpha\n- [ ] Beta\n")
+        self.call("refresh")
+        self.resize(44, 16)
+        self.wait(lambda: self.info()["count"] == 2 and self.info()["last_width"] == 44)
+        lines = self.screen().splitlines()
+
+        # Click checkbox (0-based coords) on row 1 ("Alpha") to toggle done.
+        alpha_y = next(i for i, ln in enumerate(lines) if "Alpha" in ln)
+        alpha_x = self.cell_width(lines[alpha_y][:lines[alpha_y].index("☐")])
+        self.click_at(alpha_x, alpha_y)
+        self.wait(lambda: self.info()["done_count"] == 1)
+        self.assertTrue(self.info()["tasks"][0]["done"])
+        self.assertIn("- [x] Alpha", self.tasks_file.read_text())
+
+        # Click "+ Add a task" row to start inline add.
+        lines = self.screen().splitlines()
+        add_y = next(i for i, ln in enumerate(lines) if "Add a task" in ln)
+        add_x = self.cell_width(lines[add_y][:lines[add_y].index("+")])
+        self.click_at(add_x, add_y)
+        self.wait(lambda: self.info()["editing"] and self.info()["edit_kind"] == "add")
+        self.keys("esc")
+        self.wait(lambda: not self.info()["editing"])
+
+        # Double-click "Beta" row to enter inline edit.
+        lines = self.screen().splitlines()
+        beta_y = next(i for i, ln in enumerate(lines) if "Beta" in ln)
+        beta_x = self.cell_width(lines[beta_y][:lines[beta_y].index("Beta")])
+        self.click_at(beta_x, beta_y)
+        self.click_at(beta_x, beta_y)
+        self.wait(lambda: self.info()["editing"] and self.info()["edit_kind"] == "edit")
+        self.assertEqual(self.info()["edit_text"], "Beta")
+
+    def test_external_reload_and_conflict_keeps_draft(self):
+        self.tasks_file.parent.mkdir(parents=True, exist_ok=True)
+        self.tasks_file.write_text("- [ ] Original\n")
+        self.keys("r")
+        self.wait(lambda: self.info()["count"] == 1 and self.info()["tasks"][0]["text"] == "Original")
+
+        # Start editing, modify file externally, submit -> conflict error keeps draft and file.
+        self.keys("k", "e")
+        self.wait(lambda: self.info()["editing"] and self.info()["edit_kind"] == "edit")
+        self.paste_event(" draft")
+        self.wait(lambda: self.info()["edit_text"] == "Original draft")
+        external = "- [ ] External edit\n- [x] Second\n"
+        self.tasks_file.write_text(external)
+        self.keys("enter")
+        self.wait(lambda: self.info().get("error") is not None)
+        st = self.info()
+        self.assertIn("changed on disk", st["error"])
+        self.assertTrue(st["editing"])
+        self.assertEqual(st["edit_text"], "Original draft")
+        self.assertEqual(self.tasks_file.read_text(), external)
+
+        # Cancel and press 'r' to reload cleanly.
+        self.keys("esc", "r")
+        self.wait(lambda: not self.info()["editing"] and self.info().get("error") is None)
+        self.assertEqual([t["text"] for t in self.info()["tasks"]], ["External edit", "Second"])
+        self.assertEqual(self.info()["done_count"], 1)
 
 
 if __name__ == "__main__":

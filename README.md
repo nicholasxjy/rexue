@@ -1,6 +1,6 @@
 # Rexue
 
-A Rex Lua extension for opening Git projects, managing worktrees in tabs, inspecting read-only diffs, monitoring AI coding agents, and capturing Markdown notes. All commands live in the **Rexue** category of the Command Palette.
+A Rex Lua extension for opening Git projects, managing worktrees in tabs, inspecting read-only diffs, monitoring AI coding agents, capturing Markdown notes, and tracking a global task checklist. All commands live in the **Rexue** category of the Command Palette.
 
 | Command | Action ID | What it does |
 | --- | --- | --- |
@@ -12,8 +12,9 @@ A Rex Lua extension for opening Git projects, managing worktrees in tabs, inspec
 | **Agents (All)** | `rexue_agents_all` | Floating coding agent board across all sessions |
 | **Layout (Dev)** | `rexue_layout_dev` | Switch session agents above the current workspace (80% width) with a full-height **Diff** (20%) |
 | **Notes** | `rexue_notes` | Two-page Markdown notes list, preview, and editor in a floating pane |
+| **Tasks** | `rexue_tasks` | Global two-state task checklist in a right split sidebar |
 
-**Requirements:** Git on the local Rex server's `PATH` and a Rex client with [Custom UI](https://www.superlogical.com/rex/docs/customize/custom-ui). **Diff**, **Agents**, and **Notes** use the experimental Lua block plugin API (`rex.plugin` / `rex.block_type` / `rex.tui`; tested on macOS with Rex Server `1.1.0-preview.4`, API rev 69).
+**Requirements:** Git on the local Rex server's `PATH` and a Rex client with [Custom UI](https://www.superlogical.com/rex/docs/customize/custom-ui). **Diff**, **Agents**, **Notes**, and **Tasks** use the experimental Lua block plugin API (`rex.plugin` / `rex.block_type` / `rex.tui`; tested on macOS with Rex Server `1.1.0-preview.4`, API rev 69).
 
 ## Install
 
@@ -22,7 +23,7 @@ Copy the modules and starter settings beside Rex's `init.lua` (or the parent dir
 ```sh
 dir="${XDG_CONFIG_HOME:-$HOME/.config}/rex"
 mkdir -p "$dir"
-cp rexue.lua rexue_diff*.lua rexue_agents*.lua rexue_notes*.lua "$dir/"
+cp rexue.lua rexue_diff*.lua rexue_agents*.lua rexue_notes*.lua rexue_tasks*.lua "$dir/"
 cp -n examples/rexue.toml "$dir/"
 ```
 
@@ -33,7 +34,7 @@ Register Rexue in `init.lua` (matches [examples/init.lua](examples/init.lua)):
 do
   local dir = rex.fs.script_dir()
   -- Enabling both Diff and Agents also registers rexue_layout_dev.
-  dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml", { diff = true, agents = true, notes = true })
+  dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml", { diff = true, agents = true, notes = true, tasks = true })
 end
 
 -- Optional shortcut for Agents (All)
@@ -46,7 +47,7 @@ Validate and reload:
 rex config check && rex config reload
 ```
 
-To uninstall, remove the registration block from `init.lua` and reload. Existing worktrees, branches, and notes remain on disk.
+To uninstall, remove the registration block from `init.lua` and reload. Existing worktrees, branches, notes, and tasks remain on disk.
 
 ## Configuration
 
@@ -60,6 +61,7 @@ To uninstall, remove the registration block from `init.lua` and reload. Existing
 | `opts.diff` | `boolean` | `false` | Registers `rexue_diff` (requires `rexue_diff*.lua`) |
 | `opts.agents` | `boolean` | `false` | Registers `rexue_agents`, `rexue_agents_session`, `rexue_agents_all` (requires `rexue_agents*.lua`) |
 | `opts.notes` | `boolean` | `false` | Registers `rexue_notes` (requires `rexue_notes*.lua`) |
+| `opts.tasks` | `boolean` | `false` | Registers `rexue_tasks` (requires `rexue_tasks*.lua`) |
 | `opts.diff` + `opts.agents` | — | `false` | Automatically registers `rexue_layout_dev` when both are `true` |
 
 Omit `opts` to enable **Projects** and **Worktrees** only.
@@ -82,9 +84,11 @@ projects = ["~/.config", "~/projects"]
 | --- | --- | --- |
 | **Keybindings** | `rex.bind("alt+a", "rexue_agents_all")` in `init.lua` | Works with any action ID from the table above |
 | **`rex notes` shortcut** | Bash/Zsh: `source examples/rex-notes.sh`<br>Nushell: `source examples/rex-notes.nu` | Forwards `rex notes` to `rex do rexue_notes` (use `command rex` to bypass in Bash/Zsh) |
+| **`rex tasks` shortcut** | Bash/Zsh: `source examples/rex-tasks.sh`<br>Nushell: `source examples/rex-tasks.nu` | Forwards `rex tasks` to `rex do rexue_tasks` (use `command rex` to bypass in Bash/Zsh) |
 | **Agents PNG icons** | Place `rexue_agents_kitty.lua` and `rexue_bees.json` beside `rexue.lua` | macOS/Linux local socket only. Maps `queen`, `pi`, `agy`, `codex`, `claude`, `opencode`, `grok` to arrays of 5 base64 square transparent PNGs (`wings up`, `wings down`, `idle`, `done`, `error`; each `≤ 4,096` base64 chars). Reopen **Agents** to apply; remove `rexue_bees.json` to fall back to text. |
 | **Managed worktrees** | `~/.rex/worktrees/<project>/<worktree>` | Prefixed with parent dir name on root collisions (e.g. `projects-app`). Changing `projects` never moves existing checkouts. |
 | **Notes files** | `~/.rex/notes/note-*.md` | Shared across all sessions on the server. Private (`0600`) UTF-8 Markdown written via `/usr/bin/mktemp` + atomic rename. |
+| **Tasks file** | `~/.rex/tasks/tasks.md` | Shared global Markdown checklist across all sessions on the server. Private (`0600`) UTF-8 written via `/usr/bin/mktemp` + atomic rename. |
 
 ## Usage
 
@@ -194,6 +198,25 @@ More captures: [editor](docs/notes-edit.png) · [light theme](docs/notes-light.p
 
 Autosaves after 350 ms and flushes on leaving the editor or closing the pane. If a write fails on disk, fix the error and press `Ctrl+S`; if a stale `.<note-id>.lock` directory blocks updates after a crash, confirm no writer is active before removing it.
 
+### Tasks
+
+Right split sidebar (30% width, `com.rexue.tasks.view`) via **Rexue → Tasks**, `rex do rexue_tasks`, or `rex tasks`. Opening **Tasks** again in the same window raises (if floating), focuses, and refreshes the existing pane. Works outside any Git repo and is a pure global two-state checklist (`- [ ]` / `- [x]`) with no send-to-agent controls.
+
+- **Editing**: Inline multi-line editing directly in the task slot or `+ Add a task` slot, with grapheme-aware cursor navigation across CJK and ZWJ emoji, hanging-indent wrapping, and a 1-column right gutter before the scrollbar rail. Paste sanitizes newlines and control characters into single-line task entries; `Esc` cancels and empty submits are ignored.
+- **Theme**: Inherits the terminal palette dynamically with zero hardcoded RGB values (ANSI `1–6` on light themes, `9–14` on dark themes). All elements (`◔`, checkboxes, `+`, and footer keycaps) align on one left axis with airy vertical breathing room on tall panes. Selected rows use a full-row reverse highlight band; completed items keep their position with a filled accent checkmark (`✓`) and clean dimmed text. Footer hints render as compact single-cell reverse keycaps with dimmed labels.
+- **Persistence & safety**: Stored in `~/.rex/tasks/tasks.md`. Reloads external changes with `r`. On external conflict during save, your edit draft is kept intact and the file is never overwritten.
+
+| Key / Input | Action |
+| --- | --- |
+| `j` / `k`, `↑` / `↓` | Move selection |
+| `a` | Start inline add (`+ Add a task`) |
+| `e` / `Enter` | Edit selected task inline |
+| `Space` | Toggle done / undone (stays in place) |
+| `K` / `J` | Move task up / down (no-op at boundaries) |
+| `d` / `u` | Delete task immediately / undo last delete at original index |
+| Mouse | Click checkbox to toggle done; click `+ Add a task` to add; click row to select; wheel scrolls |
+| `r` / `?` / `q` | Reload from disk · help · close pane |
+
 ## Verification
 
 **Automated (isolated private Rex server + real Git):**
@@ -205,6 +228,8 @@ python3 tests/agents_vt.py
 python3 tests/notes_store.py
 python3 tests/notes_cli.py
 python3 tests/notes_markdown.py
+python3 tests/tasks_store.py
+python3 tests/tasks_cli.py
 ```
 
 **macOS native client checklist:**
@@ -214,3 +239,4 @@ python3 tests/notes_markdown.py
 3. **Agents**: Open tab/session/floating all scopes (with and without `rexue_bees.json`) side by side with a live agent pane. Switch between dark and light terminal themes (and two distinct palettes of each) with the board, help overlay, compact list, and **Layout (Dev)** strip/bar open to confirm all UI chrome, selected-agent highlights (Roster card headers, Activity rows, compact rows), sprites, and labels follow the terminal theme without overlapping Kitty PNG icons. Check **Message** collapsed thinking/tool summaries + full CJK/ASCII reply wrapping, pinned prompts/errors/stalls, `[` / `]` / `PgUp` / `PgDn` scrolling, `e` expand/collapse, `d` details, `Enter` jump (including renamed tab & cross-session close), wheel selection, `?`, and `Esc`.
 4. **Notes**: Check floating Page 1 → Page 2 flow, CJK editing/wrapping at narrow widths (`24`, `32`, `40`), delete/undo, `c` light/dark toggle, and `rex notes` reuse.
 5. **Layout (Dev)**: Arrange a split tab while another tab already shows Diff. Check initial terminal focus, 80/20 width and 15/85 height. With and without `rexue_bees.json`, resize across `80×24`, `120×40`, `180×50`, `240×60` with 0, 1, 5, 10, 20 and 50 session agents. Check wrapping, duplicate names, row navigation and overflow. Switch between two agents via `Enter` and `Ctrl+]`, type and paste, and verify the active tab, other terminals and Diff stay put. Use `Esc` in the strip to reveal the original splits. Drag both borders and re-run after a config reload; check proportions, focus and no duplicates.
+6. **Tasks**: Open **Tasks** from a terminal outside and inside a Git repo; verify it opens as a right split sidebar (30% width) and re-running reuses, focuses, and refreshes the same pane (including via `rex tasks`). Add, inline-edit (with CJK and emoji), toggle done (`Space` and checkbox click), reorder (`K`/`J`), delete (`d`) and undo (`u`). Resize across narrow to wide widths (`24`, `32`, `44`, `80` cols) checking hanging-indent alignment, 1-column gutter before the scrollbar rail, single left alignment axis, airy spacing on tall panes, and readable 2-row compact reverse keycap footer hints. Switch between dark and light terminal themes to confirm ANSI palette inheritance, full-row reverse selection highlight, filled accent `✓`, and dimmed done text. Edit `~/.rex/tasks/tasks.md` externally, confirm `r` reloads and saving over an external change preserves the edit draft without overwriting. Close and reopen to confirm persistence.
