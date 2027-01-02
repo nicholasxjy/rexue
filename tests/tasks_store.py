@@ -441,6 +441,83 @@ class TasksStore(unittest.TestCase):
         self.assertTrue(tasks_md.is_symlink())
         self.assertFalse((self.home / "missing.md").exists())
 
+    def test_priority_and_tags_roundtrip_and_plain_compat(self):
+        tasks_md = self.directory / "tasks.md"
+        res = self.lua("""
+            -- Priority helpers
+            assert(tasks_store.normalize_priority("p1") == "P1")
+            assert(tasks_store.normalize_priority("[p2]") == "P2")
+            assert(tasks_store.normalize_priority(" [P3] ") == "P3")
+            assert(tasks_store.normalize_priority("P4") == nil)
+            assert(tasks_store.normalize_priority("") == nil)
+            assert(tasks_store.normalize_priority(nil) == nil)
+
+            assert(tasks_store.next_priority(nil) == "P1")
+            assert(tasks_store.next_priority("P1") == "P2")
+            assert(tasks_store.next_priority("p2") == "P3")
+            assert(tasks_store.next_priority("P3") == nil)
+
+            -- Priority cycling preserves text and UTF-8 #tags
+            local t0 = "Fix auth timeout #bug #后端"
+            local t1, p1 = tasks_store.cycle_priority(t0)
+            assert(t1 == "[P1] Fix auth timeout #bug #后端" and p1 == "P1")
+            local t2, p2 = tasks_store.cycle_priority(t1)
+            assert(t2 == "[P2] Fix auth timeout #bug #后端" and p2 == "P2")
+            local t3, p3 = tasks_store.cycle_priority(t2)
+            assert(t3 == "[P3] Fix auth timeout #bug #后端" and p3 == "P3")
+            local t4, p4 = tasks_store.cycle_priority(t3)
+            assert(t4 == t0 and p4 == nil)
+
+            -- Tag extraction handles UTF-8, punctuation, dedup, ignores ##headings
+            local meta = tasks_store.parse_meta("[p1] Ship (#ui), #后端 #ui ##ignored #v2-api.")
+            assert(meta.priority == "P1")
+            assert(meta.body == "Ship (#ui), #后端 #ui ##ignored #v2-api.")
+            assert(#meta.tags == 3 and meta.tags[1] == "#ui" and meta.tags[2] == "#后端" and meta.tags[3] == "#v2-api")
+
+            -- Plain task format_task leaves text untouched
+            assert(tasks_store.format_task("Plain task", nil) == "Plain task")
+            assert(tasks_store.format_task("Plain task", "p2", { "ui", "#后端" }) == "[P2] Plain task #ui #后端")
+
+            -- Round-trip save & load with canonicalized priority and untouched plain tasks
+            assert(#assert(store:load()) == 0)
+            assert(store:save({
+              { text = "Plain untouched task", done = false },
+              { text = "[p1] Urgent fix #bug #后端", done = false },
+              { text = "Design review #ui", done = true, priority = "p2" },
+            }))
+            local loaded = assert(store:load())
+            assert(#loaded == 3)
+            assert(loaded[1].text == "Plain untouched task" and loaded[1].done == false)
+            assert(loaded[2].text == "[P1] Urgent fix #bug #后端" and loaded[2].done == false)
+            assert(loaded[3].text == "[P2] Design review #ui" and loaded[3].done == true)
+
+            local m1 = tasks_store.parse_meta(loaded[1].text)
+            assert(m1.priority == nil and #m1.tags == 0)
+            local m2 = tasks_store.parse_meta(loaded[2].text)
+            assert(m2.priority == "P1" and #m2.tags == 2 and m2.tags[1] == "#bug" and m2.tags[2] == "#后端")
+            local m3 = tasks_store.parse_meta(loaded[3].text)
+            assert(m3.priority == "P2" and #m3.tags == 1 and m3.tags[1] == "#ui")
+
+            -- sync_from synchronizes seen baseline for sibling panes
+            local sibling = tasks_store.open(a.dir)
+            assert(sibling:sync_from(store))
+            assert(sibling:save({
+              { text = "Plain untouched task", done = false },
+              { text = "[P1] Urgent fix #bug #后端", done = false },
+              { text = "[P2] Design review #ui", done = true },
+              { text = "Added by sibling #sync", done = false },
+            }))
+            return true
+        """)
+        self.assertTrue(res)
+        self.assertEqual(
+            tasks_md.read_text(encoding="utf-8"),
+            "- [ ] Plain untouched task\n"
+            "- [ ] [P1] Urgent fix #bug #后端\n"
+            "- [x] [P2] Design review #ui\n"
+            "- [ ] Added by sibling #sync\n",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

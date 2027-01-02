@@ -3,6 +3,11 @@ local fs = rex.fs
 local M, Store = {}, {}
 Store.__index = Store
 
+M.PRIORITIES = { "P1", "P2", "P3" }
+
+local VALID_PRIORITIES = { P1 = true, P2 = true, P3 = true }
+local NEXT_PRIORITY = { P1 = "P2", P2 = "P3", P3 = nil }
+
 local tasks_filename = "tasks.md"
 local lock_filename = ".tasks.lock"
 local draft_template = ".tasks-XXXXXXXXXXXXXXXX"
@@ -50,6 +55,149 @@ function M.sanitize_text(s)
   return cleaned
 end
 
+--------------------------------------------------------------------------------
+-- Inline Metadata Helpers: Priority ([P1]/[P2]/[P3]) & UTF-8 Tags (#tag)
+--------------------------------------------------------------------------------
+function M.normalize_priority(p)
+  if type(p) ~= "string" then return nil end
+  local trimmed = p:match("^%s*(.-)%s*$")
+  local inner = trimmed:match("^%[([Pp][123])%]$") or trimmed:match("^([Pp][123])$")
+  if not inner then return nil end
+  local up = inner:upper()
+  return VALID_PRIORITIES[up] and up or nil
+end
+
+function M.next_priority(p)
+  local norm = M.normalize_priority(p)
+  if not norm then return "P1" end
+  return NEXT_PRIORITY[norm]
+end
+
+-- Strip a leading [P1]/[P2]/[P3] token (case-insensitive) and return (priority, body).
+-- If no leading priority is present, also check for a standalone inline [P1]/[P2]/[P3] token.
+function M.parse_priority(text)
+  if type(text) ~= "string" then return nil, "" end
+  local p_lead, rest_lead = text:match("^%s*%[([Pp][123])%]%s+(.*)$")
+  if p_lead and rest_lead and rest_lead:match("%S") then
+    return p_lead:upper(), rest_lead
+  end
+  local p_only = text:match("^%s*%[([Pp][123])%]%s*$")
+  if p_only then
+    return p_only:upper(), ""
+  end
+  -- Standalone inline token bounded by whitespace or string end.
+  local found
+  local body = text:gsub("(%s+)%[([Pp][123])%](%s*)", function(sp1, tok, sp2)
+    if found then return sp1 .. "[" .. tok .. "]" .. sp2 end
+    found = tok:upper()
+    if sp2 == "" then return "" end
+    return " "
+  end)
+  if found then
+    return found, (body:gsub("^%s+", ""):gsub("%s+$", ""))
+  end
+  return nil, text
+end
+
+-- Extract canonical UTF-8 #tags (preserving first-seen order, deduplicated).
+-- Trailing ASCII sentence punctuation is trimmed so "(#ui)," resolves to "#ui".
+local function clean_tag_token(tok)
+  local cleaned = tok:gsub("[,.;:!?%)%]}\"'`]+$", "")
+  if #cleaned < 2 or cleaned:sub(1, 1) ~= "#" then return nil end
+  -- Exclude Markdown heading runs like "##" or "#-".
+  if cleaned:sub(2, 2) == "#" then return nil end
+  local rest = cleaned:sub(2)
+  if rest == "" or rest:match("^[%p]+$") then return nil end
+  return cleaned
+end
+
+function M.extract_tags(text)
+  local tags, seen = {}, {}
+  if type(text) ~= "string" or text == "" then return tags end
+  local pos = 1
+  local len = #text
+  while pos <= len do
+    local hash = text:find("#", pos, true)
+    if not hash then break end
+    local prev = hash > 1 and text:sub(hash - 1, hash - 1) or ""
+    local boundary_ok = (hash == 1) or (prev:match("[%s%(%[{]") ~= nil)
+    if boundary_ok then
+      local stop = text:find("%s", hash) or (len + 1)
+      local raw_tok = text:sub(hash, stop - 1)
+      local tag = clean_tag_token(raw_tok)
+      if tag and not seen[tag] then
+        seen[tag] = true
+        tags[#tags + 1] = tag
+      end
+      pos = stop
+    else
+      pos = hash + 1
+    end
+  end
+  return tags
+end
+
+-- Parse priority and #tags from a task text string without mutating the Markdown string.
+function M.parse_meta(text)
+  text = type(text) == "string" and text or ""
+  local priority, body = M.parse_priority(text)
+  local tags = M.extract_tags(body)
+  return {
+    priority = priority,
+    tags = tags,
+    body = body,
+    raw = text,
+  }
+end
+
+-- Format canonical task text given body, optional priority, and optional extra tags.
+-- Plain tasks (no priority, no extra tags) return body verbatim.
+function M.format_task(body, priority, extra_tags)
+  body = type(body) == "string" and body or ""
+  local existing_p, stripped = M.parse_priority(body)
+  local p = M.normalize_priority(priority)
+  local out = (existing_p ~= nil) and stripped or body
+  if type(extra_tags) == "table" and #extra_tags > 0 then
+    local present = {}
+    for _, t in ipairs(M.extract_tags(out)) do present[t] = true end
+    for _, raw in ipairs(extra_tags) do
+      if type(raw) == "string" and raw ~= "" then
+        local tok = raw:sub(1, 1) == "#" and raw or ("#" .. raw)
+        local cleaned = clean_tag_token(tok)
+        if cleaned and not present[cleaned] then
+          present[cleaned] = true
+          out = (out == "") and cleaned or (out .. " " .. cleaned)
+        end
+      end
+    end
+  end
+  if p then
+    return out ~= "" and ("[" .. p .. "] " .. out) or ("[" .. p .. "]")
+  end
+  return out
+end
+
+-- Return updated task text with priority set (or removed when priority == nil).
+function M.set_priority(text, priority)
+  local existing_p, body = M.parse_priority(text or "")
+  local p = M.normalize_priority(priority)
+  if not p then
+    return existing_p and body or (text or "")
+  end
+  return body ~= "" and ("[" .. p .. "] " .. body) or ("[" .. p .. "]")
+end
+
+-- Cycle priority on a task text string: nil -> P1 -> P2 -> P3 -> nil.
+-- Returns (updated_text, new_priority).
+function M.cycle_priority(text)
+  local cur_p = M.parse_priority(text or "")
+  local nxt = M.next_priority(cur_p)
+  return M.set_priority(text or "", nxt), nxt
+end
+
+--------------------------------------------------------------------------------
+-- Filesystem Safety & Markdown Persistence
+--------------------------------------------------------------------------------
 local function validate_directory_syntax(directory)
   check(type(directory) == "string" and directory:match("^/.") and not directory:find("%z")
     and not directory:find("//") and not (directory .. "/"):find("/%.%.?/"),
@@ -177,6 +325,18 @@ local function validate_task_entry(entry, index)
   check(not has_control_chars(text), "Task " .. index .. " text contains unsupported control characters")
   check(is_valid_utf8(text), "Task " .. index .. " text is not valid UTF-8")
   check(text:match("%S") ~= nil, "Task " .. index .. " text cannot be empty")
+  -- Canonicalize priority token when present (explicit entry.priority or lowercase [p1]/[p2]/[p3]).
+  -- Plain tasks without priority are written byte-for-byte unchanged.
+  if entry.priority ~= nil then
+    local p = M.normalize_priority(entry.priority)
+    check(p ~= nil, "Task " .. index .. " has invalid priority: " .. tostring(entry.priority))
+    text = M.set_priority(text, p)
+  else
+    local parsed_p = M.parse_priority(text)
+    if parsed_p then
+      text = M.set_priority(text, parsed_p)
+    end
+  end
   return text, entry.done
 end
 
@@ -273,6 +433,15 @@ function Store:save(tasks)
   end)
   if not ok then return nil, err end
   return true, nil
+end
+
+-- Synchronize baseline metadata from a sibling in-plugin Tasks pane after a save.
+function Store:sync_from(other)
+  if type(other) ~= "table" or other.directory ~= self.directory then return false end
+  self.seen = other.seen
+  self.preamble = other.preamble
+  self.epilogue = other.epilogue
+  return true
 end
 
 return M

@@ -1,7 +1,8 @@
--- Native Tasks block: simple global 2-state Markdown checklist.
--- Zero hardcoded RGB: uses symbolic terminal defaults and ANSI slots only.
+-- Native Studio Tasks block: vibrant global Markdown checklist with priority, tags,
+-- live filtering, adaptive dark/light themes, and reactive sibling pane sync.
 local dir = rex.fs.script_dir()
 local store = dofile(dir .. "/rexue_tasks_store.lua")
+local theme = dofile(dir .. "/rexue_studio_theme.lua")
 local width, truncate = rex.text.width, rex.text.truncate
 
 local DELETE_UNDO_SEC = 10.0
@@ -9,6 +10,9 @@ local DOUBLE_CLICK_SEC = 0.45
 local ADD_ROW_ID = 0
 local ADD_TEXT = "Add a task"
 local rejected_input = "Input rejected. Use UTF-8 text without control characters."
+
+-- Registry of live Tasks block instances for in-plugin reactive sibling sync.
+local task_instances = {}
 
 local function clamp(n, low, high)
   if high < low then return low end
@@ -40,68 +44,16 @@ local function sanitize_display(s)
   return s
 end
 
---------------------------------------------------------------------------------
--- Zero-RGB Symbolic Terminal Palette
---------------------------------------------------------------------------------
-local function make_style(spec)
-  local ok, st = pcall(rex.tui.style, spec)
-  if ok then return st end
-  if spec.strikethrough then
-    local fallback = {}
-    for k, v in pairs(spec) do fallback[k] = v end
-    fallback.strikethrough = nil
-    fallback.dim = true
-    return rex.tui.style(fallback)
-  end
-  local safe = {}
-  if spec.fg ~= nil then safe.fg = spec.fg end
-  if spec.bg ~= nil then safe.bg = spec.bg end
-  if spec.bold then safe.bold = true end
-  if spec.dim then safe.dim = true end
-  if spec.reverse then safe.reverse = true end
-  return rex.tui.style(safe)
+local function get_palette(c)
+  return theme.palette(c.theme_mode or "auto")
 end
-
-local function build_palette()
-  local S = make_style
-  local function ansi(index)
-    return { light = index, dark = index + 8 }
-  end
-  local red, yellow, blue = ansi(1), ansi(3), ansi(4)
-  return {
-    plain          = S{ fg = "default", bg = "default" },
-    strong         = S{ fg = "default", bg = "default", bold = true },
-    dim            = S{ fg = "default", bg = "default", dim = true },
-    accent         = S{ fg = blue, bg = "default", bold = true },
-    accent_plain   = S{ fg = blue, bg = "default" },
-    check_done     = S{ fg = blue, bg = "default", reverse = true, bold = true },
-    sel_row        = S{ fg = "default", bg = "default", reverse = true },
-    sel_check_open = S{ fg = "default", bg = "default", dim = true, reverse = true },
-    sel_text       = S{ fg = "default", bg = "default", reverse = true, bold = true },
-    sel_done_text  = S{ fg = "default", bg = "default", reverse = true, dim = true },
-    done_text      = S{ fg = "default", bg = "default", dim = true },
-    cursor         = S{ fg = "default", bg = "default", reverse = true },
-    err            = S{ fg = red, bg = "default", bold = true },
-    notice         = S{ fg = blue, bg = "default" },
-    notice_undo    = S{ fg = yellow, bg = "default" },
-    notice_key     = S{ fg = yellow, bg = "default", bold = true },
-    rail_track     = S{ fg = "default", bg = "default", dim = true },
-    rail_thumb     = S{ fg = blue, bg = "default" },
-    foot_key       = S{ fg = "default", bg = "default", reverse = true },
-    foot_label     = S{ fg = "default", bg = "default", dim = true },
-    help_title     = S{ fg = blue, bg = "default", bold = true },
-    help_key       = S{ fg = blue, bg = "default", bold = true },
-    help_text      = S{ fg = "default", bg = "default" },
-  }
-end
-
-local P = build_palette()
 
 --------------------------------------------------------------------------------
 -- Grapheme-safe Offset-Preserving Wrapping & Cursor Helpers
 --------------------------------------------------------------------------------
-local function wrap_line(line, columns)
-  columns = math.max(1, columns)
+local function wrap_line_widths(line, first_cols, cont_cols)
+  first_cols = math.max(1, first_cols)
+  cont_cols = math.max(1, cont_cols or first_cols)
   line = line or ""
   local out = {}
   if line == "" then
@@ -109,7 +61,9 @@ local function wrap_line(line, columns)
     return out
   end
   local start = 1
+  local line_idx = 1
   repeat
+    local columns = (line_idx == 1) and first_cols or cont_cols
     local size, part = columns * 4 + 32
     repeat
       local limit = start + size
@@ -129,8 +83,13 @@ local function wrap_line(line, columns)
     end
     out[#out + 1] = { offset = start - 1, text = part }
     start = start + #part
+    line_idx = line_idx + 1
   until start > #line
   return out
+end
+
+local function wrap_line(line, columns)
+  return wrap_line_widths(line, columns, columns)
 end
 
 local function adjacent(text, pos, backwards)
@@ -156,6 +115,13 @@ local function adjacent(text, pos, backwards)
   end
   local nxt = utf8.offset(fragment, 2, 1) or (#fragment + 1)
   return fragment:sub(1, nxt - 1)
+end
+
+local function drop_last_utf8(s)
+  if not s or #s == 0 then return "" end
+  local p = utf8.offset(s, -1)
+  if not p then return "" end
+  return s:sub(1, p - 1)
 end
 
 local function is_word_char(cp)
@@ -262,7 +228,7 @@ local function move_edit_vertical(c, delta)
 end
 
 --------------------------------------------------------------------------------
--- Task State & Store Operations
+-- Filtering, Tag Discovery & Task State Helpers
 --------------------------------------------------------------------------------
 local function next_id(c)
   local id = c.next_id or 1
@@ -291,6 +257,20 @@ local function payload_copy(tasks)
   return out
 end
 
+local function info_tasks_copy(tasks)
+  local out = {}
+  for i = 1, #tasks do
+    local meta = store.parse_meta(tasks[i].text)
+    out[i] = {
+      text = tasks[i].text,
+      done = tasks[i].done == true,
+      priority = meta.priority,
+      tags = rex.json.array(meta.tags),
+    }
+  end
+  return out
+end
+
 local function count_done(tasks)
   local n = 0
   for i = 1, #tasks do
@@ -299,13 +279,68 @@ local function count_done(tasks)
   return n
 end
 
+local function collect_tags(tasks)
+  local tags, seen = {}, {}
+  for i = 1, #tasks do
+    local found = store.extract_tags(tasks[i].text)
+    for j = 1, #found do
+      local t = found[j]
+      if not seen[t] then
+        seen[t] = true
+        tags[#tags + 1] = t
+      end
+    end
+  end
+  return tags
+end
+
+local function is_filter_active(c)
+  return c.filter_mode == true
+    or (c.filter_query ~= nil and c.filter_query ~= "")
+    or (c.tag_filter ~= nil and c.tag_filter ~= "")
+end
+
+local function task_matches_filter(task, query, tag_filter)
+  if tag_filter and tag_filter ~= "" then
+    local tags = store.extract_tags(task.text)
+    local matched = false
+    for i = 1, #tags do
+      if tags[i] == tag_filter then
+        matched = true
+        break
+      end
+    end
+    if not matched then return false end
+  end
+  if query and query ~= "" then
+    local needle = query:lower()
+    if not (task.text or ""):lower():find(needle, 1, true) then
+      return false
+    end
+  end
+  return true
+end
+
+local function visible_indices(c)
+  local out = {}
+  local q = c.filter_query or ""
+  local tf = c.tag_filter
+  for i = 1, #c.tasks do
+    if task_matches_filter(c.tasks[i], q, tf) then
+      out[#out + 1] = i
+    end
+  end
+  return out
+end
+
 local function selected_task(c)
   if c.on_add_row or not c.selected_index then return nil end
   return c.tasks[c.selected_index]
 end
 
 local function normalize_selection(c)
-  if #c.tasks == 0 then
+  local vis = visible_indices(c)
+  if #vis == 0 then
     c.selected_index = nil
     c.on_add_row = true
     return
@@ -314,7 +349,21 @@ local function normalize_selection(c)
     c.selected_index = nil
     return
   end
-  c.selected_index = clamp(c.selected_index or 1, 1, #c.tasks)
+  if c.selected_index then
+    for i = 1, #vis do
+      if vis[i] == c.selected_index then return end
+    end
+    -- Snap to nearest visible task at or after old index, else last visible.
+    for i = 1, #vis do
+      if vis[i] >= c.selected_index then
+        c.selected_index = vis[i]
+        return
+      end
+    end
+    c.selected_index = vis[#vis]
+    return
+  end
+  c.selected_index = vis[1]
 end
 
 local function assign_reloaded_ids(c, old_tasks, loaded)
@@ -360,12 +409,43 @@ local function reload(c)
   end
   c.tasks = assign_reloaded_ids(c, c.tasks, loaded)
   c.error = nil
+  c.sibling_dirty = false
   if not c.notice_is_undo then clear_notice(c) end
   normalize_selection(c)
   return true
 end
 
+-- Reactive in-plugin sync across all open Tasks panes targeting the same store directory.
+local function broadcast_save(self)
+  local c = self.cache
+  local my_dir = c.store and c.store.directory
+  if not my_dir then return end
+  local snapshot = payload_copy(c.tasks)
+  for oid, other in pairs(task_instances) do
+    if oid ~= self.id then
+      local oc = other.cache
+      if oc and oc.store and oc.store.directory == my_dir then
+        if not oc.editing then
+          oc.store:sync_from(c.store)
+          oc.tasks = assign_reloaded_ids(oc, oc.tasks, snapshot)
+          oc.error = nil
+          oc.sibling_dirty = false
+          normalize_selection(oc)
+          other:redraw()
+        else
+          -- Never clobber an active draft or silently advance its conflict baseline.
+          oc.sibling_dirty = true
+          oc.notice = "Updated in another Tasks pane · Esc cancels & syncs"
+          oc.notice_is_undo = false
+          other:redraw()
+        end
+      end
+    end
+  end
+end
+
 local function start_add(c)
+  c.filter_mode = false
   c.editing = true
   c.edit_kind = "add"
   c.edit_text = ""
@@ -385,6 +465,7 @@ local function start_edit(c)
     start_add(c)
     return
   end
+  c.filter_mode = false
   c.editing = true
   c.edit_kind = "edit"
   c.edit_text = cur.text
@@ -403,7 +484,11 @@ local function cancel_edit(c)
   c.edit_cursor = 0
   c.edit_orig_text = nil
   c.edit_column = nil
-  normalize_selection(c)
+  if c.sibling_dirty then
+    reload(c)
+  else
+    normalize_selection(c)
+  end
 end
 
 local function commit_edit(self)
@@ -425,6 +510,12 @@ local function commit_edit(self)
     return true
   end
 
+  -- Canonicalize lowercase [p1]/[p2]/[p3] if user typed one inline.
+  local parsed_p = store.parse_priority(trimmed)
+  if parsed_p then
+    trimmed = store.set_priority(trimmed, parsed_p)
+  end
+
   if c.edit_kind == "add" then
     local candidate = payload_copy(c.tasks)
     candidate[#candidate + 1] = { text = trimmed, done = false }
@@ -434,13 +525,21 @@ local function commit_edit(self)
       clear_notice(c)
       return true
     end
-    c.tasks[#c.tasks + 1] = { id = next_id(c), text = trimmed, done = false }
+    local new_task = { id = next_id(c), text = trimmed, done = false }
+    c.tasks[#c.tasks + 1] = new_task
+    -- If active filter would hide the newly added task, clear filter so it stays visible.
+    if not task_matches_filter(new_task, c.filter_query, c.tag_filter) then
+      c.filter_query = ""
+      c.tag_filter = nil
+    end
     c.selected_index = #c.tasks
     c.on_add_row = false
     c.error = nil
+    c.sibling_dirty = false
     clear_notice(c)
     cancel_edit(c)
     c.follow_selection = true
+    broadcast_save(self)
     return true
   end
 
@@ -467,13 +566,16 @@ local function commit_edit(self)
   end
   cur.text = trimmed
   c.error = nil
+  c.sibling_dirty = false
   clear_notice(c)
   cancel_edit(c)
   c.follow_selection = true
+  broadcast_save(self)
   return true
 end
 
-local function toggle_task(c, idx)
+local function toggle_task(self, idx)
+  local c = self.cache
   local cur = idx and c.tasks[idx]
   if not cur then return false end
   local prev = cur.done
@@ -486,6 +588,29 @@ local function toggle_task(c, idx)
   end
   cur.done = not prev
   c.error = nil
+  broadcast_save(self)
+  return true
+end
+
+local function cycle_priority_selected(self)
+  local c = self.cache
+  local idx = c.selected_index
+  local cur = selected_task(c)
+  if not cur then return false end
+  local updated_text, new_p = store.cycle_priority(cur.text)
+  local candidate = payload_copy(c.tasks)
+  candidate[idx].text = updated_text
+  local ok, err = c.store:save(candidate)
+  if not ok then
+    c.error = err or "Failed to save tasks."
+    return false
+  end
+  cur.text = updated_text
+  c.error = nil
+  c.notice = new_p and ("Priority: " .. new_p) or "Priority cleared"
+  c.notice_is_undo = false
+  c.follow_selection = true
+  broadcast_save(self)
   return true
 end
 
@@ -509,6 +634,7 @@ local function delete_selected(self)
   else
     c.selected_index = clamp(idx, 1, #c.tasks)
     c.on_add_row = false
+    normalize_selection(c)
   end
   c.follow_selection = true
 
@@ -517,7 +643,7 @@ local function delete_selected(self)
     task = { id = removed.id, text = removed.text, done = removed.done },
     index = idx,
   }
-  c.notice = 'Deleted "' .. fit(removed.text, 24) .. '" · u undo'
+  c.notice = 'Deleted "' .. fit(removed.text, 22) .. '" · u undo'
   c.notice_is_undo = true
   c.undo_delete_timer = self:after(DELETE_UNDO_SEC, function()
     c.undo_delete_timer = nil
@@ -528,10 +654,12 @@ local function delete_selected(self)
     end
     self:redraw()
   end)
+  broadcast_save(self)
   return true
 end
 
-local function undo_delete(c)
+local function undo_delete(self)
+  local c = self.cache
   local backup = c.deleted_backup
   if not backup then return false end
   local restore_idx = clamp(backup.index, 1, #c.tasks + 1)
@@ -560,14 +688,23 @@ local function undo_delete(c)
   c.notice = "Restored task"
   c.notice_is_undo = false
   c.follow_selection = true
+  broadcast_save(self)
   return true
 end
 
-local function move_selected(c, delta)
+local function move_selected(self, delta)
+  local c = self.cache
   if c.on_add_row or not c.selected_index then return false end
   local idx = c.selected_index
-  local dst = idx + delta
-  if dst < 1 or dst > #c.tasks then return false end
+  local vis = visible_indices(c)
+  local pos
+  for i = 1, #vis do
+    if vis[i] == idx then pos = i; break end
+  end
+  if not pos then return false end
+  local dst_pos = pos + delta
+  if dst_pos < 1 or dst_pos > #vis then return false end
+  local dst = vis[dst_pos]
   local candidate = payload_copy(c.tasks)
   candidate[idx], candidate[dst] = candidate[dst], candidate[idx]
   local ok, err = c.store:save(candidate)
@@ -579,75 +716,149 @@ local function move_selected(c, delta)
   c.selected_index = dst
   c.error = nil
   c.follow_selection = true
+  broadcast_save(self)
   return true
+end
+
+local function cycle_tag_filter(c)
+  local tags = collect_tags(c.tasks)
+  if #tags == 0 then
+    c.tag_filter = nil
+    c.notice = "No #tags found"
+    c.notice_is_undo = false
+    normalize_selection(c)
+    return true
+  end
+  if not c.tag_filter then
+    c.tag_filter = tags[1]
+  else
+    local next_tag = nil
+    for i = 1, #tags do
+      if tags[i] == c.tag_filter then
+        next_tag = tags[i + 1]
+        break
+      end
+    end
+    c.tag_filter = next_tag
+  end
+  c.notice = c.tag_filter and ("Tag filter: " .. c.tag_filter) or "Tag filter: All"
+  c.notice_is_undo = false
+  c.follow_selection = true
+  normalize_selection(c)
+  return true
+end
+
+local function cycle_theme_mode(c, explicit_mode)
+  if explicit_mode ~= nil and explicit_mode ~= "" then
+    c.theme_mode = theme.normalize_mode(explicit_mode)
+  else
+    c.theme_mode = theme.next_mode(c.theme_mode)
+  end
+  c.notice = "Theme: " .. c.theme_mode
+  c.notice_is_undo = false
+  return c.theme_mode
 end
 
 --------------------------------------------------------------------------------
 -- Layout Metrics, Visual Row Builder & Scroll Anchoring
 --------------------------------------------------------------------------------
 local function layout_metrics(w, h)
-  local pad_x = (w >= 36) and 2 or ((w >= 26) and 1 or 0)
-  local left_x = 1 + pad_x
+  local pad_x = (w >= 36) and 2 or 1
+  local rail_x = pad_x
+  local check_x = rail_x + 2
   local gap_after_icon = (w >= 32) and 2 or 1
   local prefix_w = 1 + gap_after_icon
-  local text_x = left_x + prefix_w
-  local right_edge = math.max(left_x, w - math.max(pad_x, 2))
+  local text_x = check_x + prefix_w
+  local right_edge = math.max(text_x, w - math.max(pad_x, 2))
   local text_w = math.max(1, right_edge - text_x + 1)
-  local pill_x1 = math.max(1, left_x - 1)
-  local pill_x2 = math.max(right_edge, w - 2)
-  local pill_w = math.max(1, pill_x2 - pill_x1 + 1)
+  local row_x1 = rail_x
+  local row_x2 = math.max(right_edge, w - 2)
+  local row_w = math.max(1, row_x2 - row_x1 + 1)
   return {
     pad_x = pad_x,
-    left_x = left_x,
+    rail_x = rail_x,
+    left_x = check_x,
     gap_after_icon = gap_after_icon,
     prefix_w = prefix_w,
     text_x = text_x,
     right_edge = right_edge,
     text_w = text_w,
-    pill_x1 = pill_x1,
-    pill_x2 = pill_x2,
-    pill_w = pill_w,
-    top_pad = (h >= 10) and 1 or 0,
+    row_x1 = row_x1,
+    row_x2 = row_x2,
+    row_w = row_w,
+    compact_prio = (w < 30),
     hdr_gap = (h >= 12) and 1 or 0,
-    bot_pad = (h >= 12) and 1 or 0,
-    spacious = (h >= 22),
+    spacious = (h >= 20),
     add_gap = (h >= 10),
   }
 end
 
-local function build_visual_rows(c, text_w, spacious, add_gap)
+local function prio_badge_text(prio, compact)
+  if not prio then return nil, 0 end
+  local lbl = compact and prio or (" " .. prio .. " ")
+  return lbl, text_width(lbl) + 1
+end
+
+local function build_visual_rows(c, m)
+  local text_w = m.text_w
   local rows = {}
   local selected_range = nil
   local cursor_visual_idx = nil
+  local vis = visible_indices(c)
 
-  for i = 1, #c.tasks do
-    if spacious and i > 1 then
+  for vi = 1, #vis do
+    local i = vis[vi]
+    if m.spacious and vi > 1 then
       rows[#rows + 1] = { is_spacer = true, task_id = nil, subline = 1, text = "" }
     end
     local t = c.tasks[i]
     local is_editing = c.editing and c.edit_kind == "edit" and c.selected_index == i
     local is_sel = (not c.on_add_row) and c.selected_index == i
-    local src_text = is_editing and c.edit_text or t.text
-    local wrapped = wrap_line(src_text, text_w)
     local first_v = #rows + 1
-    local cur_sub = is_editing and cursor_wrapped_row(wrapped, c.edit_cursor) or nil
-    for s = 1, #wrapped do
-      local wrow = wrapped[s]
-      local vidx = #rows + 1
-      rows[vidx] = {
-        task_index = i,
-        task_id = t.id,
-        done = t.done,
-        selected = is_sel,
-        is_add = false,
-        is_editing = is_editing,
-        subline = s,
-        total_sublines = #wrapped,
-        offset = wrow.offset,
-        text = wrow.text,
-      }
-      if is_editing and s == cur_sub then
-        cursor_visual_idx = vidx
+
+    if is_editing then
+      local wrapped = wrap_line(c.edit_text, text_w)
+      local cur_sub = cursor_wrapped_row(wrapped, c.edit_cursor)
+      for s = 1, #wrapped do
+        local wrow = wrapped[s]
+        local vidx = #rows + 1
+        rows[vidx] = {
+          task_index = i,
+          task_id = t.id,
+          done = t.done,
+          selected = is_sel,
+          is_add = false,
+          is_editing = true,
+          subline = s,
+          total_sublines = #wrapped,
+          offset = wrow.offset,
+          text = wrow.text,
+        }
+        if s == cur_sub then cursor_visual_idx = vidx end
+      end
+    else
+      local meta = store.parse_meta(t.text)
+      local badge_lbl, badge_slot = prio_badge_text(meta.priority, m.compact_prio)
+      local first_w = math.max(1, text_w - badge_slot)
+      local wrapped = wrap_line_widths(meta.body, first_w, text_w)
+      for s = 1, #wrapped do
+        local wrow = wrapped[s]
+        local vidx = #rows + 1
+        rows[vidx] = {
+          task_index = i,
+          task_id = t.id,
+          done = t.done,
+          priority = (s == 1) and meta.priority or nil,
+          badge_lbl = (s == 1) and badge_lbl or nil,
+          badge_slot = (s == 1) and badge_slot or 0,
+          selected = is_sel,
+          is_add = false,
+          is_editing = false,
+          subline = s,
+          total_sublines = #wrapped,
+          offset = wrow.offset,
+          text = wrow.text,
+        }
       end
     end
     if is_sel then
@@ -655,7 +866,11 @@ local function build_visual_rows(c, text_w, spacious, add_gap)
     end
   end
 
-  if #c.tasks > 0 and add_gap then
+  if #vis == 0 and is_filter_active(c) and not c.editing then
+    rows[#rows + 1] = { is_empty_filter = true, task_id = nil, subline = 1, text = "No matching tasks" }
+  end
+
+  if #vis > 0 and m.add_gap then
     rows[#rows + 1] = { is_spacer = true, task_id = nil, subline = 1, text = "" }
   end
 
@@ -679,9 +894,7 @@ local function build_visual_rows(c, text_w, spacious, add_gap)
         offset = wrow.offset,
         text = wrow.text,
       }
-      if s == cur_sub then
-        cursor_visual_idx = vidx
-      end
+      if s == cur_sub then cursor_visual_idx = vidx end
     end
     selected_range = { first_v, #rows }
   else
@@ -711,7 +924,7 @@ local function resolve_anchor_scroll(c, rows)
   local last_for_id = nil
   for i = 1, #rows do
     local r = rows[i]
-    if not r.is_spacer and r.task_id == c.anchor_id then
+    if not r.is_spacer and not r.is_empty_filter and r.task_id == c.anchor_id then
       last_for_id = i
       if r.subline == (c.anchor_subline or 1) then
         return i
@@ -730,15 +943,15 @@ local function update_anchor_from_scroll(c, rows)
   end
   local start = clamp(c.scroll_row, 1, #rows)
   local top = rows[start]
-  if top.is_spacer then
+  if top.is_spacer or top.is_empty_filter then
     for i = start + 1, #rows do
-      if not rows[i].is_spacer then
+      if not rows[i].is_spacer and not rows[i].is_empty_filter then
         top = rows[i]
         break
       end
     end
   end
-  if top and not top.is_spacer then
+  if top and not top.is_spacer and not top.is_empty_filter then
     c.anchor_id = top.task_id
     c.anchor_subline = top.subline
   end
@@ -747,7 +960,7 @@ end
 --------------------------------------------------------------------------------
 -- Drawing
 --------------------------------------------------------------------------------
-local function draw_scrollbar(frame, x, y0, h, total, offset)
+local function draw_scrollbar(frame, x, y0, h, total, offset, P)
   if total <= h or h <= 0 then return end
   local thumb_h = math.max(1, math.floor(h * h / total + 0.5))
   local max_off = math.max(1, total - h)
@@ -758,39 +971,172 @@ local function draw_scrollbar(frame, x, y0, h, total, offset)
   end
 end
 
-local function draw_header(c, frame, m)
-  frame:fill(P.plain)
-  local left_x = m.left_x
-  local right_edge = m.right_edge
-  local avail = math.max(0, right_edge - left_x + 1)
-  local gap_s = string.rep(" ", m.gap_after_icon)
-
-  local left_end = frame:print(left_x, 1, P.accent("◔"), P.plain(gap_s), P.strong("Tasks")) - 1
-  local left_used = left_end - left_x + 1
-  local done_n = count_done(c.tasks)
-  local full_s = done_n .. " done"
-  local short_s = tostring(done_n)
-
-  local label = nil
-  if left_used + 1 + text_width(full_s) <= avail then
-    label = full_s
-  elseif left_used + 1 + text_width(short_s) <= avail then
-    label = short_s
+-- Style inline #tag tokens inside a single rendered task line without shifting columns.
+local function print_styled_task_line(frame, x, y, text, base_st, tag_st)
+  if not text or text == "" then return x end
+  local pos = 1
+  local len = #text
+  local cx = x
+  local runs = {}
+  while pos <= len do
+    local hash = text:find("#", pos, true)
+    if not hash then
+      runs[#runs + 1] = base_st(text:sub(pos))
+      break
+    end
+    local prev = hash > 1 and text:sub(hash - 1, hash - 1) or ""
+    local boundary_ok = (hash == 1) or (prev:match("[%s%(%[{]") ~= nil)
+    if boundary_ok then
+      local stop = text:find("%s", hash) or (len + 1)
+      local raw_tok = text:sub(hash, stop - 1)
+      local lead_tag = raw_tok:gsub("[,.;:!?%)%]}\"'`]+$", "")
+      local valid = (#lead_tag >= 2 and lead_tag:sub(2, 2) ~= "#" and not lead_tag:sub(2):match("^[%p]+$"))
+      if valid then
+        if hash > pos then
+          runs[#runs + 1] = base_st(text:sub(pos, hash - 1))
+        end
+        runs[#runs + 1] = tag_st(lead_tag)
+        local trail_len = #raw_tok - #lead_tag
+        if trail_len > 0 then
+          runs[#runs + 1] = base_st(raw_tok:sub(#lead_tag + 1))
+        end
+        pos = stop
+      else
+        runs[#runs + 1] = base_st(text:sub(pos, hash))
+        pos = hash + 1
+      end
+    else
+      runs[#runs + 1] = base_st(text:sub(pos, hash))
+      pos = hash + 1
+    end
   end
-  if label then
-    local lx = right_edge - text_width(label) + 1
-    frame:print(lx, 1, P.dim(label))
+  if #runs > 0 then
+    cx = frame:print(x, y, unpack(runs))
+  end
+  return cx
+end
+
+local function draw_header(c, frame, m, P)
+  frame:fill(P.surface_alt)
+  local w = frame.width
+  local left_x = m.rail_x
+  local right_edge = m.right_edge
+  local is_term = (P.mode == "terminal")
+  local alt_bg = (not is_term and P.raw) and P.raw.surface_alt_bg or "default"
+
+  local bar_st = is_term and (c.focused and P.border_focus or P.border)
+    or theme.style{ fg = c.focused and P.raw.border_focus or P.raw.border, bg = alt_bg, bold = c.focused }
+  local title_st = is_term and (c.focused and P.accent or P.strong)
+    or theme.style{ fg = c.focused and P.raw.accent or P.raw.fg_ink, bg = alt_bg, bold = true }
+  local meta_st = is_term and P.dim
+    or theme.style{ fg = P.raw.fg_muted, bg = alt_bg }
+  local sub_st = is_term and P.dim
+    or theme.style{ fg = P.raw.fg_subtle, bg = alt_bg }
+
+  local total_n = #c.tasks
+  local done_n = count_done(c.tasks)
+  local count_full = string.format(" · %d/%d done", done_n, total_n)
+  local count_short = string.format(" · %d/%d", done_n, total_n)
+
+  local bar_glyph = c.focused and "┃" or "▎"
+  local left_end = frame:print(left_x, 1, bar_st(bar_glyph), meta_st(" "), title_st("TASKS")) - 1
+
+  -- Right-aligned micro progress bar + optional non-auto theme badge
+  local right_x = right_edge + 1
+  if c.theme_mode ~= "auto" and w >= 36 then
+    local tlbl = (c.theme_mode == "terminal") and "term" or c.theme_mode
+    local tw = text_width(tlbl)
+    if right_x - tw - 2 > left_end + 6 then
+      right_x = right_x - tw
+      frame:print(right_x, 1, sub_st(tlbl))
+      right_x = right_x - 1
+    end
+  end
+
+  local bar_w = 5
+  if total_n > 0 and right_x - bar_w - 2 > left_end + text_width(count_short) + 1 then
+    local filled = math.floor((done_n / total_n) * bar_w + 0.5)
+    filled = clamp(filled, 0, bar_w)
+    right_x = right_x - bar_w
+    frame:print(right_x, 1,
+      P.bar_fill(string.rep("━", filled)),
+      P.bar_empty(string.rep("─", bar_w - filled)))
+    right_x = right_x - 1
+  end
+
+  local room_for_count = right_x - left_end - 1
+  if room_for_count >= text_width(count_full) then
+    frame:print(left_end + 1, 1, meta_st(count_full))
+  elseif room_for_count >= text_width(count_short) then
+    frame:print(left_end + 1, 1, meta_st(count_short))
   end
 end
 
-local function draw_notice(c, frame, m, abs_y)
-  frame:fill(P.plain)
-  local left_x = m.left_x
+local function draw_filter_bar(c, frame, m, P, abs_y)
+  frame:fill(P.filter_bar)
+  local left_x = m.rail_x
+  local right_edge = m.right_edge
+  c.hit.filter_y = abs_y
+
+  local vis = visible_indices(c)
+  local clr = " × "
+  local clr_w = text_width(clr)
+  local clr_x = right_edge - clr_w + 1
+  if clr_x > left_x + 4 then
+    frame:print(clr_x, 1, P.filter_dim(clr))
+    c.hit.filter_clear = { clr_x, clr_x + clr_w - 1 }
+  else
+    clr_x = right_edge + 1
+  end
+
+  local cnt = string.format("%d/%d", #vis, #c.tasks)
+  local cnt_w = text_width(cnt)
+  local cnt_x = clr_x - cnt_w - 1
+  if cnt_x > left_x + 6 then
+    frame:print(cnt_x, 1, P.filter_dim(cnt))
+  else
+    cnt_x = clr_x
+  end
+
+  local x = left_x
+  if c.tag_filter and c.tag_filter ~= "" then
+    local chip = " " .. c.tag_filter .. " "
+    local max_chip = math.max(3, cnt_x - x - 2)
+    x = frame:print(x, 1, P.filter_chip_active(fit(chip, max_chip)))
+    if x < cnt_x then x = frame:print(x, 1, P.filter_bar(" ")) end
+  end
+
+  local q = c.filter_query or ""
+  if c.filter_mode or q ~= "" then
+    local avail = math.max(1, cnt_x - x - 1)
+    if avail >= 3 then
+      x = frame:print(x, 1, P.filter_prompt("/ "))
+      local qroom = math.max(1, cnt_x - x - (c.filter_mode and 2 or 1))
+      if q == "" then
+        if c.filter_mode then
+          frame:print(x, 1, P.filter_prompt("▏"), P.filter_dim(fit("filter or #tag", math.max(0, qroom - 1))))
+        end
+      else
+        local qfit = fit(q, qroom)
+        if c.filter_mode then
+          frame:print(x, 1, P.filter_bar(qfit), P.filter_prompt("▏"))
+        else
+          frame:print(x, 1, P.filter_bar(qfit))
+        end
+      end
+    end
+  end
+end
+
+local function draw_notice(c, frame, m, abs_y, P)
+  frame:fill(P.surface_alt)
+  local left_x = m.rail_x
   local max_w = math.max(1, m.right_edge - left_x + 1)
   c.hit.notice_y = abs_y
   if c.error then
     local msg = sanitize_display(c.error)
-    frame:print(left_x, 1, P.err(fit(msg, max_w)))
+    local st = (P.mode == "terminal") and P.err or P.badge_err
+    frame:print(left_x, 1, st(fit(" " .. msg .. " ", max_w)))
     return
   end
   if c.notice then
@@ -801,7 +1147,7 @@ local function draw_notice(c, frame, m, abs_y)
         local suf_w = text_width(" · ") + text_width(suffix)
         if max_w > suf_w + 4 then
           local pre_fit = fit(prefix, max_w - suf_w)
-          frame:print(left_x, 1, P.notice_undo(pre_fit), P.dim(" · "), P.notice_key(suffix))
+          frame:print(left_x, 1, P.notice_undo(pre_fit), P.notice_undo(" · "), P.notice_key(suffix))
           return
         end
       end
@@ -812,25 +1158,26 @@ local function draw_notice(c, frame, m, abs_y)
   end
 end
 
-local function measure_hint_row(items, gap)
+local function measure_hint_row(items, gap, pad_key)
   local total = 0
   for i = 1, #items do
     local it = items[i]
     if i > 1 then total = total + gap end
-    total = total + text_width(it[1]) + 1 + text_width(it[2])
+    local kw = text_width(it[1]) + (pad_key and 2 or 0)
+    total = total + kw + 1 + text_width(it[2])
   end
   return total
 end
 
-local function draw_hint_row(frame, y, abs_y, start_x, items, gap, btns)
+local function draw_hint_row(frame, y, abs_y, start_x, items, gap, pad_key, btns, P)
   local x = start_x
   for i = 1, #items do
     local it = items[i]
-    local key_s = it[1]
+    local key_s = pad_key and (" " .. it[1] .. " ") or it[1]
     local lbl_s = it[2]
     local w_seg = text_width(key_s) + 1 + text_width(lbl_s)
     if x + w_seg - 1 > frame.width then break end
-    frame:print(x, y, P.foot_key(key_s), P.plain(" "), P.foot_label(lbl_s))
+    frame:print(x, y, P.foot_key(key_s), P.foot_label(" " .. lbl_s))
     if it[3] then
       btns[#btns + 1] = { x1 = x, x2 = x + w_seg - 1, y = abs_y, action = it[3] }
     end
@@ -838,10 +1185,10 @@ local function draw_hint_row(frame, y, abs_y, start_x, items, gap, btns)
   end
 end
 
-local function draw_footer(c, frame, m, abs_y1)
-  frame:fill(P.plain)
+local function draw_footer(c, frame, m, abs_y1, P)
+  frame:fill(P.surface_alt)
   local w = frame.width
-  local left_x = m.left_x
+  local left_x = m.rail_x
   local avail = math.max(1, w - left_x + 1)
   local btns = {}
   c.hit.footer_y1 = abs_y1
@@ -852,89 +1199,66 @@ local function draw_footer(c, frame, m, abs_y1)
     local items = w >= 32
       and { { "↑↓", "scroll", nil }, { "? / Esc", "close", "close_help" } }
       or { { "↑↓", "scroll", nil }, { "Esc", "close", "close_help" } }
-    draw_hint_row(frame, 1, abs_y1, left_x, items, 2, btns)
+    draw_hint_row(frame, 1, abs_y1, left_x, items, 2, w >= 34, btns, P)
+    return
+  end
+
+  if c.filter_mode then
+    local items = w >= 30
+      and { { "↵", "apply", "apply_filter" }, { "Esc", "clear", "clear_filter" } }
+      or { { "↵", "ok", "apply_filter" }, { "Esc", "clr", "clear_filter" } }
+    draw_hint_row(frame, 1, abs_y1, left_x, items, 2, w >= 32, btns, P)
     return
   end
 
   if c.editing then
-    local items = w >= 26
+    local items = w >= 28
       and { { "Enter", "save", "save" }, { "Esc", "cancel", "cancel" } }
       or { { "↵", "save", "save" }, { "Esc", "cancel", "cancel" } }
-    local gap = measure_hint_row(items, 3) <= avail and 3 or 2
-    draw_hint_row(frame, 1, abs_y1, left_x, items, gap, btns)
+    local pad_key = measure_hint_row(items, 2, true) <= avail
+    draw_hint_row(frame, 1, abs_y1, left_x, items, 2, pad_key, btns, P)
     return
   end
 
-  if w >= 28 then
-    local tiers = {
-      {
-        gap = 3,
-        r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "d", "delete", "delete" } },
-        r2 = { { "K", "move up", "move_up" }, { "J", "move down", "move_down" } },
-      },
-      {
-        gap = 2,
-        r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "d", "delete", "delete" } },
-        r2 = { { "K", "move up", "move_up" }, { "J", "move down", "move_down" } },
-      },
-      {
-        gap = 2,
-        r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "d", "del", "delete" } },
-        r2 = { { "K", "up", "move_up" }, { "J", "down", "move_down" } },
-      },
-      {
-        gap = 1,
-        r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "d", "del", "delete" } },
-        r2 = { { "K", "up", "move_up" }, { "J", "down", "move_down" } },
-      },
-    }
-    local chosen = tiers[#tiers]
-    for i = 1, #tiers do
-      local t = tiers[i]
-      if measure_hint_row(t.r1, t.gap) <= avail and measure_hint_row(t.r2, t.gap) <= avail then
-        chosen = t
-        break
-      end
-    end
-    draw_hint_row(frame, 1, abs_y1, left_x, chosen.r1, chosen.gap, btns)
-    draw_hint_row(frame, 2, abs_y1 + 1, left_x, chosen.r2, chosen.gap, btns)
-    return
-  end
-
-  -- Flow wrap fallback for ultra-narrow widths (w < 28)
-  local all_items = {
-    { "a", "add", "add" },
-    { "e", "edit", "edit" },
-    { "␣", "done", "toggle" },
-    { "d", "del", "delete" },
-    { "K", "up", "move_up" },
-    { "J", "down", "move_down" },
+  local tiers = {
+    {
+      gap = 2, pad = true,
+      r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "p", "prio", "priority" }, { "d", "del", "delete" } },
+      r2 = { { "/", "find", "filter" }, { "f", "tag", "tag_filter" }, { "K", "up", "move_up" }, { "J", "dn", "move_down" }, { "c", "theme", "theme" } },
+    },
+    {
+      gap = 2, pad = false,
+      r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "p", "prio", "priority" }, { "d", "del", "delete" } },
+      r2 = { { "/", "find", "filter" }, { "f", "tag", "tag_filter" }, { "K", "up", "move_up" }, { "J", "dn", "move_down" }, { "c", "theme", "theme" } },
+    },
+    {
+      gap = 1, pad = false,
+      r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "p", "prio", "priority" }, { "d", "del", "delete" } },
+      r2 = { { "/", "find", "filter" }, { "f", "tag", "tag_filter" }, { "K", "up", "move_up" }, { "J", "dn", "move_down" }, { "c", "theme", "theme" } },
+    },
+    {
+      gap = 1, pad = false,
+      r1 = { { "a", "add", "add" }, { "e", "ed", "edit" }, { "␣", "ok", "toggle" }, { "p", "P", "priority" }, { "d", "del", "delete" } },
+      r2 = { { "/", "find", "filter" }, { "f", "tag", "tag_filter" }, { "K/J", "mv", nil }, { "c", "thm", "theme" } },
+    },
   }
-  local rows = { {}, {} }
-  local row_w = { 0, 0 }
-  local r_idx = 1
-  local gap = 2
-  for i = 1, #all_items do
-    local it = all_items[i]
-    local item_w = text_width(it[1]) + 1 + text_width(it[2])
-    local add_w = row_w[r_idx] == 0 and item_w or (gap + item_w)
-    if r_idx == 1 and row_w[1] > 0 and row_w[1] + add_w > avail then
-      r_idx = 2
-      add_w = item_w
+  local chosen = tiers[#tiers]
+  for i = 1, #tiers do
+    local t = tiers[i]
+    if measure_hint_row(t.r1, t.gap, t.pad) <= avail and measure_hint_row(t.r2, t.gap, t.pad) <= avail then
+      chosen = t
+      break
     end
-    rows[r_idx][#rows[r_idx] + 1] = it
-    row_w[r_idx] = row_w[r_idx] + add_w
   end
-  local gap1 = measure_hint_row(rows[1], 2) <= avail and 2 or 1
-  local gap2 = measure_hint_row(rows[2], 2) <= avail and 2 or 1
-  draw_hint_row(frame, 1, abs_y1, left_x, rows[1], gap1, btns)
-  draw_hint_row(frame, 2, abs_y1 + 1, left_x, rows[2], gap2, btns)
+  draw_hint_row(frame, 1, abs_y1, left_x, chosen.r1, chosen.gap, chosen.pad, btns, P)
+  draw_hint_row(frame, 2, abs_y1 + 1, left_x, chosen.r2, chosen.gap, chosen.pad, btns, P)
 end
 
-local function draw_help(c, frame, m)
-  frame:fill(P.help_text)
+local function draw_help(c, frame, m, P)
+  frame:fill(P.help_bg)
   local hdr, rest = frame:cut_top(1)
-  local x = m.left_x
+  local x = m.rail_x
+  hdr:fill(P.help_title)
   hdr:print(x, 1, P.help_title(fit("Tasks — Shortcuts", math.max(1, hdr.width - x))))
 
   local narrow = rest.width < 36
@@ -943,9 +1267,13 @@ local function draw_help(c, frame, m)
     { "a / n", "Add task" },
     { "e / ↵", "Edit task" },
     { "Space/x", "Toggle done" },
+    { "p", "Cycle priority" },
+    { "/", "Filter tasks" },
+    { "f", "Cycle #tag" },
     { "d / BS", "Delete task" },
     { "u", "Undo delete" },
     { "K / J", "Move up/down" },
+    { "c", "Cycle theme" },
     { "r", "Reload file" },
     { "? / q", "Help / Close" },
   } or {
@@ -953,12 +1281,16 @@ local function draw_help(c, frame, m)
     { "a / n", "Add a new task" },
     { "e / Enter", "Edit selected task" },
     { "Space / x", "Toggle done (stays in place)" },
+    { "p", "Cycle priority (P1 / P2 / P3 / none)" },
+    { "/", "Live filter by text or #tag" },
+    { "f", "Cycle #tag filter pills" },
     { "d / BS / Del", "Delete task (10s undo)" },
     { "u", "Undo recent delete" },
     { "K / Alt+↑", "Move task up" },
     { "J / Alt+↓", "Move task down" },
+    { "c", "Cycle theme (auto/dark/light/term)" },
     { "r", "Reload from disk" },
-    { "Esc", "Cancel edit / close help" },
+    { "Esc", "Clear filter / cancel edit" },
     { "? / q", "Toggle help / close pane" },
   }
   local avail = math.max(1, rest.height)
@@ -978,25 +1310,32 @@ local function draw_help(c, frame, m)
   end
 end
 
-local function draw_body(c, frame, m)
+local function draw_body(c, frame, m, P)
   local w, h = frame.width, frame.height
+  local rail_x = m.rail_x
   local left_x = m.left_x
   local text_x = m.text_x
   local text_w = m.text_w
-  local pill_x1 = m.pill_x1
-  local pill_blank = string.rep(" ", m.pill_w)
+  local row_x1 = m.row_x1
+  local row_blank = string.rep(" ", m.row_w)
+  local is_term = (P.mode == "terminal")
+  local card_bg = (not is_term and P.raw) and P.raw.card_bg or "default"
+  local card_fill = is_term and P.plain or theme.style{ fg = P.raw.fg_ink, bg = card_bg }
+  local card_text = is_term and P.plain or theme.style{ fg = P.raw.fg_ink, bg = card_bg }
+  local card_rail_idle = is_term and P.rail_idle or theme.style{ fg = P.raw.border, bg = card_bg }
+  local card_rail_sel = c.focused and P.rail_active
+    or (is_term and P.sel_row or theme.style{ fg = P.raw.border, bg = P.raw.surface_focus_bg })
 
   c.left_x = left_x
   c.text_w = text_w
   c.text_x = text_x
   c.list_h = h
-  c.spacious = m.spacious
-  c.add_gap = m.add_gap
+  c.layout_m = m
   c.hit.check_x1 = left_x
   c.hit.check_x2 = left_x + m.prefix_w - 1
   c.hit.rail_x = w
 
-  local rows, selected_range, cursor_visual_idx = build_visual_rows(c, text_w, m.spacious, m.add_gap)
+  local rows, selected_range, cursor_visual_idx = build_visual_rows(c, m)
   c.total_rows = #rows
 
   local max_scroll = math.max(1, #rows - h + 1)
@@ -1031,24 +1370,29 @@ local function draw_body(c, frame, m)
     rendered[y] = r
 
     if r.is_spacer then
-      -- Blank vertical breathing row
+      -- Vertical breathing row on P.surface
+    elseif r.is_empty_filter then
+      frame:print(left_x, y, P.subtle(fit(r.text, math.max(1, m.right_edge - left_x + 1))))
     elseif r.is_add and not r.is_editing then
-      local label_fit = fit(r.text, text_w)
+      local label_fit = fit("+ " .. r.text, math.max(1, m.row_w - 2))
       if r.selected then
-        frame:print(pill_x1, y, P.sel_row(pill_blank))
-        frame:print(left_x, y, P.sel_text("+"))
-        frame:print(text_x, y, P.sel_text(label_fit))
+        frame:print(row_x1, y, P.sel_row(row_blank))
+        frame:print(rail_x, y, card_rail_sel(c.focused and "┃" or "▎"))
+        frame:print(left_x, y, P.sel_text(label_fit))
       else
-        frame:print(left_x, y, P.dim("+"))
-        frame:print(text_x, y, P.dim(label_fit))
+        local pill = " " .. label_fit .. " "
+        local pfit = fit(pill, math.max(1, m.row_w))
+        frame:print(row_x1, y, P.add_pill(pfit))
       end
     elseif r.is_editing then
+      frame:print(row_x1, y, P.sel_row(row_blank))
+      frame:print(rail_x, y, P.rail_active("┃"))
       if r.subline == 1 then
         local glyph = r.is_add and "+" or "☐"
-        frame:print(left_x, y, P.accent(glyph))
+        frame:print(left_x, y, P.sel_check_open(glyph))
       end
       if r.text ~= "" then
-        frame:print(text_x, y, P.strong(r.text))
+        frame:print(text_x, y, P.sel_row_bold(r.text))
       end
       if cursor_visual_idx == i then
         local rel = c.edit_cursor - r.offset
@@ -1058,82 +1402,109 @@ local function draw_body(c, frame, m)
       end
     else
       if r.selected then
-        frame:print(pill_x1, y, P.sel_row(pill_blank))
+        frame:print(row_x1, y, P.sel_row(row_blank))
+        frame:print(rail_x, y, card_rail_sel(c.focused and "┃" or "▎"))
+      else
+        if not is_term then
+          frame:print(row_x1, y, card_fill(row_blank))
+        end
+        frame:print(rail_x, y, card_rail_idle("▎"))
       end
+
       if r.subline == 1 then
         if r.done then
-          frame:print(left_x, y, P.check_done("✓"))
+          frame:print(left_x, y, (r.selected and P.sel_check_done or P.check_done)("✓"))
         elseif r.selected then
           frame:print(left_x, y, P.sel_check_open("☐"))
         else
-          frame:print(left_x, y, P.dim("☐"))
+          frame:print(left_x, y, P.check_open("☐"))
         end
       end
-      if r.text ~= "" then
-        local txt_st
-        if r.selected then
-          txt_st = r.done and P.sel_done_text or P.sel_text
+
+      local tx = text_x
+      if r.subline == 1 and r.priority and r.badge_lbl then
+        local pst
+        if r.priority == "P1" then
+          pst = r.selected and P.prio_p1_sel or P.prio_p1
+        elseif r.priority == "P2" then
+          pst = r.selected and P.prio_p2_sel or P.prio_p2
         else
-          txt_st = r.done and P.done_text or P.plain
+          pst = r.selected and P.prio_p3_sel or P.prio_p3
         end
-        frame:print(text_x, y, txt_st(r.text))
+        frame:print(tx, y, pst(r.badge_lbl))
+        tx = tx + r.badge_slot
+      end
+
+      if r.text ~= "" then
+        if r.done then
+          local dst = r.selected and P.sel_done_text or P.done_text
+          frame:print(tx, y, dst(r.text))
+        else
+          local base_st = r.selected and P.sel_text or card_text
+          local tag_st = r.selected and P.tag_chip_sel or P.tag_chip
+          print_styled_task_line(frame, tx, y, r.text, base_st, tag_st)
+        end
       end
     end
   end
   c.rendered_rows = rendered
 
   if #rows > h then
-    draw_scrollbar(frame, w, 1, h, #rows, c.scroll_row)
+    draw_scrollbar(frame, w, 1, h, #rows, c.scroll_row, P)
   end
 end
 
 local function draw(self, frame)
   local c = self.cache
   local w, h = frame.width, frame.height
+  local P = get_palette(c)
   c.hit = {}
   c.last_width, c.last_height = w, h
 
-  frame:fill(P.plain)
+  frame:fill(P.surface)
   if w < 5 or h < 4 then
-    frame:print(1, 1, P.strong(fit("Tasks", math.max(1, w))))
+    frame:print(1, 1, P.strong(fit("TASKS", math.max(1, w))))
     return
   end
 
   local m = layout_metrics(w, h)
   local rest = frame
-  if m.top_pad > 0 then
-    _, rest = rest:cut_top(m.top_pad)
-  end
   local head
   head, rest = rest:cut_top(1)
-  if m.hdr_gap > 0 then
+  draw_header(c, head, m, P)
+
+  local body_top = 2
+  if is_filter_active(c) and rest.height > 3 then
+    local fbar
+    fbar, rest = rest:cut_top(1)
+    draw_filter_bar(c, fbar, m, P, body_top)
+    body_top = body_top + 1
+  elseif m.hdr_gap > 0 and rest.height > 4 then
     _, rest = rest:cut_top(m.hdr_gap)
+    body_top = body_top + m.hdr_gap
   end
-  if m.bot_pad > 0 then
-    rest = rest:cut_bottom(m.bot_pad)
-  end
+
   local foot
   rest, foot = rest:cut_bottom(2)
-  draw_header(c, head, m)
+  local foot_y1 = h - 1
 
-  local foot_y1 = h - m.bot_pad - 1
   local has_notice = (c.error ~= nil) or (c.notice ~= nil)
   if has_notice and rest.height > 1 then
     local nbar
     rest, nbar = rest:cut_bottom(1)
-    draw_notice(c, nbar, m, foot_y1 - 1)
+    draw_notice(c, nbar, m, foot_y1 - 1, P)
   end
 
-  c.hit.body_top = 1 + m.top_pad + 1 + m.hdr_gap
-  c.hit.body_bot = c.hit.body_top + rest.height - 1
+  c.hit.body_top = body_top
+  c.hit.body_bot = body_top + rest.height - 1
 
   if c.help then
     c.rendered_rows = {}
-    draw_help(c, rest, m)
+    draw_help(c, rest, m, P)
   else
-    draw_body(c, rest, m)
+    draw_body(c, rest, m, P)
   end
-  draw_footer(c, foot, m, foot_y1)
+  draw_footer(c, foot, m, foot_y1, P)
 end
 
 --------------------------------------------------------------------------------
@@ -1230,17 +1601,81 @@ local function handle_edit_key(self, ev)
 end
 
 local function move_selection(c, delta)
-  local total = #c.tasks + 1
-  local cur_pos = c.on_add_row and total or clamp(c.selected_index or 1, 1, math.max(1, #c.tasks))
+  local vis = visible_indices(c)
+  local total = #vis + 1
+  local cur_pos = total
+  if not c.on_add_row and c.selected_index then
+    for i = 1, #vis do
+      if vis[i] == c.selected_index then
+        cur_pos = i
+        break
+      end
+    end
+  end
   local next_pos = clamp(cur_pos + delta, 1, total)
   if next_pos == total then
     c.on_add_row = true
     c.selected_index = nil
   else
     c.on_add_row = false
-    c.selected_index = next_pos
+    c.selected_index = vis[next_pos]
   end
   c.follow_selection = true
+end
+
+local function handle_filter_key(c, ev)
+  local k = ev.key or ""
+  local ch = ev.text or ""
+  if k == "esc" then
+    c.filter_mode = false
+    c.filter_query = ""
+    c.tag_filter = nil
+    normalize_selection(c)
+    c.follow_selection = true
+    return true
+  elseif k == "enter" then
+    c.filter_mode = false
+    normalize_selection(c)
+    c.follow_selection = true
+    return true
+  elseif k == "backspace" then
+    if #(c.filter_query or "") > 0 then
+      c.filter_query = drop_last_utf8(c.filter_query)
+      normalize_selection(c)
+      c.follow_selection = true
+    end
+    return true
+  elseif k == "ctrl+u" then
+    c.filter_query = ""
+    normalize_selection(c)
+    c.follow_selection = true
+    return true
+  elseif k == "ctrl+w" then
+    local q = c.filter_query or ""
+    if #q > 0 then
+      c.filter_query = q:gsub("%S*%s*$", "")
+      normalize_selection(c)
+      c.follow_selection = true
+    end
+    return true
+  elseif k == "up" or k == "down" then
+    move_selection(c, k == "up" and -1 or 1)
+    return true
+  elseif k == "space" and not ev.ctrl and not ev.alt and not ev.meta and not ev.super then
+    c.filter_query = (c.filter_query or "") .. " "
+    normalize_selection(c)
+    c.follow_selection = true
+    return true
+  elseif ch ~= "" and not ev.ctrl and not ev.alt and not ev.meta and not ev.super and ch:byte(1) >= 0x20 and ch ~= "\x7f" then
+    local cleaned = store.sanitize_text(ch)
+    if cleaned and cleaned ~= "" then
+      c.filter_query = (c.filter_query or "") .. cleaned
+      normalize_selection(c)
+      c.follow_selection = true
+    end
+    return true
+  end
+  return false
 end
 
 local function handle_key(self, ev)
@@ -1267,8 +1702,17 @@ local function handle_key(self, ev)
     return handle_edit_key(self, ev)
   end
 
+  if c.filter_mode then
+    return handle_filter_key(c, ev)
+  end
+
   if k == "esc" then
-    if c.notice and not c.notice_is_undo then
+    if (c.filter_query or "") ~= "" or c.tag_filter ~= nil then
+      c.filter_query = ""
+      c.tag_filter = nil
+      normalize_selection(c)
+      c.follow_selection = true
+    elseif c.notice and not c.notice_is_undo then
       clear_notice(c)
     end
     return true
@@ -1282,12 +1726,27 @@ local function handle_key(self, ev)
     self:close()
     return true
   end
+  if ch == "/" then
+    c.filter_mode = true
+    return true
+  end
+  if ch == "f" then
+    return cycle_tag_filter(c)
+  end
+  if ch == "c" then
+    cycle_theme_mode(c)
+    return true
+  end
+  if ch == "p" then
+    cycle_priority_selected(self)
+    return true
+  end
   if ch == "K" or (k == "k" and ev.shift) or k == "alt+up" or (k == "up" and ev.alt) then
-    move_selected(c, -1)
+    move_selected(self, -1)
     return true
   end
   if ch == "J" or (k == "j" and ev.shift) or k == "alt+down" or (k == "down" and ev.alt) then
-    move_selected(c, 1)
+    move_selected(self, 1)
     return true
   end
   if k == "j" or k == "down" then
@@ -1303,7 +1762,7 @@ local function handle_key(self, ev)
     return true
   end
   if ch == "e" or k == "enter" then
-    if c.on_add_row or #c.tasks == 0 then
+    if c.on_add_row or not selected_task(c) then
       start_add(c)
     else
       start_edit(c)
@@ -1312,7 +1771,7 @@ local function handle_key(self, ev)
   end
   if (k == "space" or ch == " " or ch == "x") and not ev.ctrl and not ev.alt and not ev.meta and not ev.super then
     if not c.on_add_row and c.selected_index then
-      toggle_task(c, c.selected_index)
+      toggle_task(self, c.selected_index)
     end
     return true
   end
@@ -1321,7 +1780,7 @@ local function handle_key(self, ev)
     return true
   end
   if ch == "u" then
-    undo_delete(c)
+    undo_delete(self)
     return true
   end
   if ch == "r" then
@@ -1338,13 +1797,29 @@ local function run_footer_action(self, action)
   elseif action == "edit" then
     start_edit(c)
   elseif action == "toggle" then
-    if not c.on_add_row and c.selected_index then toggle_task(c, c.selected_index) end
+    if not c.on_add_row and c.selected_index then toggle_task(self, c.selected_index) end
+  elseif action == "priority" then
+    cycle_priority_selected(self)
   elseif action == "delete" then
     delete_selected(self)
   elseif action == "move_up" then
-    move_selected(c, -1)
+    move_selected(self, -1)
   elseif action == "move_down" then
-    move_selected(c, 1)
+    move_selected(self, 1)
+  elseif action == "filter" then
+    c.filter_mode = true
+  elseif action == "tag_filter" then
+    cycle_tag_filter(c)
+  elseif action == "apply_filter" then
+    c.filter_mode = false
+    normalize_selection(c)
+  elseif action == "clear_filter" then
+    c.filter_mode = false
+    c.filter_query = ""
+    c.tag_filter = nil
+    normalize_selection(c)
+  elseif action == "theme" then
+    cycle_theme_mode(c)
   elseif action == "save" then
     commit_edit(self)
   elseif action == "cancel" then
@@ -1356,7 +1831,8 @@ local function run_footer_action(self, action)
 end
 
 local function scroll_by(c, delta)
-  local rows = build_visual_rows(c, c.text_w or 20, c.spacious, c.add_gap)
+  local m = c.layout_m or layout_metrics(c.last_width or 40, c.last_height or 20)
+  local rows = build_visual_rows(c, m)
   local list_h = c.list_h or 1
   local max_scroll = math.max(1, #rows - list_h + 1)
   c.scroll_row = clamp((c.scroll_row or 1) + delta, 1, max_scroll)
@@ -1399,10 +1875,26 @@ local function handle_mouse(self, ev)
     return false
   end
 
+  c.focused = true
+
+  -- Filter bar click
+  if hit.filter_y and y == hit.filter_y then
+    local fc = hit.filter_clear
+    if fc and x >= fc[1] and x <= fc[2] then
+      c.filter_mode = false
+      c.filter_query = ""
+      c.tag_filter = nil
+      normalize_selection(c)
+    else
+      c.filter_mode = true
+    end
+    return true
+  end
+
   -- Undo notice click
   if hit.notice_y and y == hit.notice_y then
     if c.deleted_backup and not c.error and c.notice_is_undo then
-      undo_delete(c)
+      undo_delete(self)
       return true
     end
     return false
@@ -1426,7 +1918,8 @@ local function handle_mouse(self, ev)
 
   -- Scrollbar rail click
   if hit.rail_x and x == hit.rail_x then
-    local rows = build_visual_rows(c, c.text_w or 20, c.spacious, c.add_gap)
+    local m = c.layout_m or layout_metrics(c.last_width or 40, c.last_height or 20)
+    local rows = build_visual_rows(c, m)
     local list_h = c.list_h or 1
     if #rows > list_h then
       local max_off = #rows - list_h
@@ -1439,7 +1932,7 @@ local function handle_mouse(self, ev)
   end
 
   local row = c.rendered_rows and c.rendered_rows[body_y]
-  if not row or row.is_spacer then return false end
+  if not row or row.is_spacer or row.is_empty_filter then return false end
 
   if c.editing then
     if row.is_editing then
@@ -1464,7 +1957,7 @@ local function handle_mouse(self, ev)
   if row.subline == 1 and hit.check_x1 and hit.check_x2 and x >= hit.check_x1 and x <= hit.check_x2 then
     c.selected_index = idx
     c.on_add_row = false
-    toggle_task(c, idx)
+    toggle_task(self, idx)
     return true
   end
 
@@ -1487,10 +1980,22 @@ end
 local function info(self)
   local c = self.cache
   local cur = selected_task(c)
+  local vis = visible_indices(c)
   return {
-    mode = c.editing and "edit" or (c.help and "help" or "list"),
+    studio = c.studio == true,
+    theme_mode = c.theme_mode or "auto",
+    focused = c.focused == true,
+    mode = c.editing and "edit" or (c.help and "help" or (c.filter_mode and "filter" or "list")),
     count = #c.tasks,
     done_count = count_done(c.tasks),
+    filter = {
+      active = is_filter_active(c),
+      typing = c.filter_mode == true,
+      query = c.filter_query or "",
+      tag = c.tag_filter,
+      visible_count = #vis,
+    },
+    available_tags = rex.json.array(collect_tags(c.tasks)),
     selected_index = c.on_add_row and nil or c.selected_index,
     selected_id = (not c.on_add_row and cur) and cur.id or nil,
     on_add_row = c.on_add_row == true,
@@ -1507,18 +2012,22 @@ local function info(self)
     help = c.help == true,
     last_width = c.last_width,
     last_height = c.last_height,
-    tasks = payload_copy(c.tasks),
+    tasks = rex.json.array(info_tasks_copy(c.tasks)),
   }
 end
 
 rex.block_type{
   name = "com.rexue.tasks.view",
   title = "Tasks",
-  description = "Simple global Markdown task checklist.",
+  description = "Studio global Markdown task checklist with priority, tags, and live filtering.",
   create = function(self, options)
     local c = self.cache
-    local store_dir = (options and options.dir) or store.default_dir()
+    local opts = (type(options) == "table" and options) or (type(self.options) == "table" and self.options) or {}
+    local store_dir = opts.dir or store.default_dir()
     c.store = store.open(store_dir)
+    c.studio = (opts.studio == true)
+    c.theme_mode = theme.normalize_mode(opts.theme_mode)
+    c.focused = true
     c.tasks = {}
     c.next_id = 1
     c.selected_index = nil
@@ -1529,6 +2038,10 @@ rex.block_type{
     c.edit_cursor = 0
     c.edit_orig_text = nil
     c.edit_column = nil
+    c.filter_mode = false
+    c.filter_query = ""
+    c.tag_filter = nil
+    c.sibling_dirty = false
     c.scroll_row = 1
     c.anchor_id = nil
     c.anchor_subline = 1
@@ -1544,6 +2057,7 @@ rex.block_type{
     c.last_click = nil
     c.hit = {}
     c.rendered_rows = {}
+    task_instances[self.id] = self
     if reload(c) then
       if #c.tasks > 0 then
         c.selected_index = 1
@@ -1552,11 +2066,12 @@ rex.block_type{
     end
   end,
   close = function(self)
+    task_instances[self.id] = nil
     clear_deleted_backup(self.cache)
   end,
   methods = {
     info = {
-      description = "Report Tasks list, selection, scroll, and editing state.",
+      description = "Report Tasks list, studio/theme/filter, selection, scroll, and editing state.",
       run = info,
     },
     refresh = {
@@ -1569,15 +2084,44 @@ rex.block_type{
         return info(self)
       end,
     },
+    set_theme_mode = {
+      description = "Set or cycle the Tasks palette mode (auto, dark, light, terminal).",
+      args = { mode = "string?" },
+      run = function(self, args)
+        local mode = cycle_theme_mode(self.cache, args and args.mode or nil)
+        self:redraw()
+        return { theme_mode = mode }
+      end,
+    },
   },
   key = handle_key,
   on = {
+    focus = function(self, ev)
+      local c = self.cache
+      if type(ev) == "table" and ev.focused ~= nil then
+        c.focused = ev.focused == true
+      elseif type(ev) == "boolean" then
+        c.focused = ev
+      end
+      self:redraw()
+    end,
     mouse = handle_mouse,
     paste = function(self, ev)
       local c = self.cache
-      if not c.editing then return false end
       if not ev or type(ev.text) ~= "string" or ev.text == "" then return false end
-      return insert_edit_text(c, ev.text)
+      if c.editing then
+        return insert_edit_text(c, ev.text)
+      end
+      if c.filter_mode then
+        local cleaned = store.sanitize_text(ev.text)
+        if cleaned and cleaned ~= "" then
+          c.filter_query = (c.filter_query or "") .. cleaned
+          normalize_selection(c)
+          c.follow_selection = true
+          return true
+        end
+      end
+      return false
     end,
   },
   draw = draw,
