@@ -22,25 +22,122 @@ local function parent(path)
   return path:match("^(.+)/[^/]+$") or "/"
 end
 
-local function roots(config)
-  -- Only one setting, with double-quoted paths. Decode strings as data, never Lua.
+local function is_array(t)
+  if type(t) ~= "table" then return false end
+  local count = 0
+  for k in pairs(t) do
+    if type(k) ~= "number" or k < 1 or k ~= math.floor(k) then return false end
+    count = count + 1
+  end
+  return count == #t
+end
+
+local function scan_array(body, start)
+  local n = #body
+  if body:sub(start, start) ~= "[" then return nil end
+  local i, in_str, escaped = start + 1, false, false
+  while i <= n do
+    local ch = body:sub(i, i)
+    if in_str then
+      if escaped then
+        escaped = false
+      elseif ch == "\\" then
+        escaped = true
+      elseif ch == '"' then
+        in_str = false
+      end
+    else
+      if ch == '"' then
+        in_str = true
+      elseif ch == "]" then
+        return body:sub(start, i), i + 1
+      elseif ch == "[" then
+        return nil
+      end
+    end
+    i = i + 1
+  end
+  return nil
+end
+
+local function decode_string_array(raw, key, config)
+  local cleaned = raw:gsub(",%s*%]$", "]")
+  local ok, arr = pcall(rex.json.decode, cleaned)
+  check(ok and is_array(arr), 'Expected projects = ["~/projects"] in ' .. config)
+  for _, item in ipairs(arr) do
+    check(type(item) == "string" and not item:find("%z"), "Invalid " .. key .. " entry in " .. config)
+  end
+  return arr
+end
+
+local allowed_config_keys = { projects = true, editor = true, agent = true }
+
+local function read_config(config, allow_missing)
+  -- Decode settings as data, never Lua. Supports projects plus optional editor/agent argv arrays.
+  if allow_missing and not fs.exists(config) then
+    return { projects = {}, has_projects = false, editor = nil, agent = nil }
+  end
   local text = check(fs.read(config))
   local lines = {}
   for line in text:gmatch("[^\r\n]+") do
     if not line:match("^%s*#") then lines[#lines + 1] = line end
   end
-  local array = table.concat(lines, "\n"):match("^%s*projects%s*=%s*(%[.*%])%s*$")
-  local paths = array and rex.json.decode((array:gsub(",%s*%]$", "]")))
-  check(type(paths) == "table", 'Expected projects = ["~/projects"] in ' .. config)
-  local result = {}
-  for _, path in ipairs(paths) do
-    check(type(path) == "string" and not path:find("%z"), "Invalid project root in " .. config)
-    if path == "~" then path = home end
-    if path:sub(1, 2) == "~/" then path = home .. path:sub(2) end
-    check(path:sub(1, 1) == "/", "Use an absolute path or ~/ in " .. config)
-    result[#result + 1] = path:gsub("/+$", "")
+  local body = table.concat(lines, "\n")
+  local pos, len = 1, #body
+  local seen = {}
+  local cfg = { projects = {}, has_projects = false, editor = nil, agent = nil }
+
+  while pos <= len do
+    local ws_end = body:match("^%s*()", pos)
+    pos = ws_end or (len + 1)
+    if pos > len then break end
+    if body:sub(pos, pos) == "#" then
+      local nl = body:find("\n", pos, true)
+      pos = nl and (nl + 1) or (len + 1)
+    else
+      local key, after_eq = body:match("^([%a_][%w_%-]*)%s*=%s*()", pos)
+      check(key and allowed_config_keys[key] and not seen[key],
+        'Expected projects = ["~/projects"] in ' .. config)
+      seen[key] = true
+      local raw, next_pos = scan_array(body, after_eq)
+      check(raw, 'Expected projects = ["~/projects"] in ' .. config)
+      local arr = decode_string_array(raw, key, config)
+      if key == "projects" then
+        cfg.has_projects = true
+        for _, path in ipairs(arr) do
+          if path == "~" then path = home end
+          if path:sub(1, 2) == "~/" then path = home .. path:sub(2) end
+          check(path:sub(1, 1) == "/", "Use an absolute path or ~/ in " .. config)
+          cfg.projects[#cfg.projects + 1] = path:gsub("/+$", "")
+        end
+      else
+        check(#arr >= 1 and arr[1]:match("%S") ~= nil,
+          "Expected a non-empty " .. key .. ' = ["command", ...] array in ' .. config)
+        cfg[key] = arr
+      end
+      pos = next_pos
+      local trail_end = body:match("^[ \t]*()", pos)
+      pos = trail_end or pos
+      if pos <= len then
+        local ch = body:sub(pos, pos)
+        if ch == "#" then
+          local nl = body:find("\n", pos, true)
+          pos = nl and (nl + 1) or (len + 1)
+        elseif ch == "\n" or ch == "\r" then
+          pos = pos + 1
+        else
+          error('Expected projects = ["~/projects"] in ' .. config, 0)
+        end
+      end
+    end
   end
-  return result
+  return cfg
+end
+
+local function roots(config)
+  local cfg = read_config(config, false)
+  check(cfg.has_projects, 'Expected projects = ["~/projects"] in ' .. config)
+  return cfg.projects
 end
 
 local function git_args(dir, ...)
@@ -870,11 +967,538 @@ local function dev_layout(ctx)
   return { session_id = sid, window_id = wid, block_ids = { agents, diff }, reused = reused }
 end
 
+local studio_windows = {}
+
+local function find_node(node, bid)
+  if not node or not bid then return nil end
+  if node.block_id then return node.block_id == bid and node or nil end
+  return find_node(node.split.before, bid) or find_node(node.split.after, bid)
+end
+
+local function find_split_between(node, a, b)
+  if not node or not node.split or not a or not b then return nil end
+  local sp = node.split
+  if has_block(sp.before, a) and has_block(sp.after, b) then return sp end
+  return find_split_between(sp.before, a, b) or find_split_between(sp.after, a, b)
+end
+
+local function proc_base(path)
+  if type(path) ~= "string" or path == "" then return "" end
+  local stripped = path:gsub("/+$", "")
+  return (stripped:match("([^/]+)$") or stripped):lower()
+end
+
+local function match_agent_proc(proc)
+  if type(proc) ~= "table" then return nil end
+  local name = (proc.name or ""):lower()
+  local argv0 = (proc.argv0 or ""):gsub("^%-", "")
+  local argv0_base = proc_base(argv0:match("^(%S+)") or "")
+  local invoked = (proc.invoked_path or ""):lower()
+  local invoked_base = proc_base(invoked)
+  local path = (proc.path or ""):lower()
+  local path_base = proc_base(path)
+  local script = (proc.script or ""):lower()
+  local script_base = proc_base(script)
+
+  local function any_eq(target)
+    return name == target or argv0_base == target or invoked_base == target
+      or path_base == target or script_base == target
+  end
+  local function any_grok_ver(s)
+    return s:match("^grok%-%d+%.%d+%.%d+") ~= nil
+  end
+
+  if any_eq("pi") then return "pi" end
+  if (name == "node" or name == "nodejs" or path_base == "node")
+    and (script:find("pi%-coding%-agent") or script_base == "pi.js") then
+    return "pi"
+  end
+  if any_eq("agy") or any_eq("antigravity") or any_eq("antigravity-cli")
+    or path:find("/antigravity%-cli/", 1, false) or invoked:find("/antigravity%-cli/", 1, false) then
+    return "agy"
+  end
+  if any_eq("codex")
+    or ((name == "node" or name == "nodejs" or path_base == "node") and script:find("@openai/codex", 1, true)) then
+    return "codex"
+  end
+  if any_eq("claude") or any_eq("claude-code")
+    or ((name == "node" or name == "nodejs" or path_base == "node") and script:find("claude%-code")) then
+    return "claude"
+  end
+  if any_eq("opencode")
+    or ((name == "node" or name == "nodejs" or name == "bun" or path_base == "node" or path_base == "bun")
+      and script:find("/opencode", 1, true)) then
+    return "opencode"
+  end
+  if any_eq("grok") or any_eq("grok-build-cli")
+    or any_grok_ver(name) or any_grok_ver(argv0_base)
+    or any_grok_ver(invoked_base) or any_grok_ver(path_base) or any_grok_ver(script_base)
+    or invoked:find("/%.grok/") or path:find("/%.grok/") or script:find("/%.grok/") then
+    return "grok"
+  end
+  return nil
+end
+
+local function is_agent_process(proc_info)
+  if type(proc_info) ~= "table" then return nil end
+  local candidates = {}
+  if type(proc_info.foreground) == "table" then candidates[#candidates + 1] = proc_info.foreground end
+  for _, anc in ipairs(proc_info.ancestors or {}) do
+    if type(anc) == "table" then candidates[#candidates + 1] = anc end
+  end
+  if type(proc_info.child) == "table" then candidates[#candidates + 1] = proc_info.child end
+  for _, proc in ipairs(candidates) do
+    local agent = match_agent_proc(proc)
+    if agent then return agent end
+  end
+  return nil
+end
+
+local function studio_terminal_layout(path, argv, label)
+  if type(argv) == "table" and #argv >= 1 then
+    return rex.layout.block{
+      flavor = terminal .. ".shell",
+      label = label,
+      options = { cwd = path, shell = "none", command = argv },
+    }
+  end
+  return rex.layout.block{
+    flavor = terminal .. ".shell",
+    label = label,
+    options = { cwd = path },
+  }
+end
+
+local function studio_agents_layout(opts)
+  return rex.layout.block{
+    flavor = agents_flavor,
+    label = "Studio · Agents",
+    options = opts,
+  }
+end
+
+local function studio_tasks_layout()
+  return rex.layout.block{
+    flavor = tasks_flavor,
+    label = "Studio · Tasks",
+    options = { studio = true },
+  }
+end
+
+local function studio_profile(cols, rows)
+  if cols >= 144 and rows >= 24 then
+    return {
+      mode = "wide",
+      r_rail = (cols >= 200) and 0.22 or 0.20,
+      r_agents = 0.58,
+      r_editor = (cols >= 200) and 0.55 or 0.53,
+      workspace_dir = "horizontal",
+    }
+  elseif cols >= 104 and rows >= 30 then
+    return {
+      mode = "split",
+      r_rail = 0.27,
+      r_agents = 0.58,
+      r_editor = 0.53,
+      workspace_dir = "vertical",
+    }
+  end
+  return {
+    mode = "compact",
+    r_top = 0.21,
+    workspace_dir = "single",
+  }
+end
+
+local function estimate_window_grid(sid, tiled, bid)
+  local target_bid = (bid and has_block(tiled.layout, bid)) and bid
+    or (tiled.blocks and tiled.blocks[1] and tiled.blocks[1].block_id)
+  local node = find_node(tiled.layout, target_bid)
+  local sz = target_bid and rex.call("block.method", {
+    session_id = sid, block_id = target_bid, method = "size",
+  })
+  if not node or not node.rect or not sz or not sz.columns or not sz.rows then
+    return 160, 45
+  end
+  local rw, rh = node.rect[3], node.rect[4]
+  local cols = (rw and rw > 0) and math.floor(sz.columns / rw + 0.5) or sz.columns
+  local rows = (rh and rh > 0) and math.floor(sz.rows / rh + 0.5) or sz.rows
+  return cols, rows
+end
+
+local function optional_git_checkout(cwd)
+  if not cwd or cwd == "" then return nil end
+  local r = rex.exec(git_args(cwd, "rev-parse", "--show-toplevel"))
+  if not r or not r.ok then return nil end
+  local dir = (r.stdout or ""):gsub("\n$", "")
+  if dir == "" then return nil end
+  local ok, repo = pcall(registry, dir)
+  if not ok or not repo or not repo.by_path[dir] then return nil end
+  return fs.realpath(dir) or dir
+end
+
+-- Recover Studio state after `rex config reload` using only live block flavors,
+-- split geometry, and plugin block.method metadata (never pane or window labels).
+local function recover_studio(sid, tiled, host)
+  local by_id = {}
+  for _, b in ipairs(tiled.blocks or {}) do by_id[b.block_id] = b end
+
+  -- Primary recovery: inspect live rexue.agents.view block snapshot.
+  for _, b in ipairs(tiled.blocks or {}) do
+    local ctrl
+    if b.flavor == agents_flavor and b.host_id == host then
+      ctrl = b.block_id
+    elseif b.flavor == terminal .. ".shell" and b.host_id == host then
+      ctrl = dev_controller(sid, tiled, b.block_id)
+    end
+    if ctrl then
+      local snap = dev_read(sid, ctrl, "snapshot")
+      if type(snap) == "table" and snap.studio == true and snap.session_id == sid then
+        return {
+          session = sid,
+          agents = b.block_id,
+          controller = ctrl,
+          tasks = (snap.studio_tasks and has_block(tiled.layout, snap.studio_tasks)) and snap.studio_tasks or nil,
+          editor = (snap.studio_editor and has_block(tiled.layout, snap.studio_editor)) and snap.studio_editor or nil,
+          agent = (snap.studio_agent and has_block(tiled.layout, snap.studio_agent)) and snap.studio_agent or nil,
+          mode = snap.studio_mode,
+          cwd = snap.studio_cwd,
+          workspace_id = snap.workspace_id,
+        }
+      end
+    end
+  end
+
+  -- Fallback recovery when Agents was closed before a config reload: locate a Studio Tasks rail.
+  local root = tiled.layout and tiled.layout.split
+  if root and root.direction == "horizontal" then
+    local tasks_id
+    if root.before.block_id then
+      local tb = by_id[root.before.block_id]
+      if tb and tb.flavor == tasks_flavor and tb.host_id == host then
+        local info = dev_read(sid, tb.block_id, "info")
+        if type(info) == "table" and info.studio == true then tasks_id = tb.block_id end
+      end
+    elseif root.before.split and root.before.split.direction == "vertical" and root.before.split.after.block_id then
+      local tb = by_id[root.before.split.after.block_id]
+      if tb and tb.flavor == tasks_flavor and tb.host_id == host then
+        local info = dev_read(sid, tb.block_id, "info")
+        if type(info) == "table" and info.studio == true then tasks_id = tb.block_id end
+      end
+    end
+    if tasks_id then
+      local work = root.after
+      local editor_id, agent_id
+      if work.split then
+        local w1, w2 = work.split.before.block_id, work.split.after.block_id
+        if w1 and by_id[w1] and by_id[w1].creator_name == terminal then editor_id = w1 end
+        if w2 and by_id[w2] and by_id[w2].creator_name == terminal then agent_id = w2 end
+      elseif work.block_id and by_id[work.block_id] and by_id[work.block_id].creator_name == terminal then
+        local p = process(sid, work.block_id)
+        if is_agent_process(p) then agent_id = work.block_id else editor_id = work.block_id end
+      end
+      if editor_id or agent_id then
+        return {
+          session = sid,
+          agents = nil,
+          tasks = tasks_id,
+          editor = editor_id,
+          agent = agent_id,
+        }
+      end
+    end
+  end
+  return nil
+end
+
+local function process_cwd(p)
+  if type(p) ~= "table" then return nil end
+  if type(p.foreground) == "table" and type(p.foreground.cwd) == "string" and p.foreground.cwd ~= "" then
+    return p.foreground.cwd
+  end
+  if type(p.child) == "table" and type(p.child.cwd) == "string" and p.child.cwd ~= "" then
+    return p.child.cwd
+  end
+  for _, anc in ipairs(p.ancestors or {}) do
+    if type(anc) == "table" and type(anc.cwd) == "string" and anc.cwd ~= "" then
+      return anc.cwd
+    end
+  end
+  return nil
+end
+
+local function open_studio(config, ctx)
+  local sid, bid = ctx.session_id, ctx.block_id
+  check(sid and bid and not ctx.server, "Open Studio from a local terminal")
+  local cfg = read_config(config, true)
+  local host = check(rex.call("server.status")).host_id
+  local wid, window = find_block_window(sid, bid)
+  local tiled = window and window.layers and window.layers[1]
+  check(tiled and tiled.kind == "tiled", "Open Studio from a tiled terminal")
+
+  local previous = studio_windows[wid] or recover_studio(sid, tiled, host)
+  local by_id = {}
+  for _, b in ipairs(tiled.blocks or {}) do by_id[b.block_id] = b end
+
+  local live = {}
+  if previous and previous.session == sid then
+    if previous.agents and has_block(tiled.layout, previous.agents) then live.agents = previous.agents end
+    if previous.tasks and has_block(tiled.layout, previous.tasks) then live.tasks = previous.tasks end
+    if previous.editor and has_block(tiled.layout, previous.editor) then live.editor = previous.editor end
+    if previous.agent and has_block(tiled.layout, previous.agent) then live.agent = previous.agent end
+  end
+
+  local existing_ctrl = live.agents and (dev_controller(sid, tiled, live.agents) or (by_id[live.agents] and by_id[live.agents].flavor == agents_flavor and live.agents))
+  if not has_block(tiled.layout, bid) then
+    -- Allow re-invoking Studio from its own floating Live-VT peek layer.
+    local snap = existing_ctrl and dev_read(sid, existing_ctrl, "snapshot")
+    check(type(snap) == "table" and snap.studio == true and snap.workspace_id == bid,
+      "Open Studio from a tiled terminal")
+  end
+
+  -- Choose a live local terminal block for cwd/repo detection and (on fresh open) PID reuse.
+  local seed_bid = live.editor or live.agent
+  local invoking_term = by_id[bid] and by_id[bid].creator_name == terminal and by_id[bid].host_id == host and bid or nil
+  local cwd_bid = invoking_term or seed_bid
+  check(cwd_bid and by_id[cwd_bid] and by_id[cwd_bid].creator_name == terminal and by_id[cwd_bid].host_id == host,
+    "Studio requires a local terminal")
+  local seed_proc = process(sid, cwd_bid)
+  local raw_cwd = process_cwd(seed_proc)
+  if not raw_cwd then
+    local alt_bid = (cwd_bid == live.agent and live.editor) or (cwd_bid == live.editor and live.agent) or nil
+    if alt_bid and by_id[alt_bid] and by_id[alt_bid].creator_name == terminal and by_id[alt_bid].host_id == host then
+      raw_cwd = process_cwd(process(sid, alt_bid))
+    end
+  end
+  if not raw_cwd and previous and type(previous.cwd) == "string" and previous.cwd ~= "" then
+    raw_cwd = previous.cwd
+  end
+  check(raw_cwd, "Cannot read the terminal working directory")
+  local cwd = fs.realpath(raw_cwd) or raw_cwd
+  local studio_repo = optional_git_checkout(cwd)
+
+  if not seed_bid then
+    if is_agent_process(seed_proc) then
+      live.agent = cwd_bid
+    else
+      live.editor = cwd_bid
+    end
+  end
+
+  local cols, rows = estimate_window_grid(sid, tiled, cwd_bid)
+  local prof = studio_profile(cols, rows)
+
+  local created_ids = {}
+  local moved_existing = false
+  local function rollback()
+    for i = #created_ids, 1, -1 do
+      local cid = created_ids[i]
+      local cur_wid = find_block_window(sid, cid)
+      if cur_wid == wid then
+        rex.call("block.close", { session_id = sid, block_id = cid, keep_last = true })
+      end
+    end
+  end
+
+  local function do_split(anchor_id, direction, side, ratio, layout, label)
+    local res, err = rex.session.new_split{
+      session_id = sid,
+      anchor_id = anchor_id,
+      direction = direction,
+      side = side,
+      ratio = ratio,
+      focus = false,
+      layout = layout,
+    }
+    if not res or not res.block_ids or not res.block_ids[1] then
+      rollback()
+      error("Could not open Studio " .. label .. " pane. " .. tostring(err), 0)
+    end
+    local new_id = res.block_ids[1]
+    created_ids[#created_ids + 1] = new_id
+    return new_id
+  end
+
+  local function current_tiled()
+    local cur_wid, cur_win = find_block_window(sid, live.editor or live.agent)
+    check(cur_wid == wid and cur_win and cur_win.layers and cur_win.layers[1],
+      "Studio window changed while arranging panes")
+    return cur_win.layers[1], cur_win
+  end
+
+  local function build_agents_opts()
+    return {
+      session_id = sid,
+      scope = "session",
+      studio = true,
+      studio_editor = live.editor,
+      studio_agent = live.agent,
+      studio_tasks = live.tasks,
+      studio_mode = prof.mode,
+      studio_repo = studio_repo,
+      studio_cwd = cwd,
+      studio_config = { editor = cfg.editor, agent = cfg.agent },
+    }
+  end
+
+  local primary = live.editor or live.agent
+  if prof.mode == "compact" and not (live.editor and live.agent) and not live.tasks then
+    if not live.agents then
+      local root = current_tiled().layout
+      local anchor = root.block_id or (root.split and root.split.split_id) or primary
+      live.agents = do_split(anchor, "vertical", "before", prof.r_top, studio_agents_layout(build_agents_opts()), "Agents")
+    end
+  else
+    -- Upgrade a compact top-strip Studio cleanly to left-rail when viewport grows.
+    local root_now = current_tiled().layout
+    if live.agents and not live.tasks and root_now.split and root_now.split.direction == "vertical"
+      and root_now.split.before.block_id == live.agents and has_block(root_now.split.after, primary) then
+      local moved = rex.call("session.move_block", {
+        session_id = sid,
+        block_id = live.agents,
+        anchor_block_id = primary,
+        direction = "horizontal",
+        side = "before",
+        ratio = prof.r_rail,
+      })
+      if moved then moved_existing = true end
+    end
+
+    -- 1. Ensure both Editor and Agent CLI exist in the workspace subtree.
+    local ws_dir = prof.workspace_dir == "single" and "horizontal" or prof.workspace_dir
+    local ws_ratio = prof.r_editor or 0.53
+    if not live.editor and live.agent then
+      live.editor = do_split(live.agent, ws_dir, "before", ws_ratio,
+        studio_terminal_layout(cwd, cfg.editor, "Editor"), "Editor")
+    elseif live.editor and not live.agent then
+      live.agent = do_split(live.editor, ws_dir, "after", ws_ratio,
+        studio_terminal_layout(cwd, cfg.agent, "Agent"), "Agent CLI")
+    end
+
+    -- 2. Ensure Left Rail (Agents top, Tasks bottom). Create Tasks before Agents on fresh open
+    --    so Agents receives every live slot ID immediately on creation.
+    local rail_ratio = prof.r_rail or 0.22
+    local agents_ratio = prof.r_agents or 0.58
+    if not live.agents and not live.tasks then
+      local root = current_tiled().layout
+      local anchor = root.block_id or (root.split and root.split.split_id)
+      live.tasks = do_split(anchor, "horizontal", "before", rail_ratio, studio_tasks_layout(), "Tasks")
+      live.agents = do_split(live.tasks, "vertical", "before", agents_ratio,
+        studio_agents_layout(build_agents_opts()), "Agents")
+    elseif live.agents and not live.tasks then
+      live.tasks = do_split(live.agents, "vertical", "after", agents_ratio, studio_tasks_layout(), "Tasks")
+    elseif not live.agents and live.tasks then
+      live.agents = do_split(live.tasks, "vertical", "before", agents_ratio,
+        studio_agents_layout(build_agents_opts()), "Agents")
+    end
+  end
+
+  local reused = (#created_ids == 0 and not moved_existing)
+  if not reused then
+    -- Allow Rex.app's asynchronous autobalance to finish before calibrating split borders.
+    rex.sleep(0.12)
+  end
+
+  local final_tiled, final_window = current_tiled()
+  local function calibrate(before_id, after_id, expected_dir, ratio)
+    if not before_id or not after_id or not ratio then return end
+    local border = find_split_between(final_tiled.layout, before_id, after_id)
+    if not border then return end
+    if expected_dir and border.direction ~= expected_dir then return end
+    if math.abs((border.ratio or 0) - ratio) > 1e-4 then
+      check(rex.session.resize_pane{
+        session_id = sid,
+        direction = border.direction,
+        before_block_id = before_id,
+        after_block_id = after_id,
+        ratio = ratio,
+      })
+    end
+  end
+
+  local ws_anchor = live.editor or live.agent
+  if prof.mode == "compact" and not live.tasks and not (live.editor and live.agent) then
+    calibrate(live.agents, ws_anchor, "vertical", prof.r_top)
+  else
+    calibrate(live.agents or live.tasks, ws_anchor, "horizontal", prof.r_rail or 0.22)
+    calibrate(live.agents, live.tasks, "vertical", prof.r_agents or 0.58)
+    calibrate(live.editor, live.agent, nil, prof.r_editor or 0.53)
+  end
+
+  -- Sync live slot IDs and dismiss any stale live-VT peek in rexue.agents.view.
+  local ctrl = live.agents and (dev_controller(sid, final_tiled, live.agents) or live.agents)
+  if ctrl then
+    local updated, uerr = rex.call("block.method", {
+      session_id = sid,
+      block_id = ctrl,
+      method = "studio_update",
+      args = {
+        editor = live.editor,
+        agent = live.agent,
+        tasks = live.tasks,
+        mode = prof.mode,
+        repo = studio_repo,
+        cwd = cwd,
+        config = { editor = cfg.editor, agent = cfg.agent },
+        reset_peek = true,
+      },
+    })
+    if not updated and uerr then
+      rex.log("warn", "Rexue: studio_update failed for " .. ctrl .. ": " .. tostring(uerr))
+    end
+  end
+
+  if final_window.tiled_zoomed_block_id then
+    check(rex.session.zoom_block{ session_id = sid, window_id = wid, zoom = false })
+  end
+  local focus_target = (bid == live.agent and live.agent) or live.editor or live.agent
+  if focus_target and final_window.focused_block_id ~= focus_target then
+    check(rex.session.focus_block{ session_id = sid, block_id = focus_target })
+  end
+
+  local state = {
+    session = sid,
+    window_id = wid,
+    agents = live.agents,
+    tasks = live.tasks,
+    editor = live.editor,
+    agent = live.agent,
+    mode = prof.mode,
+    repo = studio_repo,
+    cwd = cwd,
+  }
+  studio_windows[wid] = state
+
+  local block_ids = {}
+  for _, id in ipairs({ live.agents, live.tasks, live.editor, live.agent }) do
+    if id then block_ids[#block_ids + 1] = id end
+  end
+  return {
+    session_id = sid,
+    window_id = wid,
+    mode = prof.mode,
+    cols = cols,
+    rows = rows,
+    reused = reused,
+    block_ids = block_ids,
+    agents = live.agents,
+    tasks = live.tasks,
+    editor = live.editor,
+    agent = live.agent,
+    repo = studio_repo,
+    cwd = cwd,
+  }
+end
+
 return function(config, opts)
   rex.action{ name = "rexue_projects", title = "Projects", category = "Rexue",
     run = function(ctx) return open_project(config, ctx) end }
   rex.action{ name = "rexue_worktrees", title = "Worktrees", category = "Rexue",
     run = function(ctx) return worktrees(config, ctx) end }
+  local enable_studio = opts and ((opts.agents == true and opts.tasks == true) or opts.studio == true)
+  local register_agents_plugin = opts and (opts.agents == true or opts.studio == true)
+  local register_tasks_plugin = opts and (opts.tasks == true or opts.studio == true)
+
   if opts and opts.diff == true then
     rex.plugin{ name = "rexue_diff", module = "rexue_diff" }
     rex.action{ name = "rexue_diff", title = "Diff", category = "Rexue",
@@ -887,17 +1511,25 @@ return function(config, opts)
     rex.plugin{ name = "rexue_notes", module = "rexue_notes" }
     rex.action{ name = "rexue_notes", title = "Notes", category = "Rexue", run = open_notes }
   end
-  if opts and opts.tasks == true then
+  if register_tasks_plugin then
     rex.plugin{ name = "rexue_tasks", module = "rexue_tasks" }
+  end
+  if opts and opts.tasks == true then
     rex.action{ name = "rexue_tasks", title = "Tasks", category = "Rexue", run = open_tasks }
   end
-  if opts and opts.agents == true then
+  if register_agents_plugin then
     rex.plugin{ name = "rexue_agents", module = "rexue_agents" }
+  end
+  if opts and opts.agents == true then
     rex.action{ name = "rexue_agents", title = "Agents", category = "Rexue",
       run = function(ctx) return open_agents(ctx, "tab") end }
     rex.action{ name = "rexue_agents_session", title = "Agents (Session)", category = "Rexue",
       run = function(ctx) return open_agents(ctx, "session") end }
     rex.action{ name = "rexue_agents_all", title = "Agents (All)", category = "Rexue",
       run = function(ctx) return open_agents(ctx, "all") end }
+  end
+  if enable_studio then
+    rex.action{ name = "rexue_studio", title = "Studio", category = "Rexue",
+      run = function(ctx) return open_studio(config, ctx) end }
   end
 end

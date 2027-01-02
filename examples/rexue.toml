@@ -1,1 +1,5 @@
 projects = ["~/.config", "~/projects"]
+
+# Optional Studio defaults (separate argv arrays; omitted = clean shells)
+# editor = ["nvim"]
+# agent = ["pi"]
