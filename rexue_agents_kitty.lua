@@ -9,7 +9,8 @@ local scope = (type(rex.args) == "table" and rex.args.scope) or "tab"
 if scope ~= "tab" and scope ~= "session" and scope ~= "all" then scope = "tab" end
 local window_id = (type(rex.args) == "table" and type(rex.args.window_id) == "string") and rex.args.window_id or nil
 local dev_main = type(rex.args) == "table" and rex.args.dev_main or nil
-local label = scope == "session" and "Agents (Session)" or (scope == "all" and "Agents (All)" or "Agents")
+local label = (type(rex.args) == "table" and type(rex.args.label) == "string" and rex.args.label ~= "" and rex.args.label)
+  or (scope == "session" and "Agents (Session)" or (scope == "all" and "Agents (All)" or "Agents"))
 local tty = assert(io.open("/dev/tty", "r"))
 local controller
 local images_enabled = false

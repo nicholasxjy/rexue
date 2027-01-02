@@ -34,11 +34,14 @@ register{
       -- Rex.app can resize each new border asynchronously after it sees the split.
       rex.session.new_split = function(request)
         local split = assert(new_split(request))
-        local before, after = ctx.block_id, split.block_ids[1]
+        local anchor = (type(request.anchor_id) == "string" and request.anchor_id:sub(1, 6) == "block:")
+          and request.anchor_id or ctx.block_id
+        local before, after = anchor, split.block_ids[1]
         if request.side == "before" then before, after = after, before end
+        local balanced_ratio = request.ratio == 0.5 and 0.3 or 0.5
         rex.after(0.02, function()
           assert(rex.session.resize_pane{ session_id = ctx.session_id, direction = request.direction,
-            before_block_id = before, after_block_id = after, ratio = 0.5 })
+            before_block_id = before, after_block_id = after, ratio = balanced_ratio })
           result.balanced = (result.balanced or 0) + 1
         end)
         return split

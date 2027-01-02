@@ -10,7 +10,7 @@ A Rex Lua extension for opening Git projects, managing worktrees in tabs, inspec
 | **Agents** | `rexue_agents` | Coding agent board for the current tab |
 | **Agents (Session)** | `rexue_agents_session` | Coding agent board for the current session |
 | **Agents (All)** | `rexue_agents_all` | Floating coding agent board across all sessions |
-| **Layout (Dev)** | `rexue_layout_dev` | Switch session agents above the current workspace (80% width) with a full-height **Diff** (20%) |
+| **Rexue Studio** | `rexue_studio` | Session agents above the current workspace (80% width) with **Diff** (50% height) above **Tasks** (50% height) on the right (20% width) |
 | **Notes** | `rexue_notes` | Two-page Markdown notes list, preview, and editor in a floating pane |
 | **Tasks** | `rexue_tasks` | Global two-state task checklist in a right split sidebar |
 
@@ -33,7 +33,7 @@ Register Rexue in `init.lua` (matches [examples/init.lua](examples/init.lua)):
 -- Add this block to Rex's init.lua with Rexue's files beside it.
 do
   local dir = rex.fs.script_dir()
-  -- Enabling both Diff and Agents also registers rexue_layout_dev.
+  -- Enabling Diff, Agents, and Tasks also registers rexue_studio.
   dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml", { diff = true, agents = true, notes = true, tasks = true })
 end
 
@@ -62,7 +62,7 @@ To uninstall, remove the registration block from `init.lua` and reload. Existing
 | `opts.agents` | `boolean` | `false` | Registers `rexue_agents`, `rexue_agents_session`, `rexue_agents_all` (requires `rexue_agents*.lua`) |
 | `opts.notes` | `boolean` | `false` | Registers `rexue_notes` (requires `rexue_notes*.lua`) |
 | `opts.tasks` | `boolean` | `false` | Registers `rexue_tasks` (requires `rexue_tasks*.lua`) |
-| `opts.diff` + `opts.agents` | — | `false` | Automatically registers `rexue_layout_dev` when both are `true` |
+| `opts.diff` + `opts.agents` + `opts.tasks` | — | `false` | Automatically registers `rexue_studio` when all three are `true` |
 
 Omit `opts` to enable **Projects** and **Worktrees** only.
 
@@ -133,8 +133,8 @@ Diff checks Git status and the active worktree file about every half second. It 
 ![Rexue Agents live dashboard](docs/agents-board.png)
 
 - **Detection**: Matches `pi`, `agy` (`antigravity` / `antigravity-cli`), `codex`, `claude` (`claude-code`), `opencode`, and `grok` (`grok-<ver>-*`, `grok-build-cli`) via live process tree, using OSC 7501 (`program_status`) with conservative active-viewport terminal-text fallback.
-- **Message (Steps)** is the read-only timeline for standalone boards. It samples only the selected pane every half second and keeps the agent's replies as the main content, collapsing thinking phases and tool calls into a compact 1-line summary (`◌` thinking count + `⚙` tool pass/fail/running counts) while keeping permission prompts, errors (including failed tools), and stalled tasks visible. Press `e` to expand or collapse individual tool calls and details, and `[` / `]` or `PgUp` / `PgDn` to scroll long replies. For local Claude sessions, it also reads JSONL when it can verify the PID, working directory, and session. On compact panes, **Activity** gives up rows first to keep **Message** readable. (Interactive live VT forwarding lives exclusively in **Layout (Dev)**.)
-- **Theme**: All Agents panels (board, **Message**, help overlay, footer, and **Layout (Dev)** strip/bar) inherit the terminal theme palette dynamically, keeping default backgrounds and mapping semantic roles and agent identities to ANSI colors (`1–6` on light themes, `9–14` on dark themes). The selected agent uses high-contrast reverse highlights on Roster card headers, Activity rows, and compact rows without touching optional Kitty PNG icon cells.
+- **Message (Steps)** is the read-only timeline for standalone boards. It samples only the selected pane every half second and keeps the agent's replies as the main content, collapsing thinking phases and tool calls into a compact 1-line summary (`◌` thinking count + `⚙` tool pass/fail/running counts) while keeping permission prompts, errors (including failed tools), and stalled tasks visible. Press `e` to expand or collapse individual tool calls and details, and `[` / `]` or `PgUp` / `PgDn` to scroll long replies. For local Claude sessions, it also reads JSONL when it can verify the PID, working directory, and session. On compact panes, **Activity** gives up rows first to keep **Message** readable. (Interactive live VT forwarding lives exclusively in **Rexue Studio**.)
+- **Theme**: All Agents panels (board, **Message**, help overlay, footer, and **Rexue Studio** strip/bar) inherit the terminal theme palette dynamically, keeping default backgrounds and mapping semantic roles and agent identities to ANSI colors (`1–6` on light themes, `9–14` on dark themes). The selected agent uses high-contrast reverse highlights on Roster card headers, Activity rows, and compact rows without touching optional Kitty PNG icon cells.
 - **Urgency & lifecycle**: Sorted `blocked > error > working > done > idle > unknown`. Unread `done` and exited `error` rows remain until jumped (`Enter`) or dismissed (`x`); switches to a compact list below 28 columns.
 
 | Key / Input | Action |
@@ -148,19 +148,22 @@ Diff checks Git status and the active worktree file about every half second. It 
 | `d` / `x` / `r` | Toggle details · dismiss unread/exited error · refresh |
 | `?` / `Esc` / `q` | Toggle help · close help → reset scroll and expansion → close details → close floating **Agents (All)** · close pane |
 
-### Layout (Dev)
+### Rexue Studio
 
-With `diff = true` and `agents = true`, run **Rexue → Layout (Dev)** or `rex do rexue_layout_dev` from a local tiled terminal inside a Git checkout. Install all `rexue_agents*.lua` files, including `rexue_agents_dev.lua`.
+With `diff = true`, `agents = true`, and `tasks = true`, run **Rexue → Rexue Studio** or `rex do rexue_studio` from a local tiled terminal inside a Git checkout. Install all `rexue_agents*.lua` files, including `rexue_agents_dev.lua`.
 
 ```text
              80%                  20%
 ┌─────────────────────────────┬─────────┐
-│ Session agents      15%     │         │
-├─────────────────────────────┤  Diff   │
-│ Original panes      85%     │         │
-│ or interactive agent view   │         │
+│ <repo> · Session    15%     │ Diff    │
+├─────────────────────────────┤   50%   │
+│ Original panes      85%     ├─────────┤
+│ or interactive agent view   │ Tasks   │
+│                             │   50%   │
 └─────────────────────────────┴─────────┘
 ```
+
+The pane labels match the workspace checkout: `<repo> · Session`, `<repo> · Diff`, and `<repo> · Tasks`.
 
 The original terminal keeps focus. Focus the top strip to browse **live agents in this session** in tab/pane order. At 80 columns or more, the queen bee, session name and live status counts stay on the left. In narrower strips, a compact one-line summary stays directly above the top-aligned scrolling list so the agents can use the full width. If only one row is available in a narrow strip, the list takes priority.
 
@@ -173,7 +176,7 @@ Bees wrap across rows. `↑` / `↓` at the edge indicate more rows. Names and s
 | `Ctrl+]` in the live view | Focus the strip, keeping the current agent on screen until you confirm another selection. |
 | `Esc` in the strip | Return to the original panes and terminal focus. |
 
-The live view reuses a single floating layer over the lower-left area. It uses the [Agents](#agents) live terminal renderer and input forwarding, with the same display limitations. It follows the original terminal's cursor rather than resizing it. Diff stays on the workspace checkout. Run Layout (Dev) again to return to the tiled workspace, restore both proportions and update Diff for the invoking checkout without duplicating panes. Standalone Agents boards still jump to the original pane on `Enter`.
+The live view reuses a single floating layer over the lower-left area. It uses the [Agents](#agents) live terminal renderer and input forwarding, with the same display limitations. It follows the original terminal's cursor rather than resizing it. Diff stays on the workspace checkout with Tasks below it at equal height. Run Rexue Studio again to return to the tiled workspace, restore all three proportions, refresh Diff/Tasks, update the pane names for the invoking checkout, and avoid duplicating panes. Standalone Agents boards still jump to the original pane on `Enter`.
 
 ### Notes
 
@@ -236,7 +239,7 @@ python3 tests/tasks_cli.py
 
 1. **Projects & Worktrees**: Open a project; create, reuse, and delete a worktree (confirm branch preserved and **← Back** creates nothing).
 2. **Diff**: Scroll down in a patch, focus the adjacent terminal, then save several edits to the same file, including an equal-length replacement. Check that the preview updates without input, flicker, focus changes, or scroll jumps. Verify that `git add` and `git restore` update the list and `r` still works. Check grouped/combined scopes, resize across `104 → 103 → 79 → 40 → 180` cols, `b`/`/`/`v`/`z`, horizontal `◂`/`▸`, drag preview, and overview rail. In `auto`, switch between two dark themes, then two light themes, then back to the original dark theme with Diff open. Check gutters, syntax, word highlights, and conflict markers in unified and side-by-side views. Use `c` to check both built-in themes and return to `auto`.
-3. **Agents**: Open tab/session/floating all scopes (with and without `rexue_bees.json`) side by side with a live agent pane. Switch between dark and light terminal themes (and two distinct palettes of each) with the board, help overlay, compact list, and **Layout (Dev)** strip/bar open to confirm all UI chrome, selected-agent highlights (Roster card headers, Activity rows, compact rows), sprites, and labels follow the terminal theme without overlapping Kitty PNG icons. Check **Message** collapsed thinking/tool summaries + full CJK/ASCII reply wrapping, pinned prompts/errors/stalls, `[` / `]` / `PgUp` / `PgDn` scrolling, `e` expand/collapse, `d` details, `Enter` jump (including renamed tab & cross-session close), wheel selection, `?`, and `Esc`.
+3. **Agents**: Open tab/session/floating all scopes (with and without `rexue_bees.json`) side by side with a live agent pane. Switch between dark and light terminal themes (and two distinct palettes of each) with the board, help overlay, compact list, and **Rexue Studio** strip/bar open to confirm all UI chrome, selected-agent highlights (Roster card headers, Activity rows, compact rows), sprites, and labels follow the terminal theme without overlapping Kitty PNG icons. Check **Message** collapsed thinking/tool summaries + full CJK/ASCII reply wrapping, pinned prompts/errors/stalls, `[` / `]` / `PgUp` / `PgDn` scrolling, `e` expand/collapse, `d` details, `Enter` jump (including renamed tab & cross-session close), wheel selection, `?`, and `Esc`.
 4. **Notes**: Check floating Page 1 → Page 2 flow, CJK editing/wrapping at narrow widths (`24`, `32`, `40`), delete/undo, `c` light/dark toggle, and `rex notes` reuse.
-5. **Layout (Dev)**: Arrange a split tab while another tab already shows Diff. Check initial terminal focus, 80/20 width and 15/85 height. With and without `rexue_bees.json`, resize across `80×24`, `120×40`, `180×50`, `240×60` with 0, 1, 5, 10, 20 and 50 session agents. Check wrapping, duplicate names, row navigation and overflow. Switch between two agents via `Enter` and `Ctrl+]`, type and paste, and verify the active tab, other terminals and Diff stay put. Use `Esc` in the strip to reveal the original splits. Drag both borders and re-run after a config reload; check proportions, focus and no duplicates.
+5. **Rexue Studio**: Arrange a split tab while another tab already shows Diff. Check initial terminal focus, 80/20 width, 15/85 left height, 50/50 right **Diff**/**Tasks** height, and pane names (`<repo> · Session`, `<repo> · Diff`, `<repo> · Tasks`). With and without `rexue_bees.json`, resize across `80×24`, `120×40`, `180×50`, `240×60` with 0, 1, 5, 10, 20 and 50 session agents. Check wrapping, duplicate names, row navigation and overflow. Switch between two agents via `Enter` and `Ctrl+]`, type and paste, and verify the active tab, other terminals, Diff, and Tasks stay put. Use `Esc` in the strip to reveal the original splits. Drag all three borders and re-run after a config reload; check proportions, focus, labels and no duplicates.
 6. **Tasks**: Open **Tasks** from a terminal outside and inside a Git repo; verify it opens as a right split sidebar (30% width) and re-running reuses, focuses, and refreshes the same pane (including via `rex tasks`). Add, inline-edit (with CJK and emoji), toggle done (`Space` and checkbox click), reorder (`K`/`J`), delete (`d`) and undo (`u`). Resize across narrow to wide widths (`24`, `32`, `44`, `80` cols) checking hanging-indent alignment, 1-column gutter before the scrollbar rail, single left alignment axis, airy spacing on tall panes, and readable 2-row compact reverse keycap footer hints. Switch between dark and light terminal themes to confirm ANSI palette inheritance, full-row reverse selection highlight, filled accent `✓`, and dimmed done text. Edit `~/.rex/tasks/tasks.md` externally, confirm `r` reloads and saving over an external change preserves the edit draft without overwriting. Close and reopen to confirm persistence.

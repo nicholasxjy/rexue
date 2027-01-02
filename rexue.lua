@@ -578,6 +578,22 @@ local function find_tasks_block(window, host)
   end
 end
 
+local function tasks_layout(label)
+  return rex.layout.block{ flavor = tasks_flavor, label = label or "Tasks" }
+end
+
+local function studio_label(target, suffix)
+  local name = (basename(target) or ""):gsub("[%z\1-\31\127]", "")
+  if name == "" then return "Rexue " .. suffix end
+  local tail = " · " .. suffix
+  local max_name = 128 - #tail
+  if #name > max_name then
+    local last = utf8.offset(name, 0, max_name + 1)
+    name = last and name:sub(1, last - 1) or name:sub(1, max_name)
+  end
+  return name .. tail
+end
+
 -- A CLI action has no client to switch tabs, so use the invoking pane's window.
 local function open_tasks(ctx)
   check(ctx.session_id and not ctx.server, "Open Tasks from a local Rex session")
@@ -610,7 +626,7 @@ local function open_tasks(ctx)
     side = "after",
     ratio = 0.7,
     focus = true,
-    layout = rex.layout.block{ flavor = tasks_flavor, label = "Tasks" },
+    layout = tasks_layout("Tasks"),
   }
   if not created then error("Could not open Tasks. " .. tostring(err), 0) end
   return created
@@ -622,9 +638,9 @@ local function agents_label(scope)
   return "Agents"
 end
 
-local function agents_layout(sid, scope, window_id, dev_main)
-  local label = agents_label(scope)
-  local opts = { scope = scope, dev_main = dev_main }
+local function agents_layout(sid, scope, window_id, dev_main, label)
+  label = label or agents_label(scope)
+  local opts = { scope = scope, dev_main = dev_main, label = label }
   if scope == "tab" and window_id then opts.window_id = window_id end
   -- Only the local PTY accepts Kitty images. Pin the child to this server,
   -- including when running against a private or non-default Rex socket.
@@ -707,10 +723,11 @@ local function open_agents(ctx, scope)
   return { reused = false, scope = scope, session_id = sid, window_id = wid, block_id = bid }
 end
 
--- A full-height Diff beside a vertical stack of the strip and the original tree.
-local before_diff = 1 - 0.20
+-- A vertical stack of Diff and Tasks beside a vertical stack of the strip and the original tree.
+local before_right = 1 - 0.20
 local before_main = 0.15
-local dev_windows = {}
+local before_tasks = 0.5
+local studio_windows = {}
 
 local function has_block(node, bid)
   if node.block_id then return node.block_id == bid end
@@ -721,10 +738,16 @@ local function dev_read(sid, id, method)
   return rex.call("block.method", { session_id = sid, block_id = id, method = method })
 end
 
-local function dev_controller(sid, tiled, agents, diff)
+local function block_flavors(tiled)
   local flavors = {}
-  for _, b in ipairs(tiled.blocks) do flavors[b.block_id] = b.flavor end
+  for _, b in ipairs(tiled and tiled.blocks or {}) do flavors[b.block_id] = b.flavor end
+  return flavors
+end
+
+local function studio_controller(sid, tiled, agents, diff, tasks)
+  local flavors = block_flavors(tiled)
   if diff and flavors[diff] ~= diff_flavor then return end
+  if tasks and flavors[tasks] ~= tasks_flavor then return end
   local controller
   if flavors[agents] == agents_flavor then
     controller = agents
@@ -740,65 +763,107 @@ local function dev_controller(sid, tiled, agents, diff)
   return controller
 end
 
--- After a config reload the views outlive this script. Recover only a matching
--- pair on the outer borders. A Kitty view has a separate, detached controller.
-local function recover_dev_layout(sid, tiled, bid)
+-- After a config reload the views outlive this script. Recover only matching
+-- panes on the outer borders. A Kitty view has a separate, detached controller.
+local function recover_studio_layout(sid, tiled, bid)
   local outer = tiled.layout.split
-  local inner = outer and outer.before.split
-  if not inner or outer.direction ~= "horizontal" or inner.direction ~= "vertical" then return end
-  local diff, agents = outer.after.block_id, inner.before.block_id
-  if not diff or not agents then return end
-  local controller = dev_controller(sid, tiled, agents, diff)
+  if not outer then return end
+  local flavors = block_flavors(tiled)
+  local inner, diff, tasks
+  if outer.direction == "horizontal" then
+    inner = outer.before.split
+    if outer.after.block_id then
+      if flavors[outer.after.block_id] == diff_flavor then
+        diff = outer.after.block_id
+      elseif flavors[outer.after.block_id] == tasks_flavor then
+        tasks = outer.after.block_id
+      else
+        return
+      end
+    elseif outer.after.split then
+      local side = outer.after.split
+      if side.direction ~= "vertical" then return end
+      diff, tasks = side.before.block_id, side.after.block_id
+      if not diff or not tasks then return end
+    else
+      return
+    end
+  elseif outer.direction == "vertical" then
+    inner = outer
+  else
+    return
+  end
+  if not inner or inner.direction ~= "vertical" then return end
+  local agents = inner.before.block_id
+  if not agents then return end
+  local controller = studio_controller(sid, tiled, agents, diff, tasks)
   local state = controller and dev_read(sid, controller, "snapshot")
   if not state or not state.dev_main or state.scope ~= "session" or state.session_id ~= sid then return end
-  local info = check(dev_read(sid, diff, "info"))
+  local info = diff and check(dev_read(sid, diff, "info"))
   local main = has_block(inner.after, bid) and bid or state.dev_main
-  return { session = sid, main = main, agents = agents, diff = diff, target = info.repo }
+  return { session = sid, main = main, agents = agents, diff = diff, tasks = tasks, target = info and info.repo or nil }
 end
 
-local function dev_borders(sid, tiled, previous)
+local function studio_borders(sid, tiled, previous)
   local center = tiled.layout
-  local right, top
+  local right, top, sidebar
+  local has_diff, has_tasks = false, false
   if previous and previous.session == sid then
-    if has_block(center, previous.diff) then
+    has_diff = previous.diff ~= nil and has_block(center, previous.diff)
+    has_tasks = previous.tasks ~= nil and has_block(center, previous.tasks)
+    if has_diff and has_tasks then
+      right = center.split
+      sidebar = right and right.direction == "horizontal" and right.after.split or nil
+      check(sidebar and sidebar.direction == "vertical"
+        and sidebar.before.block_id == previous.diff and sidebar.after.block_id == previous.tasks,
+        "The Studio sidebar panes have moved. Restore their position before running Rexue Studio.")
+      center = right.before
+    elseif has_diff then
       right = center.split
       check(right and right.direction == "horizontal" and right.after.block_id == previous.diff,
-        "The Dev Diff pane has moved. Restore its position before running Layout (Dev).")
+        "The Studio Diff pane has moved. Restore its position before running Rexue Studio.")
+      center = right.before
+    elseif has_tasks then
+      right = center.split
+      check(right and right.direction == "horizontal" and right.after.block_id == previous.tasks,
+        "The Studio Tasks pane has moved. Restore its position before running Rexue Studio.")
       center = right.before
     end
     if has_block(center, previous.agents) then
       top = center.split
       check(top and top.direction == "vertical" and top.before.block_id == previous.agents,
-        "The Dev Agents pane has moved. Restore its position before running Layout (Dev).")
+        "The Studio Agents pane has moved. Restore its position before running Rexue Studio.")
       center = top.after
     end
   end
-  return center, right, top
+  return center, right, top, sidebar, has_diff, has_tasks
 end
 
-local function dev_layout(ctx)
+local function studio_layout(ctx)
   local sid, bid = ctx.session_id, ctx.block_id
-  check(sid and bid and not ctx.server, "Open Layout (Dev) from a local terminal")
+  check(sid and bid and not ctx.server, "Open Rexue Studio from a local terminal")
   local wid, window = find_block_window(sid, bid)
   local tiled = window and window.layers[1]
   check(tiled and tiled.kind == "tiled",
-    "Open Layout (Dev) from a tiled terminal")
+    "Open Rexue Studio from a tiled terminal")
 
   -- Kitty renders Agents in a PTY. Track both kinds by ID, never by the pane title.
-  local previous = dev_windows[wid] or recover_dev_layout(sid, tiled, bid)
-  local center, right, top = dev_borders(sid, tiled, previous)
+  local previous = studio_windows[wid] or recover_studio_layout(sid, tiled, bid)
+  local center, right, top, sidebar, has_diff, has_tasks = studio_borders(sid, tiled, previous)
   local agents = top and previous.agents
-  local controller = agents and check(dev_controller(sid, tiled, agents),
-    "Dev Agents controller not ready. Retry Layout (Dev).")
+  local controller = agents and check(studio_controller(sid, tiled, agents),
+    "Studio Agents controller not ready. Retry Rexue Studio.")
   if not has_block(tiled.layout, bid) then
-    -- Only the interactive Dev view can invoke this from a floating layer.
+    -- Only the interactive Studio view can invoke this from a floating layer.
     local state = controller and dev_read(sid, controller, "snapshot")
-    check(state and state.workspace_id == bid, "Open Layout (Dev) from a tiled terminal")
+    check(state and state.workspace_id == bid, "Open Rexue Studio from a tiled terminal")
   end
   if not has_block(center, bid) then bid = previous.main end
-  check(bid and has_block(center, bid), "Run Layout (Dev) from the working pane")
-  local repo = current({ client_id = ctx.client_id, session_id = sid, block_id = bid }, "Layout (Dev)")
+  check(bid and has_block(center, bid), "Run Rexue Studio from the working pane")
+  local repo = current({ client_id = ctx.client_id, session_id = sid, block_id = bid }, "Rexue Studio")
   local target = check(fs.realpath(repo.here.path), "Checkout path cannot be resolved")
+  local agents_pane_label = studio_label(target, "Session")
+  local tasks_pane_label = studio_label(target, "Tasks")
   local function split(node, direction, side, ratio, layout)
     local result, err = rex.session.new_split{
       session_id = sid, anchor_id = node.block_id or node.split.split_id,
@@ -812,62 +877,97 @@ local function dev_layout(ctx)
         before_block_id = before, after_block_id = after })
     end
   end
-  local function close_diff(id)
+  local function close_sidebar_pane(id, expected_flavor)
     -- Never touch a pane that has since moved out of this tab or changed position.
     local current_id, live = find_block_window(sid, id)
-    local outer = live and live.layers[1].layout.split
-    if outer and right and outer.after.block_id == previous.diff and id ~= previous.diff then
-      outer = outer.before.split
-    end
-    check(current_id == wid and outer and outer.after.block_id == id and has_block(outer.before, bid),
-      "Layout changed. Check the Diff pane before retrying.")
+    local live_tiled = live and live.layers[1]
+    local outer = live_tiled and live_tiled.layout.split
+    local flavors = block_flavors(live_tiled)
+    check(current_id == wid and outer and outer.direction == "horizontal"
+      and has_block(outer.before, bid) and has_block(outer.after, id)
+      and id ~= bid and flavors[id] == expected_flavor,
+      "Layout changed. Check the Studio sidebar before retrying.")
     check(rex.call("block.close", { session_id = sid, block_id = id, keep_last = true }))
   end
 
   if controller then
     local reset = rex.call("block.method", { session_id = sid, block_id = controller,
       method = "dev_reset", args = { main = bid } })
-    check(reset and reset.ok, "Check the Dev workspace before retrying.")
+    check(reset and reset.ok, "Check the Studio workspace before retrying.")
   end
-  local reuse_diff = right and previous.target == target
+
+  local reuse_diff = has_diff and previous.target == target
+  local created_diff = false
   local diff
   if reuse_diff then
     diff = previous.diff
     check(rex.call("block.method", { session_id = sid, block_id = diff, method = "refresh" }))
+  elseif has_diff then
+    -- Keep an old Diff alive until the new panes exist, even on a checkout change.
+    diff = check(split({ block_id = previous.diff }, "vertical", "before", before_tasks, diff_layout(target)))
+    created_diff = true
+  elseif has_tasks then
+    diff = check(split({ block_id = previous.tasks }, "vertical", "before", before_tasks, diff_layout(target)))
+    created_diff = true
   else
-    -- Keep an old Diff alive until both new panes exist, even on a checkout change.
-    diff = check(split(right and right.before or tiled.layout, "horizontal", "after", before_diff, diff_layout(target)))
+    diff = check(split(tiled.layout, "horizontal", "after", before_right, diff_layout(target)))
+    created_diff = true
   end
-  if not agents then
+
+  local reuse_tasks = has_tasks
+  local created_tasks = false
+  local tasks
+  if reuse_tasks then
+    tasks = previous.tasks
+    check(rex.call("block.method", { session_id = sid, block_id = tasks, method = "refresh" }))
+    check(rex.call("session.set_block_label", { session_id = sid, block_id = tasks, label = tasks_pane_label }))
+  else
     local err
-    agents, err = split(center, "vertical", "before", before_main, agents_layout(sid, "session", wid, bid))
+    tasks, err = split({ block_id = diff }, "vertical", "after", before_tasks, tasks_layout(tasks_pane_label))
+    if not tasks then
+      if created_diff then close_sidebar_pane(diff, diff_flavor) end
+      error("Could not open Tasks. " .. tostring(err), 0)
+    end
+    created_tasks = true
+  end
+
+  if agents then
+    check(rex.call("session.set_block_label", { session_id = sid, block_id = agents, label = agents_pane_label }))
+  else
+    local err
+    agents, err = split(center, "vertical", "before", before_main, agents_layout(sid, "session", wid, bid, agents_pane_label))
     if not agents then
-      if not reuse_diff then close_diff(diff) end
+      if created_tasks then close_sidebar_pane(tasks, tasks_flavor) end
+      if created_diff then close_sidebar_pane(diff, diff_flavor) end
       error("Could not open Agents (Session). " .. tostring(err), 0)
     end
   end
-  if right and not reuse_diff then close_diff(previous.diff) end
-  local state = { session = sid, main = bid, agents = agents, diff = diff, target = target }
-  dev_windows[wid] = state
-  local reused = top ~= nil and reuse_diff == true
+
+  if has_diff and not reuse_diff then close_sidebar_pane(previous.diff, diff_flavor) end
+  local state = { session = sid, main = bid, agents = agents, diff = diff, tasks = tasks, target = target }
+  studio_windows[wid] = state
+  local reused = top ~= nil and reuse_diff == true and reuse_tasks == true
   if not reused then
     -- Rex.app can autobalance a tab shortly after a pane opens or closes.
-    -- Read back the two new borders after the client has processed the split.
+    -- Read back the borders after the client has processed the splits.
     rex.sleep(0.12)
     local live_wid, live = find_block_window(sid, bid)
-    check(live_wid == wid, "The working pane moved while creating Layout (Dev)")
-    local _, outer, inner = dev_borders(sid, live.layers[1], state)
-    right, top = check(outer, "Diff pane no longer present"), check(inner, "Agents pane no longer present")
+    check(live_wid == wid, "The working pane moved while creating Rexue Studio")
+    local _, outer, inner, side = studio_borders(sid, live.layers[1], state)
+    right = check(outer, "Studio sidebar no longer present")
+    top = check(inner, "Agents pane no longer present")
+    sidebar = check(side, "Tasks pane no longer present")
   end
-  resize(right, before_diff, bid, diff)
+  resize(right, before_right, bid, diff)
   resize(top, before_main, agents, bid)
+  resize(sidebar, before_tasks, diff, tasks)
   if window.focused_block_id ~= bid then
     check(rex.session.focus_block{ session_id = sid, block_id = bid })
   end
   if window.tiled_zoomed_block_id then
     check(rex.session.zoom_block{ session_id = sid, window_id = wid, zoom = false })
   end
-  return { session_id = sid, window_id = wid, block_ids = { agents, diff }, reused = reused }
+  return { session_id = sid, window_id = wid, block_ids = { agents, diff, tasks }, reused = reused }
 end
 
 return function(config, opts)
@@ -880,8 +980,8 @@ return function(config, opts)
     rex.action{ name = "rexue_diff", title = "Diff", category = "Rexue",
       run = function(ctx) return open_diff(ctx) end }
   end
-  if opts and opts.agents == true and opts.diff == true then
-    rex.action{ name = "rexue_layout_dev", title = "Layout (Dev)", category = "Rexue", run = dev_layout }
+  if opts and opts.agents == true and opts.diff == true and opts.tasks == true then
+    rex.action{ name = "rexue_studio", title = "Rexue Studio", category = "Rexue", run = studio_layout }
   end
   if opts and opts.notes == true then
     rex.plugin{ name = "rexue_notes", module = "rexue_notes" }

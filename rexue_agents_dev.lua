@@ -1,4 +1,4 @@
--- Layout (Dev) keeps the original tiled tree and every other tab intact. A single
+-- Rexue Studio keeps the original tiled tree and every other tab intact. A single
 -- interactive VT view covers the main subtree, never the strip or the Diff.
 local M = {}
 

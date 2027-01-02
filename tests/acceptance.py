@@ -154,12 +154,13 @@ class RexueBase(unittest.TestCase):
         return tab["block_ids"][0]
 
 
-class RexueDevLayout(RexueBase):
+class RexueStudio(RexueBase):
     config = "init.lua"
 
-    def test_layout_dev_reuses_side_panes_across_focus_changes_and_reload(self):
+    def test_studio_reuses_side_panes_across_focus_changes_and_reload(self):
         self.wait_for_plugin("rexue.agents.view")
         self.wait_for_diff_plugin()
+        self.wait_for_plugin("com.rexue.tasks.view")
         wid, main = self.focus()
 
         def main_pid():
@@ -169,36 +170,83 @@ class RexueDevLayout(RexueBase):
         self.rex("zoom", main, "--on", raw=True)
 
         def apply(bid):
-            result = self.rex("do", "rexue_layout_dev", "-s", self.sid, "-b", bid, "--origin", "palette")
+            result = self.rex("do", "rexue_studio", "-s", self.sid, "-b", bid, "--origin", "palette")
             self.assertEqual(self.focus(), (wid, main))
             window, = self.snapshot()["windows"]
             self.assertFalse(window.get("tiled_zoomed_block_id"))
             layer, = window["layers"]
-            agents, diff = result["block_ids"]
-            self.assertEqual([b["block_id"] for b in layer["blocks"]], [agents, main, diff])
+            agents, diff, tasks = result["block_ids"]
+            self.assertEqual([b["block_id"] for b in layer["blocks"]], [agents, main, diff, tasks])
+            labels = {b["block_id"]: b["label"] for b in layer["blocks"]}
+            self.assertEqual(labels[agents], "app · Session")
+            self.assertEqual(labels[tasks], "app · Tasks")
+            outer = layer["layout"]["split"]
+            inner = outer["before"]["split"]
+            sidebar = outer["after"]["split"]
+            self.assertEqual((outer["direction"], outer["ratio"]), ("horizontal", 0.8))
+            self.assertEqual((inner["direction"], inner["ratio"]), ("vertical", 0.15))
+            self.assertEqual((sidebar["direction"], sidebar["ratio"]), ("vertical", 0.5))
+            self.assertEqual((inner["before"]["block_id"], inner["after"]["block_id"]), (agents, main))
+            self.assertEqual((sidebar["before"]["block_id"], sidebar["after"]["block_id"]), (diff, tasks))
             self.assertEqual(main_pid(), pid)
-            return agents, diff
+            return agents, diff, tasks
 
-        agents, diff = apply(main)
+        agents, diff, tasks = apply(main)
         self.rex("focus", diff, raw=True)
-        self.assertEqual(apply(diff), (agents, diff))
+        self.assertEqual(apply(diff), (agents, diff, tasks))
+        self.rex("focus", tasks, raw=True)
+        self.assertEqual(apply(tasks), (agents, diff, tasks))
         self.rex("config", "reload")
-        self.assertEqual(apply(main), (agents, diff))
+        self.assertEqual(apply(main), (agents, diff, tasks))
+
         self.rex("block", "close", agents, raw=True)
-        new_agents, same_diff = apply(main)
+        new_agents, same_diff, same_tasks = apply(main)
         self.assertNotEqual(agents, new_agents)
-        self.assertEqual(same_diff, diff)
+        self.assertEqual((same_diff, same_tasks), (diff, tasks))
+        agents = new_agents
+
+        for do_reload in (False, True):
+            self.rex("block", "close", tasks, raw=True)
+            if do_reload:
+                self.rex("config", "reload")
+            same_agents, same_diff, new_tasks = apply(main)
+            self.assertEqual((same_agents, same_diff), (agents, diff))
+            self.assertNotEqual(tasks, new_tasks)
+            tasks = new_tasks
+
+        for do_reload in (False, True):
+            self.rex("block", "close", diff, raw=True)
+            if do_reload:
+                self.rex("config", "reload")
+            same_agents, new_diff, same_tasks = apply(main)
+            self.assertEqual((same_agents, same_tasks), (agents, tasks))
+            self.assertNotEqual(diff, new_diff)
+            diff = new_diff
 
 
-class RexueDevLayoutLimit(RexueBase):
+class RexueStudioLimit(RexueBase):
     config = "init.lua"
     server_args = ("--max-panes", "2")
 
-    def test_layout_dev_rolls_back_when_second_split_fails(self):
+    def test_studio_rolls_back_when_second_split_fails(self):
         self.wait_for_plugin("rexue.agents.view")
         self.wait_for_diff_plugin()
+        self.wait_for_plugin("com.rexue.tasks.view")
         before = self.snapshot()["windows"]
-        self.rex("do", "rexue_layout_dev", "-s", self.sid, "--origin", "palette", failure="limit reached")
+        self.rex("do", "rexue_studio", "-s", self.sid, "--origin", "palette", failure="limit reached")
+        self.assertEqual(self.snapshot()["windows"], before)
+
+
+class RexueStudioThirdSplitLimit(RexueBase):
+    config = "init.lua"
+    server_args = ("--max-panes", "3")
+
+    def test_studio_rolls_back_when_third_split_fails(self):
+        self.wait_for_plugin("rexue.agents.view")
+        self.wait_for_diff_plugin()
+        self.wait_for_plugin("com.rexue.tasks.view")
+        before = self.snapshot()["windows"]
+        self.rex("do", "rexue_studio", "-s", self.sid, "--origin", "palette", failure="limit reached")
         self.assertEqual(self.snapshot()["windows"], before)
 
 
@@ -284,9 +332,9 @@ class Rexue(RexueBase):
         self.assertEqual({a["name"] for a in report["actions"]},
                          {"rexue_projects", "rexue_worktrees", "rexue_diff",
                           "rexue_agents", "rexue_agents_session", "rexue_agents_all", "rexue_notes",
-                          "rexue_tasks", "rexue_layout_dev"})
-        layout = next(a for a in report["actions"] if a["name"] == "rexue_layout_dev")
-        self.assertEqual((layout["category"], layout["title"]), ("Rexue", "Layout (Dev)"))
+                          "rexue_tasks", "rexue_studio"})
+        studio = next(a for a in report["actions"] if a["name"] == "rexue_studio")
+        self.assertEqual((studio["category"], studio["title"]), ("Rexue", "Rexue Studio"))
         notes = next(a for a in report["actions"] if a["name"] == "rexue_notes")
         self.assertEqual((notes["category"], notes["title"]), ("Rexue", "Notes"))
         tasks = next(a for a in report["actions"] if a["name"] == "rexue_tasks")
@@ -301,9 +349,18 @@ class Rexue(RexueBase):
         self.settings.write_text('projects = ["~/projects"]\nother = true')
         self.invoke(action="projects", failure="Expected projects")
 
-    def test_layout_dev_requires_agents_and_diff(self):
+    def test_studio_requires_agents_diff_and_tasks(self):
         config = self.home / "partial.lua"
-        for flags, enabled in (("agents = true", False), ("diff = true", False), ("agents = true, diff = true", True)):
+        cases = (
+            ("agents = true", False),
+            ("diff = true", False),
+            ("tasks = true", False),
+            ("agents = true, diff = true", False),
+            ("agents = true, tasks = true", False),
+            ("diff = true, tasks = true", False),
+            ("agents = true, diff = true, tasks = true", True),
+        )
+        for flags, enabled in cases:
             with self.subTest(flags=flags):
                 config.write_text('local dir = rex.fs.script_dir()\n'
                                   f'dofile(dir .. "/rexue.lua")(dir .. "/rexue.toml", {{ {flags} }})\n')
@@ -311,7 +368,7 @@ class Rexue(RexueBase):
                     ["rex", "config", "check", config, "--json"], env=self.env))
                 self.assertFalse(report.get("diagnostics"), report)
                 actions = {a["name"] for a in report["actions"]}
-                self.assertEqual("rexue_layout_dev" in actions, enabled)
+                self.assertEqual("rexue_studio" in actions, enabled)
 
     def test_lifecycle(self):
         orig = self.focus()
@@ -615,9 +672,10 @@ class Rexue(RexueBase):
         self.assert_agents_layers(board["window_id"], layout)
         self.assertEqual(self.focus(sid), (wid, target))
 
-    def test_layout_dev_preserves_center_and_restores_proportions(self):
+    def test_studio_preserves_center_and_restores_proportions(self):
         self.wait_for_plugin("rexue.agents.view")
         self.wait_for_diff_plugin()
+        self.wait_for_plugin("com.rexue.tasks.view")
         wid, _ = self.focus()
         checkout = self.bucket / "dev"
         other = self.create("dev")
@@ -644,9 +702,9 @@ class Rexue(RexueBase):
                     structure(split["before"]), structure(split["after"]))
 
         def apply_layout(autobalance=False):
-            result = self.invoke(action="layout_dev", bid=bid, autobalance=autobalance)
+            result = self.invoke(action="studio", bid=bid, autobalance=autobalance)
             if autobalance:
-                self.assertEqual(result["balanced"], 2)
+                self.assertEqual(result["balanced"], 3)
             self.assertEqual(self.focus(), (wid, bid))
             windows = {w["window_id"]: w for w in self.snapshot()["windows"]}
             self.assertEqual(set(windows), {wid, other_wid})
@@ -656,39 +714,58 @@ class Rexue(RexueBase):
             self.assertEqual(tiled["kind"], "tiled")
             outer = tiled["layout"]["split"]
             inner = outer["before"]["split"]
+            sidebar = outer["after"]["split"]
             self.assertEqual((outer["direction"], outer["ratio"]), ("horizontal", 0.8))
             self.assertEqual((inner["direction"], inner["ratio"]), ("vertical", 0.15))
+            self.assertEqual((sidebar["direction"], sidebar["ratio"]), ("vertical", 0.5))
             self.assertEqual(structure(inner["after"]), structure(center))
-            agents, diff = inner["before"]["block_id"], outer["after"]["block_id"]
+            agents, diff, tasks = inner["before"]["block_id"], sidebar["before"]["block_id"], sidebar["after"]["block_id"]
+            labels = {b["block_id"]: b["label"] for b in tiled["blocks"]}
+            self.assertEqual(labels[agents], "dev · Session")
+            self.assertEqual(labels[tasks], "dev · Tasks")
             self.assertNotEqual(diff, other_diff)
             state = self.agent_call(agents, "refresh")
             self.assertEqual((state["scope"], state["session_id"]), ("session", self.sid))
             self.assertEqual(self.agent_call(diff, "info")["repo"], str(checkout))
-            return agents, diff
+            return agents, diff, tasks
 
-        agents, diff = apply_layout(autobalance=True)
-        for before, after, direction in ((agents, bid, "vertical"), (bid, diff, "horizontal")):
+        agents, diff, tasks = apply_layout(autobalance=True)
+        for before, after, direction, ratio in (
+            (agents, bid, "vertical", 0.5),
+            (bid, diff, "horizontal", 0.5),
+            (diff, tasks, "vertical", 0.3),
+        ):
             self.rex("api", "call", "session.resize_pane", json.dumps({
-                "session_id": self.sid, "direction": direction, "ratio": 0.5,
+                "session_id": self.sid, "direction": direction, "ratio": ratio,
                 "before_block_id": before, "after_block_id": after,
             }), raw=True)
         resized = self.agents_layers(wid)[0]["layout"]["split"]
-        self.assertEqual((resized["ratio"], resized["before"]["split"]["ratio"]), (0.5, 0.5))
-        self.assertEqual(apply_layout(), (agents, diff))
-        # Different checkout in the original subtree: only replace this tab's Diff.
+        self.assertEqual((resized["ratio"], resized["before"]["split"]["ratio"], resized["after"]["split"]["ratio"]),
+                         (0.5, 0.5, 0.3))
+        self.assertEqual(apply_layout(), (agents, diff, tasks))
+        # Different checkout in the original subtree: only replace this tab's Diff, relabel Session & Tasks.
         self.rex("focus", self.bid, raw=True)
-        changed = self.invoke(action="layout_dev")["created"]["block_ids"]
+        changed = self.invoke(action="studio")["created"]["block_ids"]
         self.assertEqual(changed[0], agents)
         self.assertNotEqual(changed[1], diff)
+        self.assertEqual(changed[2], tasks)
         self.assertEqual(self.agent_call(changed[1], "info")["repo"], str(self.main))
+        tiled_after, = self.agents_layers(wid)
+        labels_after = {b["block_id"]: b["label"] for b in tiled_after["blocks"]}
+        self.assertEqual(labels_after[agents], "app · Session")
+        self.assertEqual(labels_after[tasks], "app · Tasks")
+        outer_after = tiled_after["layout"]["split"]
+        self.assertEqual((outer_after["ratio"], outer_after["before"]["split"]["ratio"],
+                          outer_after["after"]["split"]["ratio"]), (0.8, 0.15, 0.5))
         self.assertEqual(self.focus(), (wid, self.bid))
         self.assert_agents_layers(other_wid, other_layout)
 
-    def test_layout_dev_strip_wraps_scrolls_and_preserves_selection(self):
+    def test_studio_strip_wraps_scrolls_and_preserves_selection(self):
         self.wait_for_plugin("rexue.agents.view")
         self.wait_for_diff_plugin()
+        self.wait_for_plugin("com.rexue.tasks.view")
         wid, main = self.focus()
-        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        strip, diff, tasks = self.invoke(action="studio")["created"]["block_ids"]
         original = self.agents_layers(wid)[0]["layout"]
         self.agent_call(strip, "refresh")
 
@@ -798,9 +875,10 @@ class Rexue(RexueBase):
         self.assertEqual(self.focus(), (wid, strip))
         self.assertFalse(self.server_warn_errors())
 
-    def test_layout_dev_strip_shows_agent_states(self):
+    def test_studio_strip_shows_agent_states(self):
         self.wait_for_plugin("rexue.agents.view")
         self.wait_for_diff_plugin()
+        self.wait_for_plugin("com.rexue.tasks.view")
         specs = [
             ("pi", "working", None),
             ("codex", "done", None),
@@ -813,7 +891,7 @@ class Rexue(RexueBase):
             osc = self.osc7501(st, kind=kind, app=agent)
             cli = self.make_fake_cli(agent, f"import time\nprint('{osc}', flush=True)\ntime.sleep(60)\n")
             bids.append(self.open_agent_pane(f"state-{idx}", cli)[1])
-        strip, _ = self.invoke(action="layout_dev")["created"]["block_ids"]
+        strip, _, _ = self.invoke(action="studio")["created"]["block_ids"]
         expected = [(bids[i], specs[i][1]) for i in range(len(specs))]
         self.wait_agents(
             strip,
@@ -872,6 +950,7 @@ class Rexue(RexueBase):
     def exercise_dev_workspace(self, kitty):
         self.wait_for_plugin("rexue.agents.view")
         self.wait_for_diff_plugin()
+        self.wait_for_plugin("com.rexue.tasks.view")
         wid, main = self.focus()
         if kitty:
             self.install_test_bees()
@@ -882,9 +961,12 @@ class Rexue(RexueBase):
             agents.append(self.open_agent_pane("same name", self.make_fake_cli(name, body)))
         self.rex("focus", main, raw=True)
         other_tabs = [self.agents_layers(tab) for tab, _ in agents]
-        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        strip, diff, tasks = self.invoke(action="studio")["created"]["block_ids"]
         self.assertEqual(self.focus(), (wid, main))
         tiled, = self.agents_layers(wid)
+        labels = {b["block_id"]: b["label"] for b in tiled["blocks"]}
+        self.assertEqual(labels[strip], "app · Session")
+        self.assertEqual(labels[tasks], "app · Tasks")
         ctrl = strip
         if kitty:
             self.wait(lambda: len(self.agents_controllers()) == 1)
@@ -972,21 +1054,22 @@ class Rexue(RexueBase):
                                                       "session_id": self.sid, "window_id": wid})
         # Re-running from the overlay restores the original terminal, even after config reload.
         self.rex("config", "reload")
-        result = self.invoke(action="layout_dev", bid=panel)["created"]
-        self.assertEqual(result["block_ids"], [strip, diff])
+        result = self.invoke(action="studio", bid=panel)["created"]
+        self.assertEqual(result["block_ids"], [strip, diff, tasks])
         self.assertEqual(self.focus(), (wid, main))
         self.assert_agents_layers(wid, tiled["layout"])
         self.assertFalse(self.server_warn_errors())
 
-    def test_layout_dev_interactive_workspace(self):
+    def test_studio_interactive_workspace(self):
         self.exercise_dev_workspace(False)
 
-    def test_layout_dev_kitty_interactive_workspace(self):
+    def test_studio_kitty_interactive_workspace(self):
         self.exercise_dev_workspace(True)
 
-    def test_layout_dev_exit_never_retargets_input_and_escape_restores_splits(self):
+    def test_studio_exit_never_retargets_input_and_escape_restores_splits(self):
         self.wait_for_plugin("rexue.agents.view")
         self.wait_for_diff_plugin()
+        self.wait_for_plugin("com.rexue.tasks.view")
         wid, main = self.focus()
         sibling = self.rex("split", "-s", self.sid, "-b", main, "--split=right", "--ratio=35",
                            "-c", self.main)["block_ids"][0]
@@ -995,7 +1078,7 @@ class Rexue(RexueBase):
         _, first = self.open_agent_pane("one", cli)
         _, second = self.open_agent_pane("two", cli)
         self.rex("focus", main, raw=True)
-        strip, _ = self.invoke(action="layout_dev")["created"]["block_ids"]
+        strip, _, _ = self.invoke(action="studio")["created"]["block_ids"]
         tiled = self.agents_layers(wid)[0]["layout"]
         self.wait_agents(strip, lambda s: len(s["items"]) == 2)
         panel = self.agent_call(strip, "jump", {"block_id": first})["block_id"]
@@ -1017,12 +1100,12 @@ class Rexue(RexueBase):
         self.wait(lambda: len(self.agents_layers(wid)) == 1)
         self.assertIn("alive", self.rex("capture", "-b", second, "--trim", raw=True))
 
-    def test_layout_dev_non_git_leaves_layout_unchanged(self):
+    def test_studio_non_git_leaves_layout_unchanged(self):
         tab = self.rex("window", "new", "plain", "-s", self.sid, "-c", self.home)
         bid = tab["block_ids"][0]
         self.ready(bid, self.home)
         layout = self.agents_layers(tab["window_id"])[0]["layout"]
-        self.invoke(action="layout_dev", bid=bid, failure="git repository")
+        self.invoke(action="studio", bid=bid, failure="git repository")
         self.assertEqual(self.focus(), (tab["window_id"], bid))
         self.assert_agents_layers(tab["window_id"], layout)
 
@@ -2513,7 +2596,7 @@ end
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_agents_live_message_steps_scrollback_and_l1_authority(self):
-        # 1. Real-like agy with L1 msg=None + alt-screen steps + OSC/APC injection + narrow Layout (Dev) width.
+        # 1. Real-like agy with L1 msg=None + alt-screen steps + OSC/APC injection + narrow Rexue Studio width.
         agy_cli = self.make_fake_cli("agy",
             "import sys, time\n"
             "sys.stdout.write('\\x1b[?1049h\\x1b[2J')\n"
@@ -3964,7 +4047,8 @@ end
             "session_id": self.sid, "block_id": cbid, "method": "resize", "args": {"columns": 100, "rows": 30},
         }), raw=True)
         self.rex("focus", main, raw=True)
-        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        self.wait_for_plugin("com.rexue.tasks.view")
+        strip, diff, tasks = self.invoke(action="studio")["created"]["block_ids"]
         self.wait_agents(strip, lambda s: len(s["items"]) == 2)
         self.agent_call(strip, "select", {"block_id": cbid})
         self.agent_call(strip, "jump", {"block_id": cbid})
@@ -4013,6 +4097,7 @@ end
         self.assertNotIn("_Ga=T", adv_cap)
         self.rex("block", "close", "-s", self.sid, strip, raw=True)
         self.rex("block", "close", "-s", self.sid, diff, raw=True)
+        self.rex("block", "close", "-s", self.sid, tasks, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_agents_live_interact_roundtrip_focus_and_pan(self):
@@ -4070,7 +4155,8 @@ end
             "session_id": self.sid, "block_id": tbid, "method": "resize", "args": {"columns": 100, "rows": 30},
         }), raw=True)
         self.rex("focus", main, raw=True)
-        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        self.wait_for_plugin("com.rexue.tasks.view")
+        strip, diff, tasks = self.invoke(action="studio")["created"]["block_ids"]
         self.wait_agents(strip, lambda s: any(it["block_id"] == tbid for it in s["items"]))
         self.agent_call(strip, "select", {"block_id": tbid})
         self.agent_call(strip, "jump", {"block_id": tbid})
@@ -4129,6 +4215,7 @@ end
         self.wait(lambda: not self.agent_call(panel, "snapshot")["interact"])
         self.rex("block", "close", "-s", self.sid, strip, raw=True)
         self.rex("block", "close", "-s", self.sid, diff, raw=True)
+        self.rex("block", "close", "-s", self.sid, tasks, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_agents_live_vt_o1_background_and_kitty_interact(self):
@@ -4187,9 +4274,10 @@ end
         self.rex("send-key", "-s", self.sid, "-b", host, "q", raw=True)
         self.wait(lambda: not self.agents_controllers())
 
-        # 2. Layout (Dev) retains live VT + O(1) background isolation + interactive input forwarding.
+        # 2. Rexue Studio retains live VT + O(1) background isolation + interactive input forwarding.
+        self.wait_for_plugin("com.rexue.tasks.view")
         self.rex("focus", main, raw=True)
-        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        strip, diff, tasks = self.invoke(action="studio")["created"]["block_ids"]
         self.wait(lambda: len(self.agents_controllers()) == 1)
         sctrl, = self.agents_controllers()
         self.wait_agents(sctrl, lambda s: len(s["items"]) == 2)
@@ -4213,12 +4301,13 @@ end
         self.rex("send-key", "-s", self.sid, "-b", strip, "q", raw=True)
         self.wait(lambda: not self.agents_controllers())
         self.rex("block", "close", "-s", self.sid, diff, raw=True)
+        self.rex("block", "close", "-s", self.sid, tasks, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_agents_live_interact_identity_and_scope_guards(self):
         self.wait_for_diff_plugin()
         # 1. Standalone board rejects interact/write/paste outright (steps-only).
-        # 2. Layout (Dev) dev_owner forwards to normal child subprocess, and blocks forwarding on execv() into non-agent.
+        # 2. Rexue Studio dev_owner forwards to normal child subprocess, and blocks forwarding on execv() into non-agent.
         child_log = self.home / "pi_child.log"
         recv_log = self.home / "non_agent_recv.log"
         exec_flag = self.home / "do_exec"
@@ -4279,9 +4368,10 @@ end
         self.assertFalse(self.agent_call(board, "interact_paste", {"text": "nope"})["ok"])
         self.rex("block", "close", "-s", self.sid, board, raw=True)
 
-        # Layout (Dev) dev_owner forwards to normal child subprocess and blocks immediately on execv() into non-agent.
+        # Rexue Studio dev_owner forwards to normal child subprocess and blocks immediately on execv() into non-agent.
+        self.wait_for_plugin("com.rexue.tasks.view")
         self.rex("focus", main, raw=True)
-        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        strip, diff, tasks = self.invoke(action="studio")["created"]["block_ids"]
         self.wait_agents(strip, lambda s: any(it["block_id"] == pi_bid for it in s["items"]))
         self.agent_call(strip, "select", {"block_id": pi_bid})
         self.agent_call(strip, "jump", {"block_id": pi_bid})
@@ -4303,6 +4393,7 @@ end
         self.rex("window", "close", "-s", self.sid, wid_pi, raw=True)
         self.rex("block", "close", "-s", self.sid, strip, raw=True)
         self.rex("block", "close", "-s", self.sid, diff, raw=True)
+        self.rex("block", "close", "-s", self.sid, tasks, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_agents_live_mouse_gesture_action_and_wheel(self):
@@ -4341,7 +4432,8 @@ end
             "session_id": self.sid, "block_id": mbid, "method": "resize", "args": {"columns": 80, "rows": 26},
         }), raw=True)
         self.rex("focus", main, raw=True)
-        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        self.wait_for_plugin("com.rexue.tasks.view")
+        strip, diff, tasks = self.invoke(action="studio")["created"]["block_ids"]
         self.wait_agents(strip, lambda s: len(s["items"]) == 2)
         self.agent_call(strip, "select", {"block_id": mbid})
         self.agent_call(strip, "jump", {"block_id": mbid})
@@ -4391,6 +4483,7 @@ end
         self.wait(lambda: not self.agent_call(panel, "snapshot")["vt_follow"])
         self.rex("block", "close", "-s", self.sid, strip, raw=True)
         self.rex("block", "close", "-s", self.sid, diff, raw=True)
+        self.rex("block", "close", "-s", self.sid, tasks, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_agents_kitty_host_bracketed_paste_and_mouse(self):
@@ -4499,7 +4592,8 @@ end
             "session_id": self.sid, "block_id": tbid, "method": "resize", "args": {"columns": 80, "rows": 24},
         }), raw=True)
         self.rex("focus", main, raw=True)
-        strip, diff = self.invoke(action="layout_dev")["created"]["block_ids"]
+        self.wait_for_plugin("com.rexue.tasks.view")
+        strip, diff, tasks = self.invoke(action="studio")["created"]["block_ids"]
         self.wait_agents(strip, lambda s: any(it["block_id"] == tbid for it in s["items"]))
         self.agent_call(strip, "select", {"block_id": tbid})
         self.agent_call(strip, "jump", {"block_id": tbid})
@@ -4542,6 +4636,7 @@ end
         self.assertEqual(got[:2], ["\x1b[<0;12;1M", "\x1b[<0;12;1m"], got)
         self.rex("block", "close", "-s", self.sid, strip, raw=True)
         self.rex("block", "close", "-s", self.sid, diff, raw=True)
+        self.rex("block", "close", "-s", self.sid, tasks, raw=True)
         self.assertEqual(self.server_warn_errors(), [])
 
 
