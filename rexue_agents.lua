@@ -2400,7 +2400,18 @@ local function counts_runs(c, compact, space_only)
   return runs
 end
 
--- A short Dev strip has just one summary line. Keep the session on the
+local function header_title(inst)
+  if inst.scope == "tab" then
+    return inst.window_label ~= "" and ("Tab · " .. inst.window_label) or "Tab",
+      "No running agents in this tab"
+  elseif inst.scope == "session" then
+    return inst.session_label ~= "" and ("Session · " .. inst.session_label) or "Session",
+      "No running agents in this session"
+  end
+  return "All sessions", "No running agents across sessions"
+end
+
+-- Single-line summary header for narrow Dev strips. Keep the session on the
 -- left and use compact counts if the full labels would crowd it out.
 local function dev_summary_line(inst, ui, title)
   local w = ui.width
@@ -2428,7 +2439,7 @@ local function dev_summary_line(inst, ui, title)
   print_runs(ui, w - size + 1, 1, size, runs)
 end
 
-local function render_header(inst, ui, above)
+local function render_header(inst, ui)
   local w, h = ui.width, ui.height
   local empty = #inst.items == 0
   local rows = (w >= 60 and h >= 34 or empty and w >= 30 and h >= QUEEN_ROWS) and QUEEN_ROWS or 0
@@ -2443,25 +2454,8 @@ local function render_header(inst, ui, above)
     local top = inst.dev_main and 1 + math.floor((h - rows) / 2) or 1
     draw_queen(inst, ui, 1, top, rows)
   end
-  local title
-  local empty_msg
-  if inst.scope == "tab" then
-    title = inst.window_label ~= "" and ("Tab · " .. inst.window_label) or "Tab"
-    empty_msg = "No running agents in this tab"
-  elseif inst.scope == "session" then
-    title = inst.session_label ~= "" and ("Session · " .. inst.session_label) or "Session"
-    empty_msg = "No running agents in this session"
-  else
-    title = "All sessions"
-    empty_msg = "No running agents across sessions"
-  end
+  local title, empty_msg = header_title(inst)
   local available = w - x + 1
-  if above then
-    if h == 1 then return dev_summary_line(inst, ui, title) end
-    if inst.session_label ~= "" and rex.text.width(title) + (h == 2 and 2 or 0) > available then
-      title = inst.session_label
-    end
-  end
   local suffix = (not empty and not inst.notice and (available >= 25 or inst.dev_main and available >= 14))
     and "  [live]" or ""
   local room = available - 6 - rex.text.width(suffix)
@@ -2529,7 +2523,7 @@ local function draw_dev_strip(inst, ui, sel)
   local left, top, w, h = grid.left, grid.top, grid.width, grid.height
   if top > 0 then
     local header = ui:cut_top(top)
-    render_header(inst, header, true)
+    dev_summary_line(inst, header, (header_title(inst)))
   elseif left > 0 then
     local header = ui:cut_left(left - 2)
     render_header(inst, header)
@@ -2551,7 +2545,8 @@ local function draw_dev_strip(inst, ui, sel)
   local first, last = start * cols + 1, math.min(n, (start + visible) * cols)
   local has_footer = h % rows > 0
   local used_rows = math.ceil((last - first + 1) / cols) * rows
-  local y0 = top + 1 + math.max(0, math.floor((h - (has_footer and 1 or 0) - used_rows) / 2))
+  local y0 = top > 0 and (top + 1)
+    or (1 + math.max(0, math.floor((h - (has_footer and 1 or 0) - used_rows) / 2)))
   for i = first, last do
     local it = inst.items[i]
     local name = it.agent

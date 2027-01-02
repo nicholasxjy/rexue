@@ -127,15 +127,15 @@ local function cards(w, h, count)
   return below, 5, "below"
 end
 
--- Navigation and drawing share the roster bounds. On narrow strips keep the
--- summary above the cards, leaving three rows for bees whenever possible.
+-- Navigation and drawing share the roster bounds. On narrow strips pin a
+-- single summary line above the cards so the list flows top-to-bottom.
 function M.grid(inst)
   local w, h = inst.width, inst.height
   local left, top = 0, 0
   if w >= 80 then
     left = math.max(28, math.min(52, math.floor(w / 3)))
   elseif h >= 2 then
-    top = math.max(1, math.min(3, h - 3))
+    top = 1
   end
   w, h = w - left, h - top
   local columns, rows, mode = cards(w, h, #inst.items)

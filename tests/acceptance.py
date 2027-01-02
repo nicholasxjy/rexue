@@ -711,25 +711,35 @@ class Rexue(RexueBase):
         self.assertEqual(state["stats"]["vt_format_calls"], 0)
         self.agent_call(strip, "select", {"block_id": bids[0]})
         rows = screen(64, 10).splitlines()
-        self.assertIn("Agents  Session · fixture  [live]", rows[0])
-        self.assertIn("14 unknown", rows[1])
-        self.assertTrue(all(re.search("[▀▄█]", row[:6]) for row in rows[:3]))
-        self.assertIn("pi·4", rows[3])
-        self.assertIn("unknown", rows[4])
-        self.assertIn("pi·5", rows[6])
-        self.assertIn("pi·8", rows[6])
-        self.assertIn("unknown", rows[7])
-        self.assertIn("1/14", rows[9])
-        below = screen(64, 8).splitlines()
-        self.assertIn("unknown", below[6])
-        self.assertIn("pi·1", below[7])
-        self.assertIn("pi·6", below[7])
-        self.assertNotIn("pi·7", below[7])
-        self.assertTrue(below[4].startswith("›"))
+        self.assertIn("♛ Session · fixture", rows[0])
+        self.assertIn("14 unknown", rows[0])
+        self.assertIn("pi·4", rows[1])
+        self.assertIn("unknown", rows[2])
+        self.assertIn("pi·5", rows[4])
+        self.assertIn("pi·8", rows[4])
+        self.assertIn("unknown", rows[5])
+        self.assertIn("pi·9", rows[7])
+        self.assertIn("pi·12", rows[7])
+        self.assertIn("unknown", rows[8])
+        self.assertTrue(rows[9].endswith("↓"))
+        eight = screen(64, 8).splitlines()
+        self.assertIn("♛ Session · fixture", eight[0])
+        self.assertIn("14 unknown", eight[0])
+        self.assertIn("pi·4", eight[1])
+        self.assertIn("pi·8", eight[4])
+        self.assertIn("1/14", eight[7])
+        below = screen(64, 6).splitlines()
+        self.assertIn("♛ Session · fixture", below[0])
+        self.assertIn("14 unknown", below[0])
+        self.assertTrue(below[2].startswith("›"))
+        self.assertIn("unknown", below[4])
+        self.assertIn("pi·1", below[5])
+        self.assertIn("pi·6", below[5])
+        self.assertNotIn("pi·7", below[5])
 
         # The summary isn't a hit target. Click the last label at the same column.
-        x = below[7].index("pi·6")
-        for y, target in ((0, bids[0]), (7, bids[5])):
+        x = below[5].index("pi·6")
+        for y, target in ((0, bids[0]), (5, bids[5])):
             event = {"type": "mouse", "payload": {"action": "press", "button": "left", "x": x, "y": y}}
             self.rex("api", "call", "block.event", json.dumps({
                 "session_id": self.sid, "block_id": strip, "event": event,
@@ -745,10 +755,11 @@ class Rexue(RexueBase):
 
         press("down", 12)
         press("up", 6)
-        two_line = screen(64, 5).splitlines()
-        self.assertIn("Session · fixture", two_line[0])
-        self.assertIn("14 unknown", two_line[1])
-        self.assertIn("pi·6", two_line[2])
+        five = screen(64, 5).splitlines()
+        self.assertIn("♛ Session · fixture", five[0])
+        self.assertIn("14 unknown", five[0])
+        self.assertIn("pi·6", five[1])
+        self.assertIn("6/14", five[4])
         press("up", 2)
         short = screen(64, 4).splitlines()
         self.assertIn("♛ Session · fixture", short[0])
@@ -821,6 +832,14 @@ class Rexue(RexueBase):
         self.assertIn("working", narrow[2])
         # Leave a cell for the overflow arrow even when the last card has no gutter.
         self.assertTrue(screen(64, 4).splitlines()[3].endswith("permis…↓"))
+        # Tall narrow strips keep the one-line summary directly above the list.
+        tall_narrow = screen(64, 12).splitlines()
+        self.assertIn("♛ Session · fixture", tall_narrow[0])
+        self.assertIn("2 need action · 1 working · 1 done · 1 idle", tall_narrow[0])
+        self.assertTrue(tall_narrow[1].strip())
+        self.assertIn("working", tall_narrow[4])
+        self.assertIn("pi", tall_narrow[5])
+        self.assertIn("1/5", tall_narrow[11])
 
         # below mode: 161 x 5 -> left=52, w=109, cols=10, rows=5, width=10
         below = screen(161, 5).splitlines()
@@ -883,7 +902,9 @@ class Rexue(RexueBase):
         if kitty:
             self.assertEqual(compact, [("pi", 2, 2, 6, 3), ("codex", 18, 2, 6, 3)])
             self.assertEqual(resize_strip(64, 6),
-                             [("queen", 1, 1, 6, 3), ("pi", 2, 4, 6, 3), ("codex", 18, 4, 6, 3)])
+                             [("pi", 3, 2, 6, 3), ("codex", 13, 2, 6, 3)])
+            self.assertEqual(resize_strip(64, 12),
+                             [("pi", 3, 2, 6, 3), ("codex", 13, 2, 6, 3)])
             self.assertEqual(resize_strip(161, 5),
                              [("queen", 1, 1, 10, 5), ("pi", 55, 1, 6, 3), ("codex", 65, 1, 6, 3)])
             self.assertIn("Agents  Session · fixture  [live]",
