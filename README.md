@@ -143,7 +143,7 @@ Diff checks Git status and the active worktree file about every half second. It 
 
 - **Detection**: Matches `pi`, `agy` (`antigravity` / `antigravity-cli`), `codex`, `claude` (`claude-code`), `opencode`, and `grok` (`grok-<ver>-*`, `grok-build-cli`) via live process tree, using OSC 7501 (`program_status`) with conservative active-viewport terminal-text fallback.
 - **Message (Steps)** is the read-only timeline for standalone boards. It samples only the selected pane every half second and keeps the agent's replies as the main content, collapsing thinking phases and tool calls into a compact 1-line summary (`◌` thinking count + `⚙` tool pass/fail/running counts) while keeping permission prompts, errors (including failed tools), and stalled tasks visible. Press `e` to expand or collapse individual tool calls and details, and `[` / `]` or `PgUp` / `PgDn` to scroll long replies. For local Claude sessions, it also reads JSONL when it can verify the PID, working directory, and session. On compact panes, **Activity** gives up rows first to keep **Message** readable. (Interactive live VT forwarding lives exclusively in **Layout (Dev)**.)
-- **Theme**: All Agents panels (standalone boards, **Studio**, **Message**, help overlay, footer, and **Layout (Dev)** strip/bar) default to the curated adaptive dark/light **Studio RGB** palette (`auto`, harmonized with **Diff** and **Notes** and upgrading the bee/queen sprites for both dark and light surfaces). Press `c` to cycle `auto` → `dark` → `light` → `terminal` (strict 0-RGB ANSI fallback).
+- **Theme**: All Agents panels (standalone boards, **Studio**, **Message**, help overlay, footer, and **Layout (Dev)** strip/bar) default to the calm adaptive dark/light **Studio RGB** palette (`auto`, sitting cleanly on the terminal background, reserving solid fills for urgent `blocked`/`error`/`stalled` badges, and keeping the original bee/queen sprites and optional Kitty PNG icons spotless). Press `c` to cycle `auto` → `dark` → `light` → `terminal` (strict 0-RGB ANSI fallback).
 - **Urgency & lifecycle**: Sorted `blocked > error > working > done > idle > unknown`. Unread `done` and exited `error` rows remain until jumped (`Enter`) or dismissed (`x`); switches to a compact list below 28 columns.
 
 | Key / Input | Action |
@@ -160,18 +160,28 @@ Diff checks Git status and the active worktree file about every half second. It 
 
 ### Studio
 
-With `agents = true` and `tasks = true` (or `studio = true`), run **Rexue → Studio** or `rex do rexue_studio` from any local tiled terminal (inside or outside a Git repository). **Studio** transforms the invoking tab in place while preserving your running terminal's live PID and working directory: if the invoking terminal is already running a detected coding agent (`pi`, `agy`, `codex`, `claude`, `opencode`, `grok`), it stays in the **Agent CLI** slot and spawns **Editor**; otherwise it stays in the **Editor** slot and spawns **Agent CLI** (using optional `editor`/`agent` argv arrays from `rexue.toml`, or clean shells when unset).
+With `agents = true` and `tasks = true` (or `studio = true`), run **Rexue → Studio** or `rex do rexue_studio` from any local tiled terminal (inside or outside a Git repository). **Studio** transforms the invoking tab in place while preserving your running terminal's live PID and working directory: if the invoking terminal is already running a detected coding agent (`pi`, `agy`, `codex`, `claude`, `opencode`, `grok`), it stays in the **Agent CLI** slot and spawns **Editor**; otherwise it stays in the **Editor** slot and spawns **Agent CLI** (using optional `editor`/`agent` argv arrays from `rexue.toml`, or clean shells when unset). When `diff = true` inside a Git repository, **wide** and **laptop** viewports also include a full-height live **Diff** panel on the right; when `rexue_agents_kitty.lua` and `rexue_bees.json` are installed, **Studio** automatically uses the original Kitty PNG bee icons.
 
 ```text
-Wide (>= 144 cols):                      Split (104–143 cols, >= 30 rows):       Compact (< 104 cols or < 30 rows):
-┌──────────────┬───────────┬──────────┐  ┌──────────────┬────────────────────┐   ┌─────────────────────────────────┐
-│ Session+Git  │           │          │  │ Session+Git  │   Editor (53%)     │   │ Session+Git · Agents strip (21%)│
-│ Agents (58%) │  Editor   │Agent CLI │  │ Agents (58%) ├────────────────────┤   ├─────────────────────────────────┤
-├──────────────┤  (55/53%) │ (45/47%) │  ├──────────────┤   Agent CLI (47%)  │   │ Primary workspace (79%)         │
-│ Tasks (42%)  │           │          │  │ Tasks (42%)  │                    │   │ (+ floating Tasks via `t`)      │
-└──────────────┴───────────┴──────────┘  └──────────────┴────────────────────┘   └─────────────────────────────────┘
-   22% / 20%                                   27%
+Wide (>= 188 cols, Git + diff):            Laptop (132–187 cols, >= 28 rows, Git + diff):
+┌───────────┬──────────┬──────────┬──────┐ ┌───────────┬──────────────────┬─────────┐
+│Session+Git│          │          │      │ │Session+Git│   Editor (54%)   │         │
+│Agents(58%)│  Editor  │Agent CLI │ Diff │ │Agents(58%)├──────────────────┤  Diff   │
+├───────────┤  (54%)   │  (46%)   │(22%) │ ├───────────┤  Agent CLI (46%) │  (24%)  │
+│Tasks (42%)│          │          │      │ │Tasks (42%)│                  │         │
+└───────────┴──────────┴──────────┴──────┘ └───────────┴──────────────────┴─────────┘
+     23%          center (55%)               26% of left+ctr   74% of left+ctr
+
+Split (104–131 cols, >= 30 rows):          Compact (< 104 cols or < 30 rows):
+┌──────────────┬────────────────────┐      ┌─────────────────────────────────┐
+│ Session+Git  │   Editor (53%)     │      │ Session+Git · Agents strip (21%)│
+│ Agents (58%) ├────────────────────┤      ├─────────────────────────────────┤
+├──────────────┤   Agent CLI (47%)  │      │ Primary workspace (79%)         │
+│ Tasks (42%)  │ (+float Diff `d`)  │      │ (+ float Tasks `t` / Diff `d`)  │
+└──────────────┴────────────────────┘      └─────────────────────────────────┘
+      27%
 ```
+*(Outside Git or when `diff = false`, Studio uses a 4-pane layout on `>= 144` cols (`wide`) and `104–143` cols (`split`).)*
 
 - **Pinned Session Info header**: Displays session label, scope badge (`session`/`all`), Git branch/worktree & compact dirty diff stat (`+N -M ?U` when inside a Git checkout), live urgency counts (`! blocked`, `✕ error`, `● working`, `✓ done`), stalled-agent alert pill, and per-agent elapsed turn timers.
 - **Non-destructive agent switching**: Pressing `Enter` on Studio's own tiled **Agent CLI** focuses it directly; pressing `Enter` on a background-tab agent opens a floating Live-VT peek strictly bounded to the Agent CLI slot (`0 SIGWINCH`, source tab untouched; `Ctrl+]` returns to the rail, `Esc` dismisses and returns to **Editor**). Press `g` to jump natively to the agent's real tab or session.
@@ -185,7 +195,7 @@ Wide (>= 144 cols):                      Split (104–143 cols, >= 30 rows):    
 | `Ctrl+]` (in peek) / `Esc` | Return focus to Studio rail / dismiss peek and focus Editor |
 | `g` | Native jump to selected agent's real tab or session |
 | `s` | Toggle Agents roster scope (`session` ↔ `all`) |
-| `d` / `n` / `t` | Toggle floating **Diff** (`85%×85%`) · floating **Notes** (`70%×70%`) · focus or toggle **Tasks** drawer (`80%×76%`) |
+| `d` / `n` / `t` | Focus & refresh tiled **Diff** (or toggle float `85%×85%`) · floating **Notes** (`70%×70%`) · focus or toggle **Tasks** drawer (`80%×76%`) |
 | `+` | Open inline Quick Launcher modal (`pi`, `codex`, `agy`, `opencode`, `claude`, `grok`, `nvim`, or configured defaults) |
 | `c` / `?` / `q` | Cycle theme (syncs Studio **Tasks**) · help · close pane |
 

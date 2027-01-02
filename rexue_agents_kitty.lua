@@ -99,6 +99,7 @@ local function open_controller(sid_for_ctrl, wid_for_ctrl)
     block_opts.studio_editor = studio_opts.studio_editor
     block_opts.studio_agent = studio_opts.studio_agent
     block_opts.studio_tasks = studio_opts.studio_tasks
+    block_opts.studio_diff = studio_opts.studio_diff
     block_opts.studio_mode = studio_opts.studio_mode
     block_opts.studio_repo = studio_opts.studio_repo
     block_opts.studio_cwd = studio_opts.studio_cwd

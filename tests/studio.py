@@ -300,45 +300,54 @@ class RexueStudioBase(unittest.TestCase):
 
 class RexueStudioTests(RexueStudioBase):
     def test_layout_proportions_and_responsive_modes(self):
-        # 1. Wide ultrawide (220x55): H(0.22) -> Left V(0.58), Right H(0.55)
+        # 1. Wide ultrawide (220x55) inside Git: 5 tiled panes — outer H(0.78) Diff, Left H(0.23) Rail V(0.58), Center H(0.54)
         wid_220, bid_220 = self.open_tab("tier-220", focus=True)
         self.ready(bid_220, self.main)
         self.resize_block(bid_220, 220, 55)
         st = self.invoke_studio(bid=bid_220, autobalance=True)["created"]
         self.assertEqual(st["mode"], "wide")
         self.assertEqual(st["editor"], bid_220)
-        self.assertEqual(len(self.tiled_blocks(wid_220)), 4)
+        self.assertIsNotNone(st.get("diff"))
+        self.assertEqual(len(self.tiled_blocks(wid_220)), 5)
         layout = self.find_window(wid_220)["layers"][0]["layout"]
+        sp_diff = find_split_between(layout, st["editor"], st["diff"])
         sp_rail = find_split_between(layout, st["agents"], st["editor"])
         sp_left = find_split_between(layout, st["agents"], st["tasks"])
         sp_work = find_split_between(layout, st["editor"], st["agent"])
+        self.assertEqual(sp_diff["direction"], "horizontal")
+        self.assertAlmostEqual(sp_diff["ratio"], 0.78, places=3)
         self.assertEqual(sp_rail["direction"], "horizontal")
-        self.assertAlmostEqual(sp_rail["ratio"], 0.22, places=3)
+        self.assertAlmostEqual(sp_rail["ratio"], 0.23, places=3)
         self.assertEqual(sp_left["direction"], "vertical")
         self.assertAlmostEqual(sp_left["ratio"], 0.58, places=3)
         self.assertEqual(sp_work["direction"], "horizontal")
-        self.assertAlmostEqual(sp_work["ratio"], 0.55, places=3)
+        self.assertAlmostEqual(sp_work["ratio"], 0.54, places=3)
 
-        # 2. Wide laptop (160x45): H(0.20) -> Left V(0.58), Right H(0.53)
+        # 2. Laptop (160x45) inside Git: 5 tiled panes — outer H(0.76) Diff, Left H(0.26) Rail V(0.58), Center V(0.54)
         wid_160, bid_160 = self.open_tab("tier-160", focus=True)
         self.ready(bid_160, self.main)
         self.resize_block(bid_160, 160, 45)
         st160 = self.invoke_studio(bid=bid_160)["created"]
-        self.assertEqual(st160["mode"], "wide")
-        self.assertEqual(len(self.tiled_blocks(wid_160)), 4)
+        self.assertEqual(st160["mode"], "laptop")
+        self.assertIsNotNone(st160.get("diff"))
+        self.assertEqual(len(self.tiled_blocks(wid_160)), 5)
         l160 = self.find_window(wid_160)["layers"][0]["layout"]
-        self.assertAlmostEqual(find_split_between(l160, st160["agents"], st160["editor"])["ratio"], 0.20, places=3)
+        sp_d160 = find_split_between(l160, st160["editor"], st160["diff"])
+        self.assertEqual(sp_d160["direction"], "horizontal")
+        self.assertAlmostEqual(sp_d160["ratio"], 0.76, places=3)
+        self.assertAlmostEqual(find_split_between(l160, st160["agents"], st160["editor"])["ratio"], 0.26, places=3)
         self.assertAlmostEqual(find_split_between(l160, st160["agents"], st160["tasks"])["ratio"], 0.58, places=3)
         sp_w160 = find_split_between(l160, st160["editor"], st160["agent"])
-        self.assertEqual(sp_w160["direction"], "horizontal")
-        self.assertAlmostEqual(sp_w160["ratio"], 0.53, places=3)
+        self.assertEqual(sp_w160["direction"], "vertical")
+        self.assertAlmostEqual(sp_w160["ratio"], 0.54, places=3)
 
-        # 3. Split (120x36): H(0.27) -> Left V(0.58), Right V(0.53) stacked Editor/Agent
+        # 3. Split (120x36): 4 tiled panes — H(0.27) -> Left V(0.58), Right V(0.53) stacked Editor/Agent; Diff floats on 'd'
         wid_120, bid_120 = self.open_tab("tier-120", focus=True)
         self.ready(bid_120, self.main)
         self.resize_block(bid_120, 120, 36)
         st120 = self.invoke_studio(bid=bid_120)["created"]
         self.assertEqual(st120["mode"], "split")
+        self.assertIsNone(st120.get("diff"))
         self.assertEqual(len(self.tiled_blocks(wid_120)), 4)
         l120 = self.find_window(wid_120)["layers"][0]["layout"]
         self.assertAlmostEqual(find_split_between(l120, st120["agents"], st120["editor"])["ratio"], 0.27, places=3)
@@ -346,9 +355,17 @@ class RexueStudioTests(RexueStudioBase):
         sp_w120 = find_split_between(l120, st120["editor"], st120["agent"])
         self.assertEqual(sp_w120["direction"], "vertical")
         self.assertAlmostEqual(sp_w120["ratio"], 0.53, places=3)
+        # In split mode, 'd' opens floating Diff (85%x85%) and toggles closed.
+        self.keys(st120["agents"], "d")
+        self.wait(lambda: any(
+            b["flavor"] == "com.rexue.diff.view"
+            for layer in self.floating_layers(wid_120) for b in layer["blocks"]
+        ))
+        self.keys(st120["agents"], "d")
+        self.wait(lambda: not self.floating_layers(wid_120))
 
-        # 4. Compact (80x24): V(0.21) top Agents strip over primary workspace, no tiled Tasks;
-        #    't' opens floating Tasks (80%x76%); upgrading to 160x45 migrates cleanly to 4-pane wide.
+        # 4. Compact (80x24): V(0.21) top Agents strip over primary workspace, no tiled Tasks or Diff;
+        #    't' opens floating Tasks (80%x76%); 'd' opens floating Diff; upgrading to 160x45 migrates cleanly to 5-pane laptop.
         wid_80, bid_80 = self.open_tab("tier-80", focus=True)
         self.ready(bid_80, self.main)
         self.resize_block(bid_80, 80, 24)
@@ -357,6 +374,7 @@ class RexueStudioTests(RexueStudioBase):
         self.assertEqual(len(self.tiled_blocks(wid_80)), 2)
         self.assertIsNone(st80.get("tasks"))
         self.assertIsNone(st80.get("agent"))
+        self.assertIsNone(st80.get("diff"))
         l80 = self.find_window(wid_80)["layers"][0]["layout"]
         sp_top = find_split_between(l80, st80["agents"], bid_80)
         self.assertEqual(sp_top["direction"], "vertical")
@@ -382,15 +400,16 @@ class RexueStudioTests(RexueStudioBase):
         self.keys(st80["agents"], "t")
         self.wait(lambda: not self.floating_layers(wid_80))
 
-        # Upgrade viewport from compact (80x24) -> wide (160x45): reuses Agents + primary pane cleanly.
+        # Upgrade viewport from compact (80x24) -> laptop (160x45): reuses Agents + primary pane cleanly and adds Diff.
         self.resize_block(bid_80, 160, 36)  # rect height ~0.79 => 36/0.79 ~ 46 rows
         st_up = self.invoke_studio(bid=bid_80)["created"]
-        self.assertEqual(st_up["mode"], "wide")
+        self.assertEqual(st_up["mode"], "laptop")
         self.assertEqual(st_up["agents"], st80["agents"])
         self.assertEqual(st_up["editor"], bid_80)
         self.assertIsNotNone(st_up.get("tasks"))
         self.assertIsNotNone(st_up.get("agent"))
-        self.assertEqual(len(self.tiled_blocks(wid_80)), 4)
+        self.assertIsNotNone(st_up.get("diff"))
+        self.assertEqual(len(self.tiled_blocks(wid_80)), 5)
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_pid_reuse_separate_argv_and_config_validation(self):
@@ -479,24 +498,26 @@ class RexueStudioTests(RexueStudioBase):
         self.resize_block(bid, 160, 45)
         st = self.invoke_studio(bid=bid)["created"]
         self.assertFalse(st["reused"])
-        self.assertEqual(len(self.tiled_blocks(wid)), 4)
+        self.assertIsNotNone(st.get("diff"))
+        self.assertEqual(len(self.tiled_blocks(wid)), 5)
 
         # Drag split borders away from Studio ratios, then re-invoke from every pane -> idempotent + recalibrated.
-        # In headless mode keep editor sized proportionally to its 160x45 tiled slot (rect_w ~ 0.424 -> 68 cols).
-        self.resize_block(st["editor"], 68, 45)
+        # Keep editor sized proportionally to its 160x45 laptop tiled slot (rect ~0.562x0.54 => ~90x24).
+        self.resize_block(st["editor"], 90, 24)
         self.rex("api", "call", "session.resize_pane", json.dumps({
             "session_id": self.sid, "direction": "horizontal",
             "before_block_id": st["agents"], "after_block_id": st["editor"], "ratio": 0.45,
         }))
-        for pane in (st["editor"], st["agent"], st["agents"], st["tasks"]):
+        for pane in (st["editor"], st["agent"], st["agents"], st["tasks"], st["diff"]):
             again = self.invoke_studio(bid=pane)["created"]
             self.assertTrue(again["reused"])
             self.assertEqual(again["block_ids"], st["block_ids"])
-            self.assertEqual(len(self.tiled_blocks(wid)), 4)
+            self.assertEqual(len(self.tiled_blocks(wid)), 5)
         layout = self.find_window(wid)["layers"][0]["layout"]
-        self.assertAlmostEqual(find_split_between(layout, st["agents"], st["editor"])["ratio"], 0.20, places=3)
+        self.assertAlmostEqual(find_split_between(layout, st["agents"], st["editor"])["ratio"], 0.26, places=3)
+        self.assertAlmostEqual(find_split_between(layout, st["editor"], st["diff"])["ratio"], 0.76, places=3)
 
-        # Mutate window & pane labels, reload config, re-run -> recovers all 4 panes with zero label reliance.
+        # Mutate window & pane labels, reload config, re-run -> recovers all 5 panes with zero label reliance.
         self.rex("window", "rename", wid, "mutated-window-label", raw=True)
         for i, pbid in enumerate(st["block_ids"]):
             self.rex("block", "rename", "-s", self.sid, pbid, f"decoy-{i}", raw=True)
@@ -504,30 +525,32 @@ class RexueStudioTests(RexueStudioBase):
         after_reload = self.invoke_studio(bid=st["editor"])["created"]
         self.assertTrue(after_reload["reused"])
         self.assertEqual(after_reload["block_ids"], st["block_ids"])
-        self.assertEqual(len(self.tiled_blocks(wid)), 4)
+        self.assertEqual(len(self.tiled_blocks(wid)), 5)
 
-        # Partial close #1: close Tasks, re-run -> recreates only Tasks, preserves Agents/Editor/Agent.
+        # Partial close #1: close Tasks, re-run -> recreates only Tasks, preserves Agents/Diff/Editor/Agent.
         self.rex("api", "call", "block.close", json.dumps({"session_id": self.sid, "block_id": st["tasks"]}))
-        self.wait(lambda: len(self.tiled_blocks(wid)) == 3)
+        self.wait(lambda: len(self.tiled_blocks(wid)) == 4)
         rec_tasks = self.invoke_studio(bid=st["editor"])["created"]
         self.assertFalse(rec_tasks["reused"])
         self.assertEqual(rec_tasks["agents"], st["agents"])
+        self.assertEqual(rec_tasks["diff"], st["diff"])
         self.assertEqual(rec_tasks["editor"], st["editor"])
         self.assertEqual(rec_tasks["agent"], st["agent"])
         self.assertNotEqual(rec_tasks["tasks"], st["tasks"])
-        self.assertEqual(len(self.tiled_blocks(wid)), 4)
+        self.assertEqual(len(self.tiled_blocks(wid)), 5)
 
-        # Partial close #2: close Agents AND reload config -> recovers via Studio Tasks fallback without duplicates.
+        # Partial close #2: close Agents AND reload config -> recovers via Studio Tasks+Diff fallback without duplicates.
         self.rex("api", "call", "block.close", json.dumps({"session_id": self.sid, "block_id": rec_tasks["agents"]}))
-        self.wait(lambda: len(self.tiled_blocks(wid)) == 3)
+        self.wait(lambda: len(self.tiled_blocks(wid)) == 4)
         self.rex("config", "reload")
         rec_agents = self.invoke_studio(bid=rec_tasks["editor"])["created"]
         self.assertFalse(rec_agents["reused"])
         self.assertEqual(rec_agents["tasks"], rec_tasks["tasks"])
+        self.assertEqual(rec_agents["diff"], rec_tasks["diff"])
         self.assertEqual(rec_agents["editor"], rec_tasks["editor"])
         self.assertEqual(rec_agents["agent"], rec_tasks["agent"])
         self.assertNotEqual(rec_agents["agents"], rec_tasks["agents"])
-        self.assertEqual(len(self.tiled_blocks(wid)), 4)
+        self.assertEqual(len(self.tiled_blocks(wid)), 5)
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_studio_agents_cockpit_live_behaviors_and_drawers(self):
@@ -563,7 +586,9 @@ class RexueStudioTests(RexueStudioBase):
         st = self.invoke_studio(bid=editor_bid)["created"]
         agents_bid = st["agents"]
         tasks_bid = st["tasks"]
+        diff_bid = st["diff"]
         studio_agent_bid = st["agent"]
+        self.assertIsNotNone(diff_bid)
 
         # Confirm rexue_agents.lua loaded rexue_studio_theme.lua cleanly (no fallback) and async Git status resolves.
         self.call(agents_bid, "resize", {"columns": 36, "rows": 28})
@@ -714,7 +739,14 @@ class RexueStudioTests(RexueStudioBase):
         self.keys(agents_bid, "g")
         self.wait(lambda: self.focus() == (bg_claude_wid, bg_claude_bid))
 
-        # Return to Studio window and test floating drawers: d (Diff), n (Notes), t (focus tiled Tasks).
+        # Return to Studio window and test drawers: d (focus tiled Diff, then float after close), n (Notes), t (Tasks).
+        self.rex("api", "call", "session.focus_block", json.dumps({"session_id": self.sid, "block_id": agents_bid}))
+        self.keys(agents_bid, "d")
+        self.wait(lambda: self.focus() == (wid, diff_bid))
+        self.assertEqual(self.floating_layers(wid), [])
+        # Close tiled Diff -> 'd' falls back to 85%x85% floating Diff overlay and toggles closed.
+        self.rex("api", "call", "block.close", json.dumps({"session_id": self.sid, "block_id": diff_bid}))
+        self.wait(lambda: all(b["block_id"] != diff_bid for b in self.tiled_blocks(wid)))
         self.rex("api", "call", "session.focus_block", json.dumps({"session_id": self.sid, "block_id": agents_bid}))
         self.keys(agents_bid, "d")
         self.wait(lambda: any(
@@ -860,14 +892,57 @@ class RexueStudioTests(RexueStudioBase):
                     if count == 0 and ah >= 10:
                         self.assertRegex(aplain, r"[▀▄█]", f"missing queen sprite {vp_name} {mode}")
 
-                    # Strict 0-RGB in terminal mode; RGB present in dark/light modes.
+                    # Strict 0-RGB in terminal mode; calm adaptive RGB present in dark/light modes (tasks always, agents when populated/urgent).
                     if mode == "terminal":
                         self.assertIsNone(RGB_RE.search(avt), f"RGB leaked in agents terminal {vp_name} n={count}")
                         self.assertIsNone(RGB_RE.search(tvt), f"RGB leaked in tasks terminal {vp_name} n={count}")
                     else:
-                        self.assertIsNotNone(RGB_RE.search(avt), f"missing RGB in agents {mode} {vp_name} n={count}")
                         self.assertIsNotNone(RGB_RE.search(tvt), f"missing RGB in tasks {mode} {vp_name} n={count}")
+                        if count > 0:
+                            self.assertIsNotNone(RGB_RE.search(avt), f"missing RGB in agents {mode} {vp_name} n={count}")
 
+        self.assertEqual(self.server_warn_errors(), [])
+
+    def test_studio_kitty_image_offsets_and_diff_forward(self):
+        # Verify Studio Agents controller offsets Kitty PNG bee/queen rows below the pinned header
+        # so PNG icons never cover the Session/Git/Urgency header in sidebar or compact strip modes.
+        cli = self.make_fake_cli(
+            "pi",
+            f"import time\nprint('{osc7501('working', app='pi', msg='Kitty offset test')}', flush=True)\ntime.sleep(60)\n",
+            "kitty_offset_pi",
+        )
+        _, pi_bid = self.open_tab("kitty-pi", command=[cli], focus=False)
+        opened = self.rex("api", "call", "session.new_block", json.dumps({
+            "session_id": self.sid,
+            "label": "Studio · Agents",
+            "flavor": "rexue.agents.view",
+            "options": {
+                "session_id": self.sid,
+                "scope": "session",
+                "studio": True,
+                "studio_diff": "diff-stub-id",
+                "image_target": self.bid,
+            },
+        }))
+        ctrl = opened["block_id"]
+        self.wait(lambda: any(it["block_id"] == pi_bid for it in self.call(ctrl, "snapshot")["items"]))
+        self.assertEqual(self.call(ctrl, "snapshot")["studio_diff"], "diff-stub-id")
+
+        # Sidebar (36x24, hdr_rows=4): first bee image starts at full-pane row 5 (hdr_rows + 1).
+        self.call(ctrl, "resize", {"columns": 36, "rows": 24})
+        self.call(ctrl, "format", {"format": "vt"})
+        sb_imgs = self.call(ctrl, "image_frame")["images"]
+        self.assertTrue(sb_imgs, "expected sidebar Kitty bee image slots")
+        self.assertEqual(sb_imgs[0]["agent"], "pi")
+        self.assertEqual(sb_imgs[0]["y"], 5)
+
+        # Compact strip (80x5, hdr_rows=1): first bee image starts at full-pane row 2.
+        self.call(ctrl, "resize", {"columns": 80, "rows": 5})
+        self.call(ctrl, "format", {"format": "vt"})
+        st_imgs = self.call(ctrl, "image_frame")["images"]
+        self.assertTrue(st_imgs, "expected compact strip Kitty bee image slots")
+        self.assertEqual(st_imgs[0]["agent"], "pi")
+        self.assertEqual(st_imgs[0]["y"], 2)
         self.assertEqual(self.server_warn_errors(), [])
 
     def test_studio_tasks_priorities_tags_compat_sync_and_conflict(self):

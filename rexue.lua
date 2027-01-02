@@ -1069,10 +1069,30 @@ local function studio_terminal_layout(path, argv, label)
   }
 end
 
-local function studio_agents_layout(opts)
+local function studio_agents_layout(sid, opts)
+  local label = "Studio · Agents"
+  local script = script_dir .. "/rexue_agents_kitty.lua"
+  if fs.exists(script) and fs.exists(script_dir .. "/rexue_bees.json") then
+    local server = rex.call("server.status")
+    for _, listener in ipairs(server and server.listeners or {}) do
+      if listener.primary and listener.transport == "unix" then
+        return rex.layout.block{
+          flavor = terminal .. ".shell", label = label,
+          options = {
+            shell = "none",
+            login = false,
+            command = {
+              "rex", "-S", listener.endpoint, "--autostart=false", "do", script,
+              "-s", sid, "--args", rex.json.encode(opts),
+            },
+          },
+        }
+      end
+    end
+  end
   return rex.layout.block{
     flavor = agents_flavor,
-    label = "Studio · Agents",
+    label = label,
     options = opts,
   }
 end
@@ -1085,10 +1105,49 @@ local function studio_tasks_layout()
   }
 end
 
-local function studio_profile(cols, rows)
+local function studio_profile(cols, rows, has_diff)
+  if has_diff then
+    if cols >= 188 and rows >= 24 then
+      return {
+        mode = "wide",
+        want_diff = true,
+        r_diff = 0.78,
+        r_rail = 0.23,
+        r_agents = 0.58,
+        r_editor = 0.54,
+        workspace_dir = "horizontal",
+      }
+    elseif cols >= 132 and rows >= 28 then
+      return {
+        mode = "laptop",
+        want_diff = true,
+        r_diff = 0.76,
+        r_rail = 0.26,
+        r_agents = 0.58,
+        r_editor = 0.54,
+        workspace_dir = "vertical",
+      }
+    elseif cols >= 104 and rows >= 30 then
+      return {
+        mode = "split",
+        want_diff = false,
+        r_rail = 0.27,
+        r_agents = 0.58,
+        r_editor = 0.53,
+        workspace_dir = "vertical",
+      }
+    end
+    return {
+      mode = "compact",
+      want_diff = false,
+      r_top = 0.21,
+      workspace_dir = "single",
+    }
+  end
   if cols >= 144 and rows >= 24 then
     return {
       mode = "wide",
+      want_diff = false,
       r_rail = (cols >= 200) and 0.22 or 0.20,
       r_agents = 0.58,
       r_editor = (cols >= 200) and 0.55 or 0.53,
@@ -1097,6 +1156,7 @@ local function studio_profile(cols, rows)
   elseif cols >= 104 and rows >= 30 then
     return {
       mode = "split",
+      want_diff = false,
       r_rail = 0.27,
       r_agents = 0.58,
       r_editor = 0.53,
@@ -1105,6 +1165,7 @@ local function studio_profile(cols, rows)
   end
   return {
     mode = "compact",
+    want_diff = false,
     r_top = 0.21,
     workspace_dir = "single",
   }
@@ -1159,6 +1220,7 @@ local function recover_studio(sid, tiled, host)
           agents = b.block_id,
           controller = ctrl,
           tasks = (snap.studio_tasks and has_block(tiled.layout, snap.studio_tasks)) and snap.studio_tasks or nil,
+          diff = (snap.studio_diff and has_block(tiled.layout, snap.studio_diff)) and snap.studio_diff or nil,
           editor = (snap.studio_editor and has_block(tiled.layout, snap.studio_editor)) and snap.studio_editor or nil,
           agent = (snap.studio_agent and has_block(tiled.layout, snap.studio_agent)) and snap.studio_agent or nil,
           mode = snap.studio_mode,
@@ -1171,6 +1233,14 @@ local function recover_studio(sid, tiled, host)
 
   -- Fallback recovery when Agents was closed before a config reload: locate a Studio Tasks rail.
   local root = tiled.layout and tiled.layout.split
+  local diff_id
+  if root and root.direction == "horizontal" and root.after.block_id then
+    local db = by_id[root.after.block_id]
+    if db and db.flavor == diff_flavor and db.host_id == host then
+      diff_id = db.block_id
+      root = root.before and root.before.split or nil
+    end
+  end
   if root and root.direction == "horizontal" then
     local tasks_id
     if root.before.block_id then
@@ -1202,6 +1272,7 @@ local function recover_studio(sid, tiled, host)
           session = sid,
           agents = nil,
           tasks = tasks_id,
+          diff = diff_id,
           editor = editor_id,
           agent = agent_id,
         }
@@ -1227,7 +1298,7 @@ local function process_cwd(p)
   return nil
 end
 
-local function open_studio(config, ctx)
+local function open_studio(config, ctx, diff_enabled)
   local sid, bid = ctx.session_id, ctx.block_id
   check(sid and bid and not ctx.server, "Open Studio from a local terminal")
   local cfg = read_config(config, true)
@@ -1244,6 +1315,7 @@ local function open_studio(config, ctx)
   if previous and previous.session == sid then
     if previous.agents and has_block(tiled.layout, previous.agents) then live.agents = previous.agents end
     if previous.tasks and has_block(tiled.layout, previous.tasks) then live.tasks = previous.tasks end
+    if previous.diff and has_block(tiled.layout, previous.diff) then live.diff = previous.diff end
     if previous.editor and has_block(tiled.layout, previous.editor) then live.editor = previous.editor end
     if previous.agent and has_block(tiled.layout, previous.agent) then live.agent = previous.agent end
   end
@@ -1286,7 +1358,8 @@ local function open_studio(config, ctx)
   end
 
   local cols, rows = estimate_window_grid(sid, tiled, cwd_bid)
-  local prof = studio_profile(cols, rows)
+  local has_diff = (diff_enabled == true and studio_repo ~= nil)
+  local prof = studio_profile(cols, rows, has_diff)
 
   local created_ids = {}
   local moved_existing = false
@@ -1334,6 +1407,7 @@ local function open_studio(config, ctx)
       studio_editor = live.editor,
       studio_agent = live.agent,
       studio_tasks = live.tasks,
+      studio_diff = live.diff,
       studio_mode = prof.mode,
       studio_repo = studio_repo,
       studio_cwd = cwd,
@@ -1342,11 +1416,11 @@ local function open_studio(config, ctx)
   end
 
   local primary = live.editor or live.agent
-  if prof.mode == "compact" and not (live.editor and live.agent) and not live.tasks then
+  if prof.mode == "compact" and not (live.editor and live.agent) and not live.tasks and not live.diff then
     if not live.agents then
       local root = current_tiled().layout
       local anchor = root.block_id or (root.split and root.split.split_id) or primary
-      live.agents = do_split(anchor, "vertical", "before", prof.r_top, studio_agents_layout(build_agents_opts()), "Agents")
+      live.agents = do_split(anchor, "vertical", "before", prof.r_top, studio_agents_layout(sid, build_agents_opts()), "Agents")
     end
   else
     -- Upgrade a compact top-strip Studio cleanly to left-rail when viewport grows.
@@ -1366,7 +1440,7 @@ local function open_studio(config, ctx)
 
     -- 1. Ensure both Editor and Agent CLI exist in the workspace subtree.
     local ws_dir = prof.workspace_dir == "single" and "horizontal" or prof.workspace_dir
-    local ws_ratio = prof.r_editor or 0.53
+    local ws_ratio = prof.r_editor or 0.54
     if not live.editor and live.agent then
       live.editor = do_split(live.agent, ws_dir, "before", ws_ratio,
         studio_terminal_layout(cwd, cfg.editor, "Editor"), "Editor")
@@ -1375,21 +1449,38 @@ local function open_studio(config, ctx)
         studio_terminal_layout(cwd, cfg.agent, "Agent"), "Agent CLI")
     end
 
-    -- 2. Ensure Left Rail (Agents top, Tasks bottom). Create Tasks before Agents on fresh open
-    --    so Agents receives every live slot ID immediately on creation.
-    local rail_ratio = prof.r_rail or 0.22
+    -- 2. Ensure Tasks (left rail bottom) before Diff and Agents so Agents receives
+    --    every live slot ID immediately on creation (including in Kitty PTY mode).
+    local rail_ratio = prof.r_rail or 0.23
     local agents_ratio = prof.r_agents or 0.58
     if not live.agents and not live.tasks then
-      local root = current_tiled().layout
-      local anchor = root.block_id or (root.split and root.split.split_id)
+      local cur_layout = current_tiled().layout
+      local left_root = cur_layout
+      if live.diff and cur_layout.split and cur_layout.split.direction == "horizontal"
+        and cur_layout.split.after.block_id == live.diff then
+        left_root = cur_layout.split.before
+      end
+      local anchor = left_root.block_id or (left_root.split and left_root.split.split_id)
       live.tasks = do_split(anchor, "horizontal", "before", rail_ratio, studio_tasks_layout(), "Tasks")
-      live.agents = do_split(live.tasks, "vertical", "before", agents_ratio,
-        studio_agents_layout(build_agents_opts()), "Agents")
     elseif live.agents and not live.tasks then
       live.tasks = do_split(live.agents, "vertical", "after", agents_ratio, studio_tasks_layout(), "Tasks")
-    elseif not live.agents and live.tasks then
+    end
+
+    -- 3. Ensure full-height live Diff on the far right in wide/laptop modes inside Git repos.
+    if prof.want_diff then
+      if live.diff then
+        rex.call("block.method", { session_id = sid, block_id = live.diff, method = "refresh" })
+      else
+        local root = current_tiled().layout
+        local anchor = root.block_id or (root.split and root.split.split_id)
+        live.diff = do_split(anchor, "horizontal", "after", prof.r_diff, diff_layout(studio_repo), "Diff")
+      end
+    end
+
+    -- 4. Ensure Agents (left rail top) last so initial opts carry all live slot IDs.
+    if not live.agents and live.tasks then
       live.agents = do_split(live.tasks, "vertical", "before", agents_ratio,
-        studio_agents_layout(build_agents_opts()), "Agents")
+        studio_agents_layout(sid, build_agents_opts()), "Agents")
     end
   end
 
@@ -1417,16 +1508,32 @@ local function open_studio(config, ctx)
   end
 
   local ws_anchor = live.editor or live.agent
-  if prof.mode == "compact" and not live.tasks and not (live.editor and live.agent) then
+  if prof.mode == "compact" and not live.tasks and not live.diff and not (live.editor and live.agent) then
     calibrate(live.agents, ws_anchor, "vertical", prof.r_top)
   else
-    calibrate(live.agents or live.tasks, ws_anchor, "horizontal", prof.r_rail or 0.22)
+    if prof.r_diff and live.diff then
+      calibrate(ws_anchor, live.diff, "horizontal", prof.r_diff)
+    end
+    calibrate(live.agents or live.tasks, ws_anchor, "horizontal", prof.r_rail or 0.23)
     calibrate(live.agents, live.tasks, "vertical", prof.r_agents or 0.58)
-    calibrate(live.editor, live.agent, nil, prof.r_editor or 0.53)
+    calibrate(live.editor, live.agent, nil, prof.r_editor or 0.54)
   end
 
   -- Sync live slot IDs and dismiss any stale live-VT peek in rexue.agents.view.
-  local ctrl = live.agents and (dev_controller(sid, final_tiled, live.agents) or live.agents)
+  -- In Kitty PTY mode the detached controller can still be starting briefly.
+  local ctrl
+  if live.agents then
+    for attempt = 1, 13 do
+      ctrl = dev_controller(sid, final_tiled, live.agents)
+      if ctrl then break end
+      local ab = nil
+      for _, b in ipairs(final_tiled.blocks or {}) do
+        if b.block_id == live.agents then ab = b break end
+      end
+      if not ab or ab.flavor ~= terminal .. ".shell" then break end
+      if attempt < 13 then rex.sleep(0.08) end
+    end
+  end
   if ctrl then
     local updated, uerr = rex.call("block.method", {
       session_id = sid,
@@ -1436,6 +1543,7 @@ local function open_studio(config, ctx)
         editor = live.editor,
         agent = live.agent,
         tasks = live.tasks,
+        diff = live.diff,
         mode = prof.mode,
         repo = studio_repo,
         cwd = cwd,
@@ -1461,6 +1569,7 @@ local function open_studio(config, ctx)
     window_id = wid,
     agents = live.agents,
     tasks = live.tasks,
+    diff = live.diff,
     editor = live.editor,
     agent = live.agent,
     mode = prof.mode,
@@ -1470,7 +1579,7 @@ local function open_studio(config, ctx)
   studio_windows[wid] = state
 
   local block_ids = {}
-  for _, id in ipairs({ live.agents, live.tasks, live.editor, live.agent }) do
+  for _, id in ipairs({ live.agents, live.tasks, live.diff, live.editor, live.agent }) do
     if id then block_ids[#block_ids + 1] = id end
   end
   return {
@@ -1483,6 +1592,7 @@ local function open_studio(config, ctx)
     block_ids = block_ids,
     agents = live.agents,
     tasks = live.tasks,
+    diff = live.diff,
     editor = live.editor,
     agent = live.agent,
     repo = studio_repo,
@@ -1529,7 +1639,8 @@ return function(config, opts)
       run = function(ctx) return open_agents(ctx, "all") end }
   end
   if enable_studio then
+    local diff_enabled = opts and opts.diff == true
     rex.action{ name = "rexue_studio", title = "Studio", category = "Rexue",
-      run = function(ctx) return open_studio(config, ctx) end }
+      run = function(ctx) return open_studio(config, ctx, diff_enabled) end }
   end
 end

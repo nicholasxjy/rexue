@@ -296,11 +296,11 @@ local function build_terminal_palette()
     badge_work     = S{ fg = green, bg = "default", bold = true },
     badge_done     = S{ fg = cyan, bg = "default", bold = true },
     badge_idle     = S{ fg = "default", bg = "default", dim = true },
-    badge_focus    = S{ fg = blue, bg = "default", reverse = true, bold = true },
-    badge_scope    = S{ fg = magenta, bg = "default", bold = true },
-    badge_scroll   = S{ fg = blue, bg = "default", reverse = true },
+    badge_focus    = S{ fg = blue, bg = "default", bold = true },
+    badge_scope    = S{ fg = "default", bg = "default", dim = true },
+    badge_scroll   = S{ fg = blue, bg = "default", bold = true },
     badge_interact = S{ fg = blue, bg = "default", reverse = true, bold = true },
-    studio_tag     = S{ fg = blue, bg = "default", reverse = true, bold = true },
+    studio_tag     = S{ fg = "default", bg = "default", bold = true },
 
     -- Action cues & state rails (Agents compat)
     cue_action   = S{ fg = yellow, bg = "default", reverse = true, bold = true },
@@ -310,8 +310,8 @@ local function build_terminal_palette()
     cue_dismiss  = S{ fg = red, bg = "default", underline = true, bold = true },
     rail_action  = S{ fg = yellow, bg = "default", bold = true },
     rail_err     = S{ fg = red, bg = "default", bold = true },
-    rail_work    = S{ fg = green, bg = "default" },
-    rail_done    = S{ fg = cyan, bg = "default" },
+    rail_work    = S{ fg = "default", bg = "default", dim = true },
+    rail_done    = S{ fg = "default", bg = "default", dim = true },
     rail_reply   = S{ fg = blue, bg = "default" },
 
     -- Tasks badges & states
@@ -408,7 +408,7 @@ local function build_rgb_palette(mode)
   local bg_surface   = C("#12171d", "#f3f6fa") -- recessed sidebar / panel base
   local bg_alt       = C("#19202a", "#edf1f7") -- header / footer chrome bar
   local bg_card      = C("#1a222d", "#ffffff") -- elevated card / item surface
-  local bg_sel       = C("#23354c", "#dce9fc") -- active selected row / card
+  local bg_sel       = C("#223044", "#dce9fc") -- active selected row / card
   local bg_chip      = C("#242e3b", "#e2e8f2") -- neutral keycap / idle chip
   local bg_filter    = C("#19222e", "#eaeff7") -- filter input bar
   local bg_work      = C("#15352b", "#d7f2e6") -- soft emerald tint
@@ -463,7 +463,7 @@ local function build_rgb_palette(mode)
     canvas        = S{ fg = fg_ink, bg = bg_canvas },
     surface       = S{ fg = fg_ink, bg = bg_surface },
     surface_alt   = S{ fg = fg_ink, bg = bg_alt },
-    surface_focus = S{ fg = fg_ink, bg = bg_sel },
+    surface_focus = S{ fg = fg_ink, bg = bg_alt },
     sel_row       = S{ fg = fg_ink, bg = bg_sel },
     sel_row_bold  = S{ fg = fg_ink, bg = bg_sel, bold = true },
     sel_row_dim   = S{ fg = fg_muted, bg = bg_sel },
@@ -494,18 +494,18 @@ local function build_rgb_palette(mode)
     tool_verb     = S{ fg = c_violet, bold = true },
     tool_verb_d   = S{ fg = c_violet },
 
-    -- Badges & pills
+    -- Badges & pills (reserve solid fills strictly for urgent interrupts)
     badge_action   = S{ fg = prio2_fg, bg = prio2_bg, bold = true },
     badge_err      = S{ fg = prio1_fg, bg = prio1_bg, bold = true },
     badge_stale    = S{ fg = c_amber, bg = bg_warn_soft, bold = true },
-    badge_work     = S{ fg = c_green, bg = bg_work, bold = true },
-    badge_done     = S{ fg = c_cyan, bg = bg_done, bold = true },
-    badge_idle     = S{ fg = fg_muted, bg = bg_chip },
-    badge_focus    = S{ fg = urgent_fg_dark_bg_light, bg = c_focus, bold = true },
-    badge_scope    = S{ fg = c_violet, bg = bg_tag, bold = true },
-    badge_scroll   = S{ fg = c_blue, bg = bg_chip, bold = true },
+    badge_work     = S{ fg = c_green, bold = true },
+    badge_done     = S{ fg = c_cyan, bold = true },
+    badge_idle     = S{ fg = fg_muted },
+    badge_focus    = S{ fg = c_focus, bold = true },
+    badge_scope    = S{ fg = fg_muted },
+    badge_scroll   = S{ fg = c_blue, bold = true },
     badge_interact = S{ fg = urgent_fg_dark_bg_light, bg = c_focus, bold = true },
-    studio_tag     = S{ fg = urgent_fg_dark_bg_light, bg = c_focus, bold = true },
+    studio_tag     = S{ fg = fg_ink, bold = true },
 
     -- Action cues & state rails (Agents compat)
     cue_action   = S{ fg = prio2_fg, bg = prio2_bg, bold = true },
@@ -515,8 +515,8 @@ local function build_rgb_palette(mode)
     cue_dismiss  = S{ fg = c_red, bg = bg_err_soft, underline = true, bold = true },
     rail_action  = S{ fg = c_amber, bold = true },
     rail_err     = S{ fg = c_red, bold = true },
-    rail_work    = S{ fg = c_green, bold = true },
-    rail_done    = S{ fg = c_cyan },
+    rail_work    = S{ fg = c_border },
+    rail_done    = S{ fg = c_border },
     rail_reply   = S{ fg = c_blue },
 
     -- Tasks badges & states

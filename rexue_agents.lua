@@ -171,11 +171,11 @@ do
         badge_work     = S{ fg = green, bold = true },
         badge_done     = S{ fg = cyan, bold = true },
         badge_idle     = S{ dim = true },
-        badge_focus    = S{ fg = blue, reverse = true, bold = true },
-        badge_scope    = S{ fg = magenta, reverse = true, bold = true },
-        badge_scroll   = S{ fg = blue, reverse = true },
+        badge_focus    = S{ fg = blue, bold = true },
+        badge_scope    = S{ dim = true },
+        badge_scroll   = S{ fg = blue, bold = true },
         badge_interact = S{ fg = blue, reverse = true, bold = true },
-        studio_tag     = S{ fg = blue, reverse = true, bold = true },
+        studio_tag     = S{ bold = true },
 
         cue_action  = S{ fg = yellow, reverse = true, bold = true },
         cue_err     = S{ fg = red, reverse = true, bold = true },
@@ -185,8 +185,8 @@ do
 
         rail_action = S{ fg = yellow, bold = true },
         rail_err    = S{ fg = red, bold = true },
-        rail_work   = S{ fg = green },
-        rail_done   = S{ fg = cyan },
+        rail_work   = S{ dim = true },
+        rail_done   = S{ dim = true },
         rail_reply  = S{ fg = blue },
 
         bar_fill  = S{ fg = green },
@@ -286,14 +286,14 @@ do
       badge_action   = S{ fg = C("#1a1204", "#ffffff"), bg = C("#f0c05a", "#b45309"), bold = true },
       badge_err      = S{ fg = C("#1c090a", "#ffffff"), bg = C("#ff8a84", "#c02428"), bold = true },
       badge_stale    = S{ fg = C("#1a1204", "#ffffff"), bg = C("#e8b24c", "#9a5500"), bold = true },
-      badge_work     = S{ fg = C("#6ad6ae", "#0d5c40"), bg = C("#15352b", "#d7f2e6"), bold = true },
-      badge_done     = S{ fg = C("#67d5e8", "#055366"), bg = C("#132f3a", "#d6eff5"), bold = true },
-      badge_idle     = S{ fg = fg_muted, bg = bg_chip },
-      badge_focus    = S{ fg = C("#101720", "#ffffff"), bg = c_active, bold = true },
-      badge_scope    = S{ fg = c_violet, bg = bg_chip, bold = true },
-      badge_scroll   = S{ fg = c_blue, bg = bg_chip, bold = true },
+      badge_work     = S{ fg = c_green, bold = true },
+      badge_done     = S{ fg = c_cyan, bold = true },
+      badge_idle     = S{ fg = fg_muted },
+      badge_focus    = S{ fg = c_active, bold = true },
+      badge_scope    = S{ fg = fg_muted },
+      badge_scroll   = S{ fg = c_blue, bold = true },
       badge_interact = S{ fg = C("#101720", "#ffffff"), bg = c_blue, bold = true },
-      studio_tag     = S{ fg = C("#101720", "#ffffff"), bg = c_active, bold = true },
+      studio_tag     = S{ fg = fg_ink, bold = true },
 
       cue_action  = S{ fg = C("#1a1204", "#ffffff"), bg = C("#f0c05a", "#b45309"), bold = true },
       cue_err     = S{ fg = C("#1c090a", "#ffffff"), bg = C("#ff8a84", "#c02428"), bold = true },
@@ -303,8 +303,8 @@ do
 
       rail_action = S{ fg = c_amber, bold = true },
       rail_err    = S{ fg = c_red, bold = true },
-      rail_work   = S{ fg = c_green, bold = true },
-      rail_done   = S{ fg = c_cyan },
+      rail_work   = S{ fg = c_border },
+      rail_done   = S{ fg = c_border },
       rail_reply  = S{ fg = c_blue },
 
       bar_fill  = S{ fg = c_green },
@@ -513,35 +513,48 @@ local queen_sprites = {
   },
   [3] = { "g.g.g.", "ccrcc.", "hHhkwe", "hEhkmo", "hbmks.", ".sso.." },
 }
+local QUEEN_COLORS = (function()
+  local gold_adapt = { light = 3, dark = 11 }
+  local gold = 3
+  local gold_hi = 11
+  local ruby = { light = 1, dark = 9 }
+  local blush = { light = 5, dark = 13 }
+  local ink = 0
+  local wing = { light = 6, dark = 14 }
+  local edge = { light = 4, dark = 6 }
+  return {
+    g = gold_adapt, c = gold, r = ruby,
+    h = gold, H = gold_hi, m = gold, s = gold,
+    k = ink, o = ink, E = ink, b = blush,
+    w = wing, e = edge,
+  }
+end)()
+
 local queen_cells = {}
-local function ensure_queen_cells(rows, mode, bg_raw)
-  mode = THEME.norm_mode(mode)
-  local cache_key = tostring(rows) .. "|" .. mode .. "|" .. color_key(bg_raw)
-  if queen_cells[cache_key] then return queen_cells[cache_key] end
-  local qcols = THEME.bee_palette(mode)
+local function ensure_queen_cells(rows)
+  if queen_cells[rows] then return queen_cells[rows] end
   local sprite, cells = queen_sprites[rows], {}
   for row = 1, rows do
     local upper, lower = sprite[2 * row - 1], sprite[2 * row]
     for col = 1, #upper do
-      local a = qcols[upper:sub(col, col)]
-      local b = qcols[lower:sub(col, col)]
+      local a = QUEEN_COLORS[upper:sub(col, col)]
+      local b = QUEEN_COLORS[lower:sub(col, col)]
       if a or b then
         local ch = color_key(a) == color_key(b) and "█" or (a and "▀" or "▄")
-        local bg = (a and b) and b or bg_raw
-        cells[#cells + 1] = { col - 1, row - 1, cached_style(a or b, bg, false, false)(ch) }
+        cells[#cells + 1] = { col - 1, row - 1, cached_style(a or b, a and b or nil, false, false)(ch) }
       end
     end
   end
-  queen_cells[cache_key] = cells
+  queen_cells[rows] = cells
   return cells
 end
 
-local function draw_queen(inst, frame, x, y, rows, bg_raw)
+local function draw_queen(inst, frame, x, y, rows, _, y_off)
   if inst.images then
-    inst.images[#inst.images + 1] = { agent = "queen", pose = 1, x = x, y = y, cols = rows * 2, rows = rows }
+    inst.images[#inst.images + 1] = { agent = "queen", pose = 1, x = x, y = y + (y_off or 0), cols = rows * 2, rows = rows }
     return
   end
-  local cells = ensure_queen_cells(rows, inst.theme_mode, bg_raw)
+  local cells = ensure_queen_cells(rows)
   for i = 1, #cells do
     local c = cells[i]
     frame:print(x + c[1], y + c[2], c[3])
@@ -551,42 +564,24 @@ end
 -- Quadrants keep the antennae, wing tips, eye and stinger distinct at six columns.
 -- Each pose is built once. Only the top row changes between the two flight frames.
 local bee_cache = {}
-local function member_bee(agent, state, frame, mode, bg_raw)
-  mode = THEME.norm_mode(mode)
+local function member_bee(agent, state, frame)
   local flying = state == "working" or state == "blocked"
   local down = flying and frame == 1
-  local key = table.concat({ agent, state, down and "1" or "0", mode, color_key(bg_raw) }, "|")
+  local key = table.concat({ agent, state, down and "1" or "0" }, "|")
   if bee_cache[key] then return bee_cache[key] end
 
-  local bp = THEME.bee_palette(mode)
   local idx = agent_ansi_index(agent, state)
   local quiet = state == "idle" or state == "unknown"
-  local body, hi, ink, eye, wing, edge
-  if mode == "terminal" or bp.terminal then
-    body = idx
-    hi = quiet and idx or (idx + 8)
-    ink = 0
-    eye = 0
-    wing = bp.wing or bp.w or { light = 6, dark = 14 }
-    edge = bp.edge or bp.e or { light = 4, dark = 6 }
-    bg_raw = nil
-  else
-    local slot = (state ~= "error" and state ~= "unknown" and bp.agents and bp.agents[agent])
-      or (bp.slots and bp.slots[idx])
-      or (bp.agents and bp.agents.fallback)
-    body = (slot and slot.body) or bp.m or idx
-    hi = quiet and body or ((slot and slot.hi) or bp.H or body)
-    ink = bp.ink or bp.k or { dark = "#243040", light = "#1c222b" }
-    eye = bp.eye or bp.E or { dark = "#0c1118", light = "#141920" }
-    wing = bp.wing or bp.w or { dark = "#a8ecfc", light = "#0c8ab0" }
-    edge = bp.edge or bp.e or { dark = "#6daeff", light = "#1d5fd1" }
-  end
+  local body = idx
+  local hi = quiet and idx or (idx + 8)
+  local ink = 0
+  local wing = { light = 6, dark = 14 }
+  local edge = { light = 4, dark = 6 }
   local function cell(ch, fg, back, is_dim)
-    return cached_style(fg, back ~= nil and back or bg_raw, false, is_dim)(ch)
+    return cached_style(fg, back, false, is_dim)(ch)
   end
   local blank = cell(" ")
-  local tip_fg = (mode == "terminal") and nil or ink
-  local tip_l = cell("▖", tip_fg, nil, mode == "terminal" or quiet)
+  local tip_l = cell("▖", nil, nil, true)
   local top = { blank, tip_l, tip_l, cell("▟", wing), cell("▜", edge), blank }
   if down then
     top[4], top[5], top[6] = cell("▄", wing), cell("▄", edge), cell("▖", edge)
@@ -594,15 +589,15 @@ local function member_bee(agent, state, frame, mode, bg_raw)
     top[4], top[5] = cell("▄", edge), cell("▄", wing)
   end
   local face = state == "idle" and "▄" or "▖"
-  if state == "idle" then top[1] = cell("z", tip_fg, nil, true) end
+  if state == "idle" then top[1] = cell("z", nil, nil, true) end
   local middle = {
-    cell("▗", body, nil, quiet), cell(face, eye, hi), cell("▘", hi, body),
-    cell("█", ink, ink), cell("█", body, body, quiet), cell("▖", tip_fg, nil, mode == "terminal" or quiet),
+    cell("▗", body, nil, quiet), cell(face, ink, hi), cell("▘", hi, body),
+    cell("█", ink, ink), cell("█", body, body, quiet), cell("▖", nil, nil, true),
   }
   local bottom = { blank, cell("▀", body, nil, true), cell("▀", body, nil, true), cell("▀", ink), cell("▀", body, nil, true), blank }
   if state == "error" then
     top = { blank, cell("▄", body, nil, true), cell("▄", body, nil, true), cell("▄", ink), cell("▄", body, nil, true), blank }
-    middle[1], middle[2], middle[3], middle[6] = cell("▝", body, nil, quiet), cell("▘", eye, hi), cell("▖", hi, body), cell("▘", tip_fg, nil, mode == "terminal" or quiet)
+    middle[1], middle[2], middle[3], middle[6] = cell("▝", body, nil, quiet), cell("▘", ink, hi), cell("▖", hi, body), cell("▘", nil, nil, true)
     bottom = { blank, cell("▘", nil, nil, true), cell("▘", nil, nil, true), cell("▜", wing), cell("▟", edge), blank }
   end
   local bee = { top, middle, bottom }
@@ -1111,6 +1106,7 @@ local function get_or_init_instance(b)
     studio_editor = (studio and opts and type(opts.studio_editor) == "string") and opts.studio_editor or nil,
     studio_agent = (studio and opts and type(opts.studio_agent) == "string") and opts.studio_agent or nil,
     studio_tasks = (studio and opts and type(opts.studio_tasks) == "string") and opts.studio_tasks or nil,
+    studio_diff = (studio and opts and type(opts.studio_diff) == "string") and opts.studio_diff or nil,
     studio_mode = (studio and opts and type(opts.studio_mode) == "string") and opts.studio_mode or "wide",
     studio_repo = (studio and opts and type(opts.studio_repo) == "string" and opts.studio_repo ~= "") and opts.studio_repo or nil,
     studio_cwd = (studio and opts and type(opts.studio_cwd) == "string" and opts.studio_cwd ~= "") and opts.studio_cwd or nil,
@@ -2262,6 +2258,7 @@ local function make_snapshot(inst)
     studio_editor = inst.studio_editor,
     studio_agent = inst.studio_agent,
     studio_tasks = inst.studio_tasks,
+    studio_diff = inst.studio_diff,
     studio_mode = inst.studio and inst.studio_mode or nil,
     studio_repo = inst.studio_repo,
     studio_cwd = inst.studio_cwd,
@@ -2885,23 +2882,23 @@ local function render_header(inst, ui)
 end
 
 -- Modular avatar entry point so future avatar packs can swap in cleanly.
-local function draw_avatar(inst, ui, x, y, it, state, bg_raw)
+local function draw_avatar(inst, ui, x, y, it, state, _, y_off)
   if inst.images then
     local flying = state == "working" or state == "blocked"
     local pose = flying and (1 + inst.anim_frame) or (state == "error" and 5 or state == "done" and 4 or 3)
     inst.images[#inst.images + 1] = {
-      agent = it.agent, pose = pose, x = x, y = y, cols = BEE_WIDTH, rows = CARD_ROWS,
+      agent = it.agent, pose = pose, x = x, y = y + (y_off or 0), cols = BEE_WIDTH, rows = CARD_ROWS,
     }
   else
-    local bee = member_bee(it.agent, state, inst.anim_frame, inst.theme_mode, bg_raw)
+    local bee = member_bee(it.agent, state, inst.anim_frame)
     for row = 1, CARD_ROWS do
       ui:print(x, y + row - 1, unpack(bee[row]))
     end
   end
 end
 
-local function draw_bee(inst, ui, x, y, it, state, bg_raw)
-  draw_avatar(inst, ui, x, y, it, state, bg_raw)
+local function draw_bee(inst, ui, x, y, it, state, bg_raw, y_off)
+  draw_avatar(inst, ui, x, y, it, state, bg_raw, y_off)
 end
 
 local function draw_dev_strip(inst, ui, sel)
@@ -3049,9 +3046,6 @@ local function draw_dev_view(inst, ui)
     inst.msg_rect = { x1 = 1, y1 = 1, w = ui.width, h = ui.height - 1 }
     if vt then vt_mod.render(ui, vt.frame, inst.msg_rect, vt.sx, vt.sy, { show_cursor = true }) end
   end
-  if inst.theme_mode ~= "terminal" then
-    ui:row(ui.height):fill(P.surface_focus)
-  end
   local runs = {
     { " Ctrl+]", P.accent },
     { inst.studio_peek and " Studio" or " Agents", P.strong },
@@ -3059,9 +3053,9 @@ local function draw_dev_view(inst, ui)
   }
   if inst.interact and it then
     local loc = it.window_named and it.window_label or it.cwd_base
-    runs[#runs + 1] = { it.agent, agent_style(it.agent, "normal") }
+    runs[#runs + 1] = { it.agent, P.strong }
     runs[#runs + 1] = { " · ", P.dim }
-    runs[#runs + 1] = { loc, P.plain }
+    runs[#runs + 1] = { loc, P.dim }
   else
     runs[#runs + 1] = { inst.notice or "Agent unavailable", P.err }
   end
@@ -3072,18 +3066,7 @@ local function render_card(inst, ui, x, y, width, it, selected, now)
   local state = it.exited and "error" or it.state
   local rail_st = selected and P.border_focus
     or (state == "blocked" and P.rail_action
-    or (state == "error" and P.rail_err
-    or (state == "working" and P.rail_work
-    or (state == "done" and P.rail_done or P.rail_idle))))
-  local surf = THEME.surfaces(inst.theme_mode)
-  local bg_card = (not inst.images) and (selected and surf.sel or surf.card) or nil
-  if bg_card then
-    local row_st = selected and P.sel_row or P.surface_alt
-    local fill_w = math.max(1, width - 1)
-    for dy = 0, CARD_ROWS - 1 do
-      ui:print(x, y + dy, row_st(string.rep(" ", fill_w)))
-    end
-  end
+    or (state == "error" and P.rail_err or P.border))
   if selected then
     ui:print(x, y, rail_st("┏"))
     ui:print(x, y + 1, rail_st("┃"))
@@ -3093,26 +3076,31 @@ local function render_card(inst, ui, x, y, width, it, selected, now)
     ui:print(x, y + 1, rail_st("▎"))
     ui:print(x, y + 2, rail_st("▎"))
   end
-  draw_bee(inst, ui, x + 2, y, it, state, bg_card)
+  draw_bee(inst, ui, x + 2, y, it, state)
 
   local text_x, room = x + CARD_TEXT, width - CARD_TEXT - 1
+  if selected and room > 0 then
+    for dy = 0, CARD_ROWS - 1 do
+      ui:print(text_x, y + dy, P.sel_row(string.rep(" ", room)))
+    end
+  end
   local name = trunc(it.agent, room)
-  local meta_st = selected and (P.sel_row_dim or P.plain) or P.dim
+  local meta_st = selected and (P.sel_row_dim or P.sel_row) or P.dim
   local tab = item_location(inst, it)
   local rest = room - rex.text.width(name)
   local tail = (tab ~= "" and rest >= 4) and " · " .. trunc(tab, rest - 3) or ""
   if selected then
     local used_w = rex.text.width(name) + rex.text.width(tail)
     local pad = (room > used_w) and string.rep(" ", room - used_w) or ""
-    ui:print(text_x, y, P.sel_row_bold(name), P.sel_row(tail .. pad))
+    ui:print(text_x, y, P.sel_row_bold(name), P.sel_row_dim(tail .. pad))
   else
-    ui:print(text_x, y, agent_style(it.agent, "normal")(name), meta_st(tail))
+    ui:print(text_x, y, P.strong(name), meta_st(tail))
   end
 
   local badge = trunc(it.exited and "exited" or state, room - 2)
   local st_style = (selected and P.state_sel[state] or P.state[state])
-  local pos = ui:print(text_x, y + 1, state_mark(state, inst.anim_frame, it.unread, false),
-    st_style(" " .. badge))
+  local mark_s = state_mark(state, inst.anim_frame, it.unread, selected)
+  local pos = ui:print(text_x, y + 1, mark_s, st_style(" " .. badge))
   local show_kind = it.kind and pos + rex.text.width(it.kind) + 3 <= text_x + room
   if show_kind then
     ui:print(pos + 1, y + 1, P.badge_action(" " .. it.kind .. " "))
@@ -3121,7 +3109,7 @@ local function render_card(inst, ui, x, y, width, it, selected, now)
   local age = format_age(now, it.updated_at_sec)
   local ago = elapsed ~= "" and elapsed or (age == "0s" and "just now" or (age ~= "" and age .. " ago" or ""))
   if it.unread then
-    local runs = { { "unread", selected and P.done or P.done_dim } }
+    local runs = { { "unread", selected and P.state_sel.done or P.done_dim } }
     if ago ~= "" then runs[#runs + 1] = { " · " .. ago, meta_st } end
     print_runs(ui, text_x, y + 2, room, runs)
   else
@@ -4072,21 +4060,20 @@ local function render_footer(inst, ftr, w)
     ftr:hints(hints)
     return
   end
-  ftr:fill(P.surface_focus)
   local x = 2
   for i = 1, #hints do
     local h = hints[i]
-    local ks = " " .. h.key .. " "
+    local ks = h.key
     local ls = " " .. h.label
     local seg_w = rex.text.width(ks) + rex.text.width(ls)
     if x + seg_w - 1 > w then break end
-    x = ftr:print(x, 1, P.foot_key(ks), P.foot_label(ls)) + 1
+    x = ftr:print(x, 1, P.strong(ks), P.dim(ls)) + 2
   end
 end
 
--- Studio Cockpit Renderer: pinned Session/Git/Urgency header + scrolling bee cards
--- (sidebar mode when w>=28, h>=10; compact horizontal top strip when h<10) + Quick Launcher modal.
-local function studio_badge(state, kind, stalled)
+-- Studio Cockpit Renderer: calm default canvas + pinned Session/Git/Urgency header
+-- + scrolling bee cards (sidebar when w>=28, h>=10; compact top strip when h<10) + Quick Launcher modal.
+local function studio_badge(state, kind, stalled, is_sel)
   if state == "blocked" then
     return P.badge_action(" ! " .. (kind and kind:sub(1, 4):upper() or "ACT") .. " ")
   elseif state == "error" then
@@ -4094,20 +4081,18 @@ local function studio_badge(state, kind, stalled)
   elseif stalled then
     return P.badge_stale(" ! STALL ")
   elseif state == "working" then
-    return P.badge_work(" ● WORK ")
+    return (is_sel and P.state_sel.working or P.working_dim)("● work")
   elseif state == "done" then
-    return P.badge_done(" ✓ DONE ")
+    return (is_sel and P.state_sel.done or P.done_dim)("✓ done")
   end
-  return P.badge_idle(" ○ IDLE ")
+  return (is_sel and P.sel_row_dim or P.dim)("○ idle")
 end
 
 local function studio_rail_style(state, selected, focused)
   if selected then return focused and P.border_focus or P.accent end
   if state == "blocked" then return P.rail_action end
   if state == "error" then return P.rail_err end
-  if state == "working" then return P.rail_work end
-  if state == "done" then return P.rail_done end
-  return P.rail_idle
+  return P.border
 end
 
 local function draw_studio_help(inst, ui)
@@ -4123,7 +4108,7 @@ local function draw_studio_help(inst, ui)
     { "Ctrl+]", "Return focus from peek to Studio rail" },
     { "Esc", "Dismiss peek / close modal" },
     { "s", "Toggle scope (session / all)" },
-    { "d / n / t", "Toggle Diff / Notes / Tasks" },
+    { "d / n / t", "Diff (focus/float) / Notes / Tasks" },
     { "+", "Quick Launcher (new agent/editor tab)" },
     { "c", "Cycle theme (auto/dark/light/terminal)" },
     { "x / r / q", "Dismiss / refresh / close pane" },
@@ -4165,13 +4150,11 @@ local function draw_studio_launcher(inst, ui)
     y = y + 1
   end
   if h >= 3 then
-    ui:row(h):fill(P.surface_focus)
-    ui:print(2, h, P.foot_key(" ↵ "), P.foot_label(" Launch  "), P.foot_key(" Esc "), P.foot_label(" Cancel"))
+    ui:print(2, h, P.strong("↵"), P.dim(" Launch  "), P.strong("Esc"), P.dim(" Cancel"))
   end
 end
 
 local function draw_studio_footer(inst, ftr, w)
-  if inst.theme_mode ~= "terminal" then ftr:fill(P.surface_focus) end
   local items
   if w >= 46 then
     items = { { "!", "urg" }, { "↵", "peek" }, { "g", "jump" }, { "+", "new" }, { "d", "diff" }, { "n", "note" }, { "c", inst.theme_mode } }
@@ -4183,14 +4166,13 @@ local function draw_studio_footer(inst, ftr, w)
   local x = 2
   for i = 1, #items do
     local k, l = items[i][1], items[i][2]
-    local ks = " " .. k .. " "
     local ls = (l ~= "") and (" " .. l) or ""
-    local seg_w = rex.text.width(ks) + rex.text.width(ls)
+    local seg_w = rex.text.width(k) + rex.text.width(ls)
     if x + seg_w - 1 > w then break end
     if ls ~= "" then
-      x = ftr:print(x, 1, P.foot_key(ks), P.foot_label(ls)) + 1
+      x = ftr:print(x, 1, P.strong(k), P.dim(ls)) + 2
     else
-      x = ftr:print(x, 1, P.foot_key(ks)) + 1
+      x = ftr:print(x, 1, P.strong(k)) + 2
     end
   end
 end
@@ -4199,32 +4181,31 @@ local function draw_studio_strip(inst, ui, sel_idx)
   local w, h = ui.width, ui.height
   local c = inst.counts
   inst.hit_rows = {}
-  -- Row 1: dense Session + Git + Scope + Urgency summary
+  -- Row 1: calm Session + Git + Scope + Urgency summary on default bg
   local hdr, rest = ui:cut_top(1)
-  if inst.theme_mode ~= "terminal" then hdr:fill(P.surface_focus) end
   local sname = (inst.session_label ~= "" and inst.session_label) or basename(inst.studio_cwd or inst.studio_repo or "") or "Studio"
-  local scope_pill = (inst.scope == "all") and " ALL " or " SES "
+  local scope_txt = (inst.scope == "all") and "all" or "session"
   local right_runs = {}
   if c.blocked > 0 then right_runs[#right_runs + 1] = { " " .. c.blocked .. "! ", P.badge_action } end
   if c.error > 0 then right_runs[#right_runs + 1] = { " " .. c.error .. "✕ ", P.badge_err } end
-  if (c.stalled or 0) > 0 then right_runs[#right_runs + 1] = { " " .. c.stalled .. "⚠ ", P.badge_stale } end
-  if c.working > 0 then right_runs[#right_runs + 1] = { " " .. c.working .. "● ", P.badge_work } end
-  if c.done > 0 then right_runs[#right_runs + 1] = { " " .. c.done .. "✓ ", P.badge_done } end
-  right_runs[#right_runs + 1] = { scope_pill, P.badge_scope }
+  if (c.stalled or 0) > 0 then right_runs[#right_runs + 1] = { " " .. c.stalled .. " stall ", P.badge_stale } end
+  if c.working > 0 then right_runs[#right_runs + 1] = { "● " .. c.working, P.working_dim } end
+  if c.done > 0 then right_runs[#right_runs + 1] = { "✓ " .. c.done, P.done_dim } end
+  right_runs[#right_runs + 1] = { scope_txt, P.dim }
   local right_w = 0
   for i = 1, #right_runs do
     if i > 1 then right_w = right_w + 1 end
     right_w = right_w + rex.text.width(right_runs[i][1])
   end
   local left_max = math.max(8, w - right_w - 2)
-  local lx = hdr:print(1, 1, P.studio_tag(" STUDIO "))
+  local lx = hdr:print(2, 1, P.strong("Studio"))
   local git_part = ""
   if inst.git_branch and inst.git_branch ~= "" then
     git_part = "  ⎇ " .. inst.git_branch .. ((inst.git_dirty and inst.git_dirty ~= "clean") and (" " .. inst.git_dirty) or "")
   end
-  local title_txt = " " .. sname .. git_part
-  if inst.notice then title_txt = " " .. inst.notice end
-  hdr:print(lx, 1, (inst.notice and P.notice or P.strong)(fit(title_txt, math.max(1, left_max - lx + 1))))
+  local title_txt = " · " .. sname .. git_part
+  if inst.notice then title_txt = " · " .. inst.notice end
+  hdr:print(lx, 1, (inst.notice and P.notice or P.dim)(fit(title_txt, math.max(1, left_max - lx + 1))))
   local rx = w - right_w + 1
   for i = 1, #right_runs do
     if rx <= w then
@@ -4239,7 +4220,6 @@ local function draw_studio_strip(inst, ui, sel_idx)
     return
   end
   local now = os.time()
-  local surf = THEME.surfaces(inst.theme_mode)
   local use_bees = (rest.height >= CARD_ROWS and w >= 20)
   local tile_w = use_bees and math.max(18, math.min(26, math.floor(w / math.max(1, math.min(n, 4))))) or math.max(14, math.floor(w / math.max(1, math.min(n, 4))))
   local cols = math.max(1, math.floor(w / tile_w))
@@ -4250,28 +4230,26 @@ local function draw_studio_strip(inst, ui, sel_idx)
     local x = 1 + (idx - first) * tile_w
     local is_sel = (idx == sel_idx)
     local state = it.exited and "error" or it.state
-    local bg_raw = (not inst.images) and (is_sel and surf.sel or surf.card) or nil
     if use_bees then
-      if bg_raw then
-        local fill_st = is_sel and P.sel_row or P.surface_alt
-        for dy = 0, CARD_ROWS - 1 do
-          rest:print(x, 1 + dy, fill_st(string.rep(" ", tile_w - 1)))
-        end
-      end
       local rail = studio_rail_style(state, is_sel, inst.focused)
       for dy = 0, CARD_ROWS - 1 do rest:print(x, 1 + dy, rail(is_sel and "┃" or "▎")) end
-      draw_bee(inst, rest, x + 1, 1, it, state, bg_raw)
+      draw_bee(inst, rest, x + 1, 1, it, state, nil, 1)
       local tx = x + 1 + BEE_WIDTH + 1
       local room = math.max(3, tile_w - BEE_WIDTH - 3)
-      rest:print(tx, 1, (is_sel and P.sel_row_bold or agent_style(it.agent, "normal"))(fit(it.agent, room)))
-      rest:print(tx, 2, state_mark(state, inst.anim_frame, it.unread, false), (is_sel and P.state_sel[state] or P.state[state])(" " .. fit(state, math.max(1, room - 2))))
+      if is_sel and room > 0 then
+        for dy = 0, CARD_ROWS - 1 do
+          rest:print(tx, 1 + dy, P.sel_row(string.rep(" ", room)))
+        end
+      end
+      rest:print(tx, 1, (is_sel and P.sel_row_bold or P.strong)(fit(it.agent, room)))
+      rest:print(tx, 2, state_mark(state, inst.anim_frame, it.unread, is_sel), (is_sel and P.state_sel[state] or P.state[state])(" " .. fit(state, math.max(1, room - 2))))
       local t_s = (state == "working" and it.started_at_sec) and format_elapsed(now, it.started_at_sec) or format_age(now, it.updated_at_sec)
       rest:print(tx, 3, (is_sel and P.sel_row_dim or P.dim)(fit(t_s, room)))
       inst.hit_rows[#inst.hit_rows + 1] = { x1 = x, x2 = x + tile_w - 1, y1 = 2, y2 = 1 + CARD_ROWS, block_id = it.block_id }
     else
       local row_st = is_sel and P.sel_row or P.plain
       rest:print(x, 1, row_st(string.rep(" ", tile_w - 1)))
-      rest:print(x, 1, state_mark(state, inst.anim_frame, it.unread, is_sel), (is_sel and P.sel_row_bold or agent_style(it.agent, "normal"))(" " .. fit(it.agent, math.max(2, tile_w - 4))))
+      rest:print(x, 1, state_mark(state, inst.anim_frame, it.unread, is_sel), (is_sel and P.sel_row_bold or P.strong)(" " .. fit(it.agent, math.max(2, tile_w - 4))))
       inst.hit_rows[#inst.hit_rows + 1] = { x1 = x, x2 = x + tile_w - 1, y1 = 2, y2 = 2, block_id = it.block_id }
     end
   end
@@ -4283,11 +4261,7 @@ local function draw_studio_sidebar(inst, ui, sel_idx)
   local w, h = ui.width, ui.height
   local c = inst.counts
   local now = os.time()
-  local surf = THEME.surfaces(inst.theme_mode)
   inst.hit_rows = {}
-  if not inst.images and inst.theme_mode ~= "terminal" then
-    ui:fill(P.surface)
-  end
 
   local compact_hdr = (h < 15)
   local hdr_rows = compact_hdr and 3 or 4
@@ -4295,23 +4269,18 @@ local function draw_studio_sidebar(inst, ui, sel_idx)
   local ftr
   body, ftr = body:cut_bottom(1)
 
-  -- Pinned Session Info Card
-  if not inst.images and inst.theme_mode ~= "terminal" then
-    for r = 1, hdr_rows - 1 do hdr:row(r):fill(P.surface_focus) end
-  end
-  -- Row 1: Studio badge + session label + scope pill + focus indicator
-  local scope_pill = (inst.scope == "all") and " ALL " or " SES "
+  -- Calm pinned Session Info header on default terminal background
+  local scope_txt = (inst.scope == "all") and "all" or "session"
   local foc_dot = inst.focused and " ●" or ""
-  local right_w = rex.text.width(scope_pill) + rex.text.width(foc_dot)
-  local tag = (w >= 34) and " STUDIO " or " STU "
-  local lx = hdr:print(2, 1, P.studio_tag(tag))
+  local right_w = rex.text.width(scope_txt) + rex.text.width(foc_dot)
   local sname = (inst.session_label ~= "" and inst.session_label) or basename(inst.studio_cwd or inst.studio_repo or "") or "Session"
-  local name_room = math.max(1, w - right_w - lx - 1)
-  hdr:print(lx + 1, 1, P.strong(fit(sname, name_room)))
+  local prefix = (w >= 32) and "Studio · " or ""
+  local name_room = math.max(1, w - right_w - rex.text.width(prefix) - 3)
+  local lx = hdr:print(2, 1, P.strong(prefix .. fit(sname, name_room)))
   local rx = w - right_w
   if rx > lx then
-    local p_end = hdr:print(rx, 1, P.badge_scope(scope_pill))
-    if inst.focused then hdr:print(p_end, 1, P.border_focus(foc_dot)) end
+    local p_end = hdr:print(rx, 1, P.dim(scope_txt))
+    if inst.focused then hdr:print(p_end, 1, P.accent(foc_dot)) end
   end
 
   -- Row 2: Git branch / worktree + dirty diff stat (or cwd outside Git)
@@ -4323,7 +4292,7 @@ local function draw_studio_sidebar(inst, ui, sel_idx)
       local br = "⎇ " .. inst.git_branch .. wt
       local dw = rex.text.width(dirty)
       local br_room = math.max(4, w - dw - 4)
-      hdr:print(2, 2, P.accent_plain(fit(br, br_room)))
+      hdr:print(2, 2, P.dim(fit(br, br_room)))
       if w - dw >= 4 then
         hdr:print(w - dw, 2, dirty_st(dirty))
       end
@@ -4333,7 +4302,7 @@ local function draw_studio_sidebar(inst, ui, sel_idx)
     end
   end
 
-  -- Urgency triage strip (Row 3 in standard, Row 2 in compact_hdr)
+  -- Urgency triage strip: quiet counters; solid fills only for blocked/error/stalled
   local u_row = compact_hdr and 2 or 3
   if inst.notice then
     hdr:print(2, u_row, P.notice(fit(inst.notice, math.max(1, w - 3))))
@@ -4345,27 +4314,27 @@ local function draw_studio_sidebar(inst, ui, sel_idx)
     if c.blocked > 0 then pills[#pills + 1] = { " " .. c.blocked .. "! ", P.badge_action } end
     if c.error > 0 then pills[#pills + 1] = { " " .. c.error .. "✕ ", P.badge_err } end
     if (c.stalled or 0) > 0 then pills[#pills + 1] = { " " .. c.stalled .. " stall ", P.badge_stale } end
-    if c.working > 0 then pills[#pills + 1] = { " " .. c.working .. "● ", P.badge_work } end
-    if c.done > 0 then pills[#pills + 1] = { " " .. c.done .. "✓ ", P.badge_done } end
-    if c.idle > 0 then pills[#pills + 1] = { " " .. c.idle .. "○ ", P.badge_idle } end
+    if c.working > 0 then pills[#pills + 1] = { "● " .. c.working, P.working_dim } end
+    if c.done > 0 then pills[#pills + 1] = { "✓ " .. c.done, P.done_dim } end
+    if c.idle > 0 then pills[#pills + 1] = { "○ " .. c.idle, P.dim } end
     for i = 1, #pills do
       local pw = rex.text.width(pills[i][1])
       if ux + pw - 1 > w - 1 then break end
-      ux = hdr:print(ux, u_row, pills[i][2](pills[i][1])) + 1
+      ux = hdr:print(ux, u_row, pills[i][2](pills[i][1])) + 2
     end
   end
 
   -- Header divider rule
   local rule_st = inst.focused and P.border_focus or P.border
-  hdr:print(1, hdr_rows, rule_st(string.rep(inst.focused and "━" or "─", w)))
+  hdr:print(1, hdr_rows, rule_st(string.rep("─", w)))
 
-  -- Agent Roster Cards
+  -- Agent Roster Cards (clean default bg; bees remain untouched by selection fill)
   local bh = body.height
   local n = #inst.items
   if n == 0 then
     local cy = math.max(1, math.floor(bh / 2) - 2)
     if bh >= 5 and w >= 24 then
-      draw_queen(inst, body, math.max(2, math.floor((w - 8) / 2)), cy, 4, (not inst.images) and surf.side or nil)
+      draw_queen(inst, body, math.max(2, math.floor((w - 8) / 2)), cy, 4, nil, hdr_rows)
       if cy + 4 <= bh then
         body:print(2, cy + 4, P.dim(fit("Press + to launch an agent", w - 3)))
       end
@@ -4392,42 +4361,40 @@ local function draw_studio_sidebar(inst, ui, sel_idx)
     local is_live_slot = (it.block_id == inst.studio_agent or it.block_id == inst.studio_editor)
     local active_ws = inst.workspace and inst.workspace.target
     local is_peeked = active_ws and active_ws.block_id == it.block_id and active_ws.pid == it.pid
-    local bg_raw = (not inst.images) and (is_sel and surf.sel or surf.card) or nil
-    if bg_raw then
-      local fill_st = is_sel and P.sel_row or P.surface_alt
-      for dy = 0, CARD_ROWS - 1 do
-        body:print(2, y + dy, fill_st(string.rep(" ", card_w)))
-      end
-    end
     local rail = studio_rail_style(state, is_sel, inst.focused)
     local rail_ch = is_sel and "┃" or "▎"
     for dy = 0, CARD_ROWS - 1 do
       body:print(2, y + dy, rail(rail_ch))
     end
-    draw_bee(inst, body, 4, y, it, state, bg_raw)
+    draw_bee(inst, body, 4, y, it, state, nil, hdr_rows)
 
     local tx = 4 + BEE_WIDTH + 1
-    local room = math.max(4, card_w - (tx - 2) - 1)
+    local room = math.max(4, card_w - (tx - 2))
+    if is_sel and room > 0 then
+      for dy = 0, CARD_ROWS - 1 do
+        body:print(tx, y + dy, P.sel_row(string.rep(" ", room)))
+      end
+    end
 
-    -- Card Line 1: Agent name + live/peek marker + urgency badge
+    -- Card Line 1: Uniform agent name + live/peek marker + quiet status (solid pill only for urgent)
     local marker = is_peeked and "◈ " or (is_live_slot and "◆ " or "")
-    local name_st = is_sel and P.sel_row_bold or agent_style(it.agent, "normal")
+    local name_st = is_sel and P.sel_row_bold or P.strong
     local badge_txt = state == "blocked" and (" ! " .. (it.kind and it.kind:sub(1, 4):upper() or "ACT") .. " ")
       or (state == "error" and " ✕ ERR "
       or (it.stalled and " ! STALL "
-      or (state == "working" and " ● WORK "
-      or (state == "done" and " ✓ DONE " or " ○ IDLE "))))
+      or (state == "working" and "● work"
+      or (state == "done" and "✓ done" or "○ idle"))))
     local bw = rex.text.width(badge_txt)
     local show_badge = (room >= bw + 5)
     local name_room = show_badge and math.max(3, room - bw - 1) or room
     local pos = body:print(tx, y, name_st(fit(marker .. it.agent, name_room)))
     if show_badge and pos <= tx + room - bw then
-      body:print(tx + room - bw, y, studio_badge(state, it.kind, it.stalled))
+      body:print(tx + room - bw, y, studio_badge(state, it.kind, it.stalled, is_sel))
     end
 
     -- Card Line 2: Current task / step
     local task = it.msg ~= "" and it.msg or (it.kind or (it.exited and "exited" or state))
-    local task_st = is_sel and P.sel_row_bold or P.plain
+    local task_st = is_sel and P.sel_row or P.plain
     body:print(tx, y + 1, task_st(fit(task, room)))
 
     -- Card Line 3: Location + elapsed turn timer + unread
@@ -4472,9 +4439,6 @@ end
 
 draw_agents = function(inst, ui)
   set_active_theme(inst.theme_mode)
-  if not inst.images and inst.theme_mode ~= "terminal" and not inst.dev_owner then
-    ui:fill(P.canvas)
-  end
   if inst.dev_owner then
     draw_dev_view(inst, ui)
   elseif inst.studio then
@@ -5050,6 +5014,23 @@ do
   end
 
   function STUDIO.toggle_diff(inst)
+    local host_sid, _, host_w = locate_host(inst, true)
+    if host_sid and host_w and inst.studio_diff then
+      for _, blk in ipairs(list_window_blocks(host_w)) do
+        if blk.block_id == inst.studio_diff then
+          local focused = rex.call("session.focus_block", { session_id = host_sid, block_id = inst.studio_diff })
+          if focused then
+            pcall(function()
+              rex.call("block.method", { session_id = host_sid, block_id = inst.studio_diff, method = "refresh" })
+            end)
+            inst.notice = nil
+            inst.render_seq = inst.render_seq + 1
+            inst.block:redraw()
+            return { ok = true, action = "focused", block_id = inst.studio_diff }
+          end
+        end
+      end
+    end
     if not inst.studio_repo or inst.studio_repo == "" then
       inst.notice = "Not a Git repository"
       inst.render_seq = inst.render_seq + 1
@@ -5217,6 +5198,7 @@ do
     if args.editor ~= nil then inst.studio_editor = (args.editor ~= "" and args.editor or nil) end
     if args.agent ~= nil then inst.studio_agent = (args.agent ~= "" and args.agent or nil) end
     if args.tasks ~= nil then inst.studio_tasks = (args.tasks ~= "" and args.tasks or nil) end
+    if args.diff ~= nil then inst.studio_diff = (args.diff ~= "" and args.diff or nil) end
     if type(args.mode) == "string" and args.mode ~= "" then inst.studio_mode = args.mode end
     local repo_changed = false
     if args.repo ~= nil then
@@ -6085,6 +6067,7 @@ bt.methods["studio_update"] = {
     editor = "string?",
     agent = "string?",
     tasks = "string?",
+    diff = "string?",
     mode = "string?",
     repo = "string?",
     cwd = "string?",
