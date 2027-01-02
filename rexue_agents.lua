@@ -2036,7 +2036,7 @@ local function move_selection(inst, delta, by_row)
   local cur = sync_selection(inst)
   local columns = 1
   if by_row then
-    if inst.dev_main then columns = dev.grid(inst)
+    if inst.dev_main then columns = dev.grid(inst).columns
     elseif not is_compact_board(inst) then columns = board_columns(inst.width) end
   end
   local row = math.floor((cur - 1) / columns) + delta
@@ -2400,7 +2400,35 @@ local function counts_runs(c, compact, space_only)
   return runs
 end
 
-local function render_header(inst, ui)
+-- A short Dev strip has just one summary line. Keep the session on the
+-- left and use compact counts if the full labels would crowd it out.
+local function dev_summary_line(inst, ui, title)
+  local w = ui.width
+  if inst.notice then
+    ui:print(1, 1, P.err(trunc(inst.notice, w)))
+    return
+  end
+  local label = "♛ " .. title
+  local room = w - math.min(20, rex.text.width(label)) - 2
+  local compact = rex.text.width(counts_text(inst.counts)) > room
+  local runs = counts_runs(inst.counts, compact, compact)
+  local size = 0
+  for _, run in ipairs(runs) do size = size + rex.text.width(run[1]) end
+  if size > room and inst.session_label ~= "" then
+    label = "♛ " .. inst.session_label
+    room = w - math.min(7, rex.text.width(label)) - 2
+  end
+  if size > room then
+    ui:print(1, 1, P.accent(fit(label, w)))
+    return
+  end
+  local pos = ui:print(1, 1, P.accent(fit(label, w - size - 2)))
+  local gap = w - size - pos - 1
+  if gap > 0 then ui:print(pos + 1, 1, P.rule(string.rep("─", gap))) end
+  print_runs(ui, w - size + 1, 1, size, runs)
+end
+
+local function render_header(inst, ui, above)
   local w, h = ui.width, ui.height
   local empty = #inst.items == 0
   local rows = (w >= 60 and h >= 34 or empty and w >= 30 and h >= QUEEN_ROWS) and QUEEN_ROWS or 0
@@ -2428,6 +2456,12 @@ local function render_header(inst, ui)
     empty_msg = "No running agents across sessions"
   end
   local available = w - x + 1
+  if above then
+    if h == 1 then return dev_summary_line(inst, ui, title) end
+    if inst.session_label ~= "" and rex.text.width(title) + (h == 2 and 2 or 0) > available then
+      title = inst.session_label
+    end
+  end
   local suffix = (not empty and not inst.notice and (available >= 25 or inst.dev_main and available >= 14))
     and "  [live]" or ""
   local room = available - 6 - rex.text.width(suffix)
@@ -2489,15 +2523,19 @@ end
 
 local function draw_dev_strip(inst, ui, sel)
   inst.hit_rows = {}
-  local left, h, n = dev.header_width(inst), ui.height, #inst.items
+  local n = #inst.items
   if n == 0 then render_header(inst, ui); return end
-  if left > 0 then
+  local grid = dev.grid(inst)
+  local left, top, w, h = grid.left, grid.top, grid.width, grid.height
+  if top > 0 then
+    local header = ui:cut_top(top)
+    render_header(inst, header, true)
+  elseif left > 0 then
     local header = ui:cut_left(left - 2)
     render_header(inst, header)
     for row = 1, h do ui:print(left, row, P.rule("│")) end
   end
-  local w = ui.width - left
-  local cols, rows, mode = dev.grid(inst)
+  local cols, rows, mode = grid.columns, grid.rows, grid.mode
   local width = math.floor(w / cols)
   local visible = math.max(1, math.floor(h / rows))
   local current = math.floor((sel - 1) / cols)
@@ -2513,7 +2551,7 @@ local function draw_dev_strip(inst, ui, sel)
   local first, last = start * cols + 1, math.min(n, (start + visible) * cols)
   local has_footer = h % rows > 0
   local used_rows = math.ceil((last - first + 1) / cols) * rows
-  local y0 = 1 + math.max(0, math.floor((h - (has_footer and 1 or 0) - used_rows) / 2))
+  local y0 = top + 1 + math.max(0, math.floor((h - (has_footer and 1 or 0) - used_rows) / 2))
   for i = first, last do
     local it = inst.items[i]
     local name = it.agent
@@ -2556,8 +2594,10 @@ local function draw_dev_strip(inst, ui, sel)
       local right_edge = x + width - gap
       local text_x = bx + BEE_WIDTH + 1
       local room = math.max(0, right_edge - text_x)
-      local label = trunc(name, room - suffix_w) .. trunc(suffix, room)
-      if selected and rex.text.width(label) + 2 <= room then label = " " .. label .. " " end
+      -- The scroll arrows share the last column with the outermost card.
+      local label_room = room - (right_edge > ui.width and first > 1 and y == y0 and 1 or 0)
+      local label = trunc(name, label_room - suffix_w) .. trunc(suffix, label_room)
+      if selected and rex.text.width(label) + 2 <= label_room then label = " " .. label .. " " end
       ui:print(text_x, y, agent_style(name, variant)(label))
       local mark_x = width >= 17 and text_x or (bx + BEE_WIDTH)
       local st_room = math.max(0, right_edge - mark_x - 2)
@@ -2568,7 +2608,8 @@ local function draw_dev_strip(inst, ui, sel)
         ui:print(mark_x, y + 1, mark)
       end
       if it.kind and it.kind ~= "" and room >= 3 then
-        ui:print(text_x, y + 2, (selected and P.warn or P.warn_plain)(trunc(it.kind, room)))
+        local kind_room = room - (right_edge > ui.width and last < n and i == last and 1 or 0)
+        ui:print(text_x, y + 2, (selected and P.warn or P.warn_plain)(trunc(it.kind, kind_room)))
       end
     else
       if selected then ui:print(x, y, P.accent("›"))
@@ -2603,7 +2644,7 @@ local function draw_dev_strip(inst, ui, sel)
   if has_footer then
     local it = inst.items[sel]
     local loc = it.window_named and it.window_label or it.cwd_base
-    print_runs(ui, left + 1, h, w, {
+    print_runs(ui, left + 1, ui.height, w, {
       { string.format(" %d/%d  ", sel, n), P.dim },
       { it.agent, agent_style(it.agent, "normal") },
       { " · ", P.dim },
@@ -2611,8 +2652,8 @@ local function draw_dev_strip(inst, ui, sel)
       { " · ", P.dim },
       { it.state, P.state[it.state] or P.dim },
     })
-  elseif inst.notice and left == 0 then
-    ui:print(1, h, P.err(trunc(inst.notice, w)))
+  elseif inst.notice and left == 0 and top == 0 then
+    ui:print(1, ui.height, P.err(trunc(inst.notice, w)))
   end
 end
 

@@ -705,25 +705,32 @@ class Rexue(RexueBase):
         self.assertEqual([it["block_id"] for it in state["items"]], bids)
         self.assertEqual(state["dev_main"], main)
         self.assertEqual(state["stats"]["vt_format_calls"], 0)
-        self.agent_call(strip, "select", {"index": 1})
-        below_rows = screen(64, 10).splitlines()
-        self.assertIn("unknown", below_rows[3])
-        self.assertIn("pi·3", below_rows[4])
-        self.assertIn("unknown", below_rows[8])
-        self.assertIn("pi·4", below_rows[9])
-        self.assertIn("pi·6", below_rows[9])
-        rows = screen(64, 8).splitlines()
-        self.assertIn("pi·2", rows[0])
-        self.assertIn("unknown", rows[1])
-        self.assertIn("pi·3", rows[3])
+        self.agent_call(strip, "select", {"block_id": bids[0]})
+        rows = screen(64, 10).splitlines()
+        self.assertIn("Agents  Session · fixture  [live]", rows[0])
+        self.assertIn("14 unknown", rows[1])
+        self.assertTrue(all(re.search("[▀▄█]", row[:6]) for row in rows[:3]))
         self.assertIn("pi·4", rows[3])
         self.assertIn("unknown", rows[4])
-        short = screen(64, 4)
-        self.assertIn("Agents  [live]", short)
-        self.assertIn("Session · fixture", short)
-        self.assertTrue(all(re.search("[▀▄█]", row[:8]) for row in short.splitlines()))
-        self.assertIn("pi·2", short)
-        self.assertNotIn("pi·3", short)
+        self.assertIn("pi·5", rows[6])
+        self.assertIn("pi·8", rows[6])
+        self.assertIn("unknown", rows[7])
+        self.assertIn("1/14", rows[9])
+        below = screen(64, 8).splitlines()
+        self.assertIn("unknown", below[6])
+        self.assertIn("pi·1", below[7])
+        self.assertIn("pi·6", below[7])
+        self.assertNotIn("pi·7", below[7])
+        self.assertTrue(below[4].startswith("›"))
+
+        # The summary isn't a hit target. Click the last label at the same column.
+        x = below[7].index("pi·6")
+        for y, target in ((0, bids[0]), (7, bids[5])):
+            event = {"type": "mouse", "payload": {"action": "press", "button": "left", "x": x, "y": y}}
+            self.rex("api", "call", "block.event", json.dumps({
+                "session_id": self.sid, "block_id": strip, "event": event,
+            }), raw=True)
+            self.assertEqual(self.agent_call(strip, "snapshot")["selected_id"], target)
 
         def press(key, number):
             self.rex("send-key", "-b", strip, key, raw=True)
@@ -732,12 +739,23 @@ class Rexue(RexueBase):
             self.assertFalse(state.get("workspace_id"))
             self.assertEqual(self.focus(), (wid, strip))
 
-        press("right", 2)
-        press("down", 4)
-        scrolled = screen(64, 4)
-        self.assertIn("pi·4", scrolled)
-        self.assertIn("Session · fixture", scrolled)
-        press("left", 3)
+        press("down", 12)
+        press("up", 6)
+        two_line = screen(64, 5).splitlines()
+        self.assertIn("Session · fixture", two_line[0])
+        self.assertIn("14 unknown", two_line[1])
+        self.assertIn("pi·6", two_line[2])
+        press("up", 2)
+        short = screen(64, 4).splitlines()
+        self.assertIn("♛ Session · fixture", short[0])
+        self.assertIn("14 unknown", short[0])
+        self.assertIn("pi·4", short[1])
+        self.assertNotIn("pi·5", short[1])
+        press("down", 6)
+        scrolled = screen(64, 4).splitlines()
+        self.assertEqual(scrolled[0], short[0])
+        self.assertIn("pi·6", scrolled[1])
+        press("left", 5)
         press("up", 1)
         # With a pinned header the 96 x 6 strip fits two rows of four side labels.
         self.assertIn("pi·8", screen(96, 6))
@@ -749,6 +767,9 @@ class Rexue(RexueBase):
             "session_id": self.sid, "label": "花园",
         }), raw=True)
         self.wait(lambda: "Session · 花园" in screen(161, 5))
+        one_line = screen(64, 1)
+        self.assertIn("pi·14", one_line)
+        self.assertNotIn("Session", one_line)
         for width, height in [(64, 3), (64, 2), (96, 6), (144, 8), (192, 9)]:
             text = screen(width, height)
             self.assertIn("Session · 花园", text)
@@ -787,6 +808,15 @@ class Rexue(RexueBase):
         def screen(width, height):
             self.agent_call(strip, "resize", {"columns": width, "rows": height})
             return self.agent_call(strip, "format", {"format": "text"})["content"]
+
+        self.agent_call(strip, "select", {"block_id": bids[0]})
+        narrow = screen(24, 4).splitlines()
+        self.assertIn("♛ fixture", narrow[0])
+        self.assertIn("2! 1● 1✓ 1○", narrow[0])
+        self.assertIn("pi", narrow[1])
+        self.assertIn("working", narrow[2])
+        # Leave a cell for the overflow arrow even when the last card has no gutter.
+        self.assertTrue(screen(64, 4).splitlines()[3].endswith("permis…↓"))
 
         # below mode: 161 x 5 -> left=52, w=109, cols=10, rows=5, width=10
         below = screen(161, 5).splitlines()
@@ -837,17 +867,21 @@ class Rexue(RexueBase):
             self.wait(lambda: len(self.agents_controllers()) == 1)
             ctrl, = self.agents_controllers()
         self.wait_agents(ctrl, lambda s: len(s["items"]) == 2)
-        self.agent_call(strip, "resize", {"columns": 64, "rows": 4})
+
+        def resize_strip(width, height):
+            self.agent_call(strip, "resize", {"columns": width, "rows": height})
+            if kitty:
+                self.wait(lambda: self.agent_call(ctrl, "snapshot")["height"] == height)
+                images = self.agent_call(ctrl, "image_frame")["images"]
+                return [(i["agent"], i["x"], i["y"], i["cols"], i["rows"]) for i in images]
+
+        compact = resize_strip(64, 4)
         if kitty:
-            self.wait(lambda: self.agent_call(ctrl, "snapshot")["height"] == 4)
-            frame = self.agent_call(ctrl, "image_frame")
-            self.assertEqual([(i["agent"], i["x"], i["y"]) for i in frame["images"]],
-                             [("queen", 1, 1), ("pi", 30, 1), ("codex", 48, 1)])
-            self.assertEqual((frame["images"][0]["cols"], frame["images"][0]["rows"]), (8, 4))
-            self.agent_call(strip, "resize", {"columns": 161, "rows": 5})
-            self.wait(lambda: self.agent_call(ctrl, "snapshot")["height"] == 5)
-            queen = self.agent_call(ctrl, "image_frame")["images"][0]
-            self.assertEqual((queen["agent"], queen["cols"], queen["rows"]), ("queen", 10, 5))
+            self.assertEqual(compact, [("pi", 2, 2, 6, 3), ("codex", 18, 2, 6, 3)])
+            self.assertEqual(resize_strip(64, 6),
+                             [("queen", 1, 1, 6, 3), ("pi", 2, 4, 6, 3), ("codex", 18, 4, 6, 3)])
+            self.assertEqual(resize_strip(161, 5),
+                             [("queen", 1, 1, 10, 5), ("pi", 55, 1, 6, 3), ("codex", 65, 1, 6, 3)])
             self.assertIn("Agents  Session · fixture  [live]",
                           self.agent_call(ctrl, "format", {"format": "text"})["content"])
         self.rex("focus", strip, raw=True)

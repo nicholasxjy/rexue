@@ -110,20 +110,10 @@ function M.bind(inst, strip)
   inst.render_seq = inst.render_seq + 1
 end
 
--- Keep the queen and session summary pinned while the roster scrolls. The
--- keyboard and renderer must agree on the remaining width at every resize.
-function M.header_width(inst)
-  local w = inst.width
-  if #inst.items == 0 then return w end
-  if w < 24 then return 0 end
-  return math.min(w - 9, math.max(28, math.min(52, math.floor(w / 3))))
-end
-
 -- Ten columns leave room for a centered bee, status and name label below.
 -- Prefer status and names below when at least five rows are available; use
 -- three-row side cards on shorter strips or when they fit more agents on screen.
-function M.grid(inst)
-  local w, h = inst.width - M.header_width(inst), inst.height
+local function cards(w, h, count)
   if h < 3 or w < 10 or (h < 5 and w < 12) then
     return math.max(1, math.floor(w / 18)), 1, "text"
   end
@@ -131,10 +121,25 @@ function M.grid(inst)
   local side = math.max(1, math.floor(w / 16))
   local below_cap = below * math.floor(h / 5)
   local side_cap = side * math.floor(h / 3)
-  if h < 5 or (#inst.items > below_cap and side_cap > below_cap) then
+  if h < 5 or (count > below_cap and side_cap > below_cap) then
     return side, 3, "side"
   end
   return below, 5, "below"
+end
+
+-- Navigation and drawing share the roster bounds. On narrow strips keep the
+-- summary above the cards, leaving three rows for bees whenever possible.
+function M.grid(inst)
+  local w, h = inst.width, inst.height
+  local left, top = 0, 0
+  if w >= 80 then
+    left = math.max(28, math.min(52, math.floor(w / 3)))
+  elseif h >= 2 then
+    top = math.max(1, math.min(3, h - 3))
+  end
+  w, h = w - left, h - top
+  local columns, rows, mode = cards(w, h, #inst.items)
+  return { left = left, top = top, width = w, height = h, columns = columns, rows = rows, mode = mode }
 end
 
 return M
