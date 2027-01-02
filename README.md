@@ -23,7 +23,7 @@ Copy the modules and starter settings beside Rex's `init.lua` (or the parent dir
 ```sh
 dir="${XDG_CONFIG_HOME:-$HOME/.config}/rex"
 mkdir -p "$dir"
-cp rexue.lua rexue_diff*.lua rexue_agents*.lua rexue_notes*.lua rexue_tasks*.lua "$dir/"
+cp rexue.lua rexue_theme.lua rexue_diff*.lua rexue_agents*.lua rexue_notes*.lua rexue_tasks*.lua "$dir/"
 cp -n examples/rexue.toml "$dir/"
 ```
 
@@ -110,7 +110,7 @@ Diff checks Git status and the active worktree file about every half second. It 
 
 - **Scopes**: **Grouped** (`Conflicts`, `Staged Changes`, `Changes`, `Untracked Files`) or **Combined** (`HEAD` vs working tree, including untracked files).
 - **Responsive layout**: `< 80` cols stacks the file list above the preview; `80–103` cols auto-collapses the file list (`b` or `/` toggles); `≥ 104` cols shows a left sidebar (`24–30` cols). **Side-by-side** activates in `auto` at `≥ 106` diff cols (`≥ 137` total with sidebar), with aligned gutters, dot-hatch spacers, word highlights, overview rail (`≥ 60` diff cols), and syntax highlighting (Rust, Lua, Python, JS/TS, Go, C-family, JSON).
-- **Theme** defaults to `auto`. Text, syntax colors, and unchanged lines follow the terminal palette. Added and deleted lines use green and red backgrounds, with stronger tints for changed words. These backgrounds switch between the built-in light and dark shades with the terminal. Press `c` to cycle through the built-in `dark` and `light` themes and back to `auto`.
+- **Theme** defaults to `auto`, automatically adapting between **NIGHTWIRE** (dark cyberpunk 24-bit TrueColor) and **Daylight Cyber** (light high-contrast TrueColor) when Rex switches between dark and light mode, sharing chamfered `◢ DIFF ◤` tags, focus rails, and WCAG-verified diff tints across Studio panels. Press `c` to cycle `auto` → `dark` (legacy `cyber`) → `light` → `ansi` (terminal palette with adaptive diff backgrounds) → `auto`.
 - **Limits**: Caps at 2,000 files and 10,000 lines per file; tabs expand to 4-col stops with CJK width handling.
 
 | Key / Input | Action |
@@ -121,7 +121,7 @@ Diff checks Git status and the active worktree file about every half second. It 
 | `Enter` / `Space` · `z` / `f` | Open file or toggle group/dir/fold · expand/collapse all folds |
 | `/` | Live-filter file list (`Enter` opens, `Esc` clears) |
 | `m` / `t` / `b` | Toggle scope · tree/flat · show/hide file list |
-| `v` / `c` | Cycle layout (`auto`/`sbs`/`unified`) · theme (`auto`/`dark`/`light`) |
+| `v` / `c` | Cycle layout (`auto`/`sbs`/`unified`) · theme (`auto`/`dark`/`light`/`ansi`) |
 | `h` / `l` (`H` / `L`), `0` | Horizontal scroll 4 (16) cols · reset |
 | Mouse | Wheel scrolls region under pointer; click file/fold/rail; drag files in narrow view |
 | `r` / `?` / `q` | Refresh · help overlay · close |
@@ -134,7 +134,7 @@ Diff checks Git status and the active worktree file about every half second. It 
 
 - **Detection**: Matches `pi`, `agy` (`antigravity` / `antigravity-cli`), `codex`, `claude` (`claude-code`), `opencode`, and `grok` (`grok-<ver>-*`, `grok-build-cli`) via live process tree, using OSC 7501 (`program_status`) with conservative active-viewport terminal-text fallback.
 - **Message (Steps)** is the read-only timeline for standalone boards. It samples only the selected pane every half second and keeps the agent's replies as the main content, collapsing thinking phases and tool calls into a compact 1-line summary (`◌` thinking count + `⚙` tool pass/fail/running counts) while keeping permission prompts, errors (including failed tools), and stalled tasks visible. Press `e` to expand or collapse individual tool calls and details, and `[` / `]` or `PgUp` / `PgDn` to scroll long replies. For local Claude sessions, it also reads JSONL when it can verify the PID, working directory, and session. On compact panes, **Activity** gives up rows first to keep **Message** readable. (Interactive live VT forwarding lives exclusively in **Rexue Studio**.)
-- **Theme**: All Agents panels (board, **Message**, help overlay, footer, and **Rexue Studio** strip/bar) inherit the terminal theme palette dynamically, keeping default backgrounds and mapping semantic roles and agent identities to ANSI colors (`1–6` on light themes, `9–14` on dark themes). The selected agent uses high-contrast reverse highlights on Roster card headers, Activity rows, and compact rows without touching optional Kitty PNG icon cells.
+- **Theme**: Defaults to `auto`, automatically adapting between **NIGHTWIRE** (dark) and **Daylight Cyber** (light) across the board, **Message**, help overlay, footer, pixel-art bees, and **Rexue Studio** strip/live view (including Kitty PTY CSI `?997` switches), sharing full-pane surfaces, agent identities, pulsing `[live]` / `● LINKED` indicators, segmented activity bars, and chamfered command dock styling. Press `c` to cycle `auto` → `dark` (legacy `cyber`) → `light` → `ansi` (zero-RGB ANSI inheritance with reverse highlights) → `auto`. Optional transparent Kitty PNG icons render over the panel canvas (or terminal default background in `ansi`).
 - **Urgency & lifecycle**: Sorted `blocked > error > working > done > idle > unknown`. Unread `done` and exited `error` rows remain until jumped (`Enter`) or dismissed (`x`); switches to a compact list below 28 columns.
 
 | Key / Input | Action |
@@ -145,7 +145,7 @@ Diff checks Git status and the active worktree file about every half second. It 
 | `[` / `]`, `PgUp` / `PgDn` | Scroll replies and steps by line or page |
 | `e` | Expand or collapse individual tool calls, thinking, and details |
 | Mouse | Click a card or activity row to select, double-click to jump, or use the wheel to move selection |
-| `d` / `x` / `r` | Toggle details · dismiss unread/exited error · refresh |
+| `c` / `d` / `x` / `r` | Cycle theme (`auto`/`dark`/`light`/`ansi`) · toggle details · dismiss unread/exited error · refresh |
 | `?` / `Esc` / `q` | Toggle help · close help → reset scroll and expansion → close details → close floating **Agents (All)** · close pane |
 
 ### Rexue Studio
@@ -206,7 +206,7 @@ Autosaves after 350 ms and flushes on leaving the editor or closing the pane. If
 Right split sidebar (30% width, `com.rexue.tasks.view`) via **Rexue → Tasks**, `rex do rexue_tasks`, or `rex tasks`. Opening **Tasks** again in the same window raises (if floating), focuses, and refreshes the existing pane. Works outside any Git repo and is a pure global two-state checklist (`- [ ]` / `- [x]`) with no send-to-agent controls.
 
 - **Editing**: Inline multi-line editing directly in the task slot or `+ Add a task` slot, with grapheme-aware cursor navigation across CJK and ZWJ emoji, hanging-indent wrapping, and a 1-column right gutter before the scrollbar rail. Paste sanitizes newlines and control characters into single-line task entries; `Esc` cancels and empty submits are ignored.
-- **Theme**: Inherits the terminal palette dynamically with zero hardcoded RGB values (ANSI `1–6` on light themes, `9–14` on dark themes). All elements (`◔`, checkboxes, `+`, and footer keycaps) align on one left axis with airy vertical breathing room on tall panes. Selected rows use a full-row reverse highlight band; completed items keep their position with a filled accent checkmark (`✓`) and clean dimmed text. Footer hints render as compact single-cell reverse keycaps with dimmed labels.
+- **Theme**: Defaults to `auto`, automatically adapting between **NIGHTWIRE** (dark) and **Daylight Cyber** (light), pairing flush edge-to-edge `◢ TASKS ◤` chrome, a segmented progress bar (`▰▰▰▱▱ done/total`), `◇` / `◆` diamond checkboxes, full-bleed focus rails (`┃`), tinted inline edit bays, and adaptive 1- or 2-row micro-keycap footers with the rest of Rexue Studio. Press `c` to cycle `auto` → `dark` (legacy `cyber`) → `light` → `ansi` (zero-RGB ANSI palette with reverse selection and `☐` / `✓` checkboxes) → `auto`.
 - **Persistence & safety**: Stored in `~/.rex/tasks/tasks.md`. Reloads external changes with `r`. On external conflict during save, your edit draft is kept intact and the file is never overwritten.
 
 | Key / Input | Action |
@@ -218,7 +218,7 @@ Right split sidebar (30% width, `com.rexue.tasks.view`) via **Rexue → Tasks**,
 | `K` / `J` | Move task up / down (no-op at boundaries) |
 | `d` / `u` | Delete task immediately / undo last delete at original index |
 | Mouse | Click checkbox to toggle done; click `+ Add a task` to add; click row to select; wheel scrolls |
-| `r` / `?` / `q` | Reload from disk · help · close pane |
+| `c` / `r` / `?` / `q` | Cycle theme (`auto`/`dark`/`light`/`ansi`) · reload from disk · help · close pane |
 
 ## Verification
 
@@ -238,8 +238,8 @@ python3 tests/tasks_cli.py
 **macOS native client checklist:**
 
 1. **Projects & Worktrees**: Open a project; create, reuse, and delete a worktree (confirm branch preserved and **← Back** creates nothing).
-2. **Diff**: Scroll down in a patch, focus the adjacent terminal, then save several edits to the same file, including an equal-length replacement. Check that the preview updates without input, flicker, focus changes, or scroll jumps. Verify that `git add` and `git restore` update the list and `r` still works. Check grouped/combined scopes, resize across `104 → 103 → 79 → 40 → 180` cols, `b`/`/`/`v`/`z`, horizontal `◂`/`▸`, drag preview, and overview rail. In `auto`, switch between two dark themes, then two light themes, then back to the original dark theme with Diff open. Check gutters, syntax, word highlights, and conflict markers in unified and side-by-side views. Use `c` to check both built-in themes and return to `auto`.
-3. **Agents**: Open tab/session/floating all scopes (with and without `rexue_bees.json`) side by side with a live agent pane. Switch between dark and light terminal themes (and two distinct palettes of each) with the board, help overlay, compact list, and **Rexue Studio** strip/bar open to confirm all UI chrome, selected-agent highlights (Roster card headers, Activity rows, compact rows), sprites, and labels follow the terminal theme without overlapping Kitty PNG icons. Check **Message** collapsed thinking/tool summaries + full CJK/ASCII reply wrapping, pinned prompts/errors/stalls, `[` / `]` / `PgUp` / `PgDn` scrolling, `e` expand/collapse, `d` details, `Enter` jump (including renamed tab & cross-session close), wheel selection, `?`, and `Esc`.
+2. **Diff**: Scroll down in a patch, focus the adjacent terminal, then save several edits to the same file, including an equal-length replacement. Check that the preview updates without input, flicker, focus changes, or scroll jumps. Verify that `git add` and `git restore` update the list and `r` still works. Check grouped/combined scopes, resize across `104 → 103 → 79 → 40 → 180` cols, `b`/`/`/`v`/`z`, horizontal `◂`/`▸`, drag preview, and overview rail. In `auto`, switch Rex between dark and light mode with Diff open to verify automatic **NIGHTWIRE** ↔ **Daylight Cyber** adaptation across headers, sidebar, gutters, syntax, word highlights, and conflict markers in unified and side-by-side views. Use `c` to check `dark`, `light`, and `ansi` (terminal palette) and return to `auto`.
+3. **Agents**: Open tab/session/floating all scopes (with and without `rexue_bees.json`) side by side with a live agent pane. In `auto`, switch between dark and light terminal modes (including Kitty PTY CSI `?997`) with the board, help overlay, compact list, and **Rexue Studio** strip/live view open to confirm automatic **NIGHTWIRE** ↔ **Daylight Cyber** adaptation across chrome, selected-agent highlights (Roster card headers, Activity rows, compact rows), pixel-art bees, and labels without overlapping Kitty PNG icons; press `c` to check `dark`, `light`, and `ansi` (zero-RGB terminal palette inheritance). Check **Message** collapsed thinking/tool summaries + full CJK/ASCII reply wrapping, pinned prompts/errors/stalls, `[` / `]` / `PgUp` / `PgDn` scrolling, `e` expand/collapse, `d` details, `Enter` jump (including renamed tab & cross-session close), wheel selection, `?`, and `Esc`.
 4. **Notes**: Check floating Page 1 → Page 2 flow, CJK editing/wrapping at narrow widths (`24`, `32`, `40`), delete/undo, `c` light/dark toggle, and `rex notes` reuse.
 5. **Rexue Studio**: Arrange a split tab while another tab already shows Diff. Check initial terminal focus, 80/20 width, 15/85 left height, 50/50 right **Diff**/**Tasks** height, and pane names (`<repo> · Session`, `<repo> · Diff`, `<repo> · Tasks`). With and without `rexue_bees.json`, resize across `80×24`, `120×40`, `180×50`, `240×60` with 0, 1, 5, 10, 20 and 50 session agents. Check wrapping, duplicate names, row navigation and overflow. Switch between two agents via `Enter` and `Ctrl+]`, type and paste, and verify the active tab, other terminals, Diff, and Tasks stay put. Use `Esc` in the strip to reveal the original splits. Drag all three borders and re-run after a config reload; check proportions, focus, labels and no duplicates.
-6. **Tasks**: Open **Tasks** from a terminal outside and inside a Git repo; verify it opens as a right split sidebar (30% width) and re-running reuses, focuses, and refreshes the same pane (including via `rex tasks`). Add, inline-edit (with CJK and emoji), toggle done (`Space` and checkbox click), reorder (`K`/`J`), delete (`d`) and undo (`u`). Resize across narrow to wide widths (`24`, `32`, `44`, `80` cols) checking hanging-indent alignment, 1-column gutter before the scrollbar rail, single left alignment axis, airy spacing on tall panes, and readable 2-row compact reverse keycap footer hints. Switch between dark and light terminal themes to confirm ANSI palette inheritance, full-row reverse selection highlight, filled accent `✓`, and dimmed done text. Edit `~/.rex/tasks/tasks.md` externally, confirm `r` reloads and saving over an external change preserves the edit draft without overwriting. Close and reopen to confirm persistence.
+6. **Tasks**: Open **Tasks** from a terminal outside and inside a Git repo; verify it opens as a right split sidebar (30% width) and re-running reuses, focuses, and refreshes the same pane (including via `rex tasks`). Add, inline-edit (with CJK and emoji), toggle done (`Space` and checkbox click), reorder (`K`/`J`), delete (`d`) and undo (`u`). Resize across narrow to wide widths (`24`, `32`, `44`, `80` cols) checking hanging-indent alignment, 1-column gutter before the scrollbar rail, flush full-pane chrome, full-bleed selection/edit bars, and readable adaptive 1- or 2-row keycap footer hints. In `auto`, switch Rex between dark and light mode to confirm automatic **NIGHTWIRE** ↔ **Daylight Cyber** adaptation; press `c` to verify `dark`, `light`, and `ansi` (zero-RGB ANSI palette inheritance, reverse selection highlight, accent `✓`, and dimmed done text). Edit `~/.rex/tasks/tasks.md` externally, confirm `r` reloads and saving over an external change preserves the edit draft without overwriting. Close and reopen to confirm persistence.

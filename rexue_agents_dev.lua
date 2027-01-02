@@ -85,7 +85,7 @@ function M.open(strip, view, window, target)
     local layer, err = rex.call("session.new_layer", {
       session_id = sid, window_id = wid, bounds = tree.rect, focus = true,
       layout = { block = { flavor = "rexue.agents.view", label = "Agent",
-        options = { session_id = sid, scope = "session", dev_owner = strip.block_id } } },
+        options = { session_id = sid, scope = "session", dev_owner = strip.block_id, scheme = strip.scheme } } },
     })
     if not layer then return nil, tostring(err) end
     link = { session_id = sid, window_id = wid, layer_id = layer.layer_id, block_id = layer.block_ids[1], target = target }
@@ -102,6 +102,7 @@ function M.bind(inst, strip)
   local link = strip and strip.workspace
   local item = link and link.block_id == inst.block_id and link.target
   if not item then return end
+  if strip and strip.scheme then inst.scheme = strip.scheme end
   inst.items, inst.selected_id = { item }, item.block_id
   inst.message_mode = "live"
   inst.interact, inst.interact_target, inst.notice = true, item, nil
@@ -118,7 +119,7 @@ local function cards(w, h, count)
     return math.max(1, math.floor(w / 18)), 1, "text"
   end
   local below = math.max(1, math.floor(w / 10))
-  local side = math.max(1, math.floor(w / 16))
+  local side = math.max(1, math.floor(w / 18))
   local below_cap = below * math.floor(h / 5)
   local side_cap = side * math.floor(h / 3)
   if h < 5 or (count > below_cap and side_cap > below_cap) then
@@ -131,15 +132,17 @@ end
 -- single summary line above the cards so the list flows top-to-bottom.
 function M.grid(inst)
   local w, h = inst.width, inst.height
-  local left, top = 0, 0
+  local div, left, top = 0, 0, 0
   if w >= 80 then
-    left = math.max(28, math.min(52, math.floor(w / 3)))
+    div = math.max(28, math.min(52, math.floor(w / 3)))
+    -- Leave 1 column padding on both sides of the vertical divider at col `div`.
+    left = div + 1
   elseif h >= 2 then
     top = 1
   end
   w, h = w - left, h - top
   local columns, rows, mode = cards(w, h, #inst.items)
-  return { left = left, top = top, width = w, height = h, columns = columns, rows = rows, mode = mode }
+  return { div = div, left = left, top = top, width = w, height = h, columns = columns, rows = rows, mode = mode }
 end
 
 return M

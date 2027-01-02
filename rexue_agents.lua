@@ -1,5 +1,6 @@
 -- Rexue Agents block plugin: live view of coding agents across a tab, session, or all Rex sessions.
 local steps_mod = dofile(rex.fs.script_dir() .. "/rexue_agents_steps.lua")
+local theme = dofile(rex.fs.script_dir() .. "/rexue_theme.lua")
 local HOME = rex.fs.home_dir()
 local vt_mod = dofile(rex.fs.script_dir() .. "/rexue_agents_vt.lua")
 local dev = dofile(rex.fs.script_dir() .. "/rexue_agents_dev.lua")
@@ -60,11 +61,7 @@ local VALID_KINDS = {
 
 -- Memoized style cache so redraws and animation frames never allocate new style objects.
 local style_cache = {}
-local function color_key(c)
-  if c == nil then return "_" end
-  if type(c) == "table" then return (c.light or "") .. "/" .. (c.dark or "") end
-  return tostring(c)
-end
+local color_key = theme.color_key
 
 local function cached_style(fg, bg, is_bold, is_dim)
   local key = color_key(fg) .. "|" .. color_key(bg) .. "|" .. (is_bold and "b" or "") .. (is_dim and "d" or "")
@@ -81,21 +78,24 @@ local function cached_style(fg, bg, is_bold, is_dim)
   return st
 end
 
--- Unified symbolic terminal-theme palette for all Agents panels (zero hardcoded RGB).
--- Mirrors rexue_diff.lua's build_terminal_palette(): Rex resolves "default" and
--- { light = i, dark = i + 8 } dynamically on OSC 997 / set_theme switches.
-local function build_ui_palette()
-  local S = rex.tui.style
-  local function ansi(index)
-    return { light = index, dark = index + 8 }
-  end
+-- Zero-RGB symbolic terminal-theme palette for "ansi" mode.
+-- Rex resolves "default" and { light = i, dark = i + 8 } dynamically on OSC 997 / set_theme switches.
+local function build_ansi_palette()
+  local S = theme.safe_style
+  local ansi = theme.ansi
   local red, green, yellow = ansi(1), ansi(2), ansi(3)
   local blue, magenta, cyan = ansi(4), ansi(5), ansi(6)
   local p = {
+    is_cyber     = false,
+    canvas       = S{},
+    surface      = S{},
+    chrome       = S{},
+    elevated     = S{},
     plain        = S{},
     strong       = S{ bold = true },
     dim          = S{ dim = true },
     rule         = S{ dim = true },
+    wire_glow    = S{ fg = blue },
     accent       = S{ fg = blue, bold = true },
     accent_plain = S{ fg = blue },
     working      = S{ fg = green, bold = true },
@@ -108,6 +108,20 @@ local function build_ui_palette()
     err_plain    = S{ fg = red },
     tool_verb    = S{ fg = magenta, bold = true },
     tool_verb_d  = S{ fg = magenta },
+
+    tag_edge     = S{ fg = blue, bold = true },
+    tag_body     = S{ fg = blue, reverse = true, bold = true },
+    dock_bg      = S{},
+    dock_err_bg  = S{},
+    dock_key_edge = S{ fg = magenta, bold = true },
+    dock_key_body = S{ fg = magenta, reverse = true, bold = true },
+    dock_label   = S{ bold = true },
+    dock_dim     = S{ dim = true },
+    dock_ok      = S{ fg = green, bold = true },
+    dock_ok_dim  = S{ fg = green },
+    dock_err     = S{ fg = red, reverse = true, bold = true },
+    foot_key     = S{ bold = true },
+    foot_label   = S{ dim = true },
 
     badge_action   = S{ fg = yellow, reverse = true, bold = true },
     badge_err      = S{ fg = red, reverse = true, bold = true },
@@ -135,6 +149,7 @@ local function build_ui_palette()
     bar_err      = S{ fg = red },
     bar_empty    = S{ dim = true },
     bar_stale    = S{ fg = yellow },
+    bar_done     = S{ fg = cyan },
 
     sel_row      = S{ reverse = true },
     sel_row_bold = S{ reverse = true, bold = true },
@@ -149,6 +164,7 @@ local function build_ui_palette()
       muted       = S{ reverse = true },
     },
     agent = {},
+    agent_by_name = {},
   }
   p.state = {
     blocked = p.warn_plain,
@@ -172,12 +188,172 @@ local function build_ui_palette()
       normal    = S{ fg = c, bold = true },
       underline = S{ fg = c, bold = true, underline = true },
       pill      = S{ fg = c, reverse = true, bold = true },
+      edge      = S{ fg = c },
     }
   end
   return p
 end
-local P = build_ui_palette()
+
+-- NIGHTWIRE / Daylight Cyber / Adaptive TrueColor palettes.
+local function build_cyber_palette(t)
+  local S = theme.safe_style
+  local bg = t.bg_void
+  local ink_on_neon = t.ink_on_neon
+  local p = {
+    is_cyber     = true,
+    tokens       = t,
+    canvas       = S{ fg = t.ink_primary, bg = bg },
+    surface      = S{ fg = t.ink_primary, bg = t.bg_surface },
+    chrome       = S{ fg = t.ink_secondary, bg = t.bg_chrome },
+    elevated     = S{ fg = t.ink_primary, bg = t.bg_elevated },
+    plain        = S{ fg = t.ink_primary, bg = bg },
+    strong       = S{ fg = t.ink_primary, bg = bg, bold = true },
+    dim          = S{ fg = t.ink_muted, bg = bg },
+    rule         = S{ fg = t.wire_dim, bg = bg },
+    wire_glow    = S{ fg = t.wire_glow, bg = bg },
+    wire_chrome  = S{ fg = t.wire_glow, bg = t.bg_chrome },
+    accent       = S{ fg = t.cyan, bg = bg, bold = true },
+    accent_plain = S{ fg = t.cyan, bg = bg },
+    working      = S{ fg = t.acid, bg = bg, bold = true },
+    working_dim  = S{ fg = t.acid_dim, bg = bg },
+    done         = S{ fg = t.cyan, bg = bg, bold = true },
+    done_dim     = S{ fg = t.cyan_dim, bg = bg },
+    warn         = S{ fg = t.amber, bg = bg, bold = true },
+    warn_plain   = S{ fg = t.amber, bg = bg },
+    err          = S{ fg = t.crimson, bg = bg, bold = true },
+    err_plain    = S{ fg = t.crimson, bg = bg },
+    tool_verb    = S{ fg = t.violet, bg = bg, bold = true },
+    tool_verb_d  = S{ fg = t.violet, bg = bg },
+
+    hdr_strong   = S{ fg = t.ink_primary, bg = t.bg_chrome, bold = true },
+    hdr_dim      = S{ fg = t.ink_muted, bg = t.bg_chrome },
+    hdr_sec      = S{ fg = t.ink_secondary, bg = t.bg_chrome },
+    hdr_accent   = S{ fg = t.cyan, bg = t.bg_chrome, bold = true },
+    hdr_warn     = S{ fg = t.amber, bg = t.bg_chrome, bold = true },
+    hdr_work     = S{ fg = t.acid, bg = t.bg_chrome, bold = true },
+    hdr_done     = S{ fg = t.cyan_dim, bg = t.bg_chrome },
+    hdr_err      = S{ fg = t.crimson, bg = t.bg_chrome, bold = true },
+
+    tag_edge     = S{ fg = t.cyan, bg = bg },
+    tag_body     = S{ fg = ink_on_neon, bg = t.cyan, bold = true },
+    hdr_tag_edge = S{ fg = t.cyan, bg = t.bg_chrome },
+    dock_bg      = S{ fg = t.ink_primary, bg = t.bg_chrome },
+    dock_err_bg  = S{ fg = t.crimson, bg = t.bg_err },
+    dock_key_edge = S{ fg = t.magenta, bg = t.bg_chrome },
+    dock_key_body = S{ fg = ink_on_neon, bg = t.magenta, bold = true },
+    dock_label   = S{ fg = t.ink_primary, bg = t.bg_chrome, bold = true },
+    dock_dim     = S{ fg = t.ink_muted, bg = t.bg_chrome },
+    dock_ok      = S{ fg = t.acid, bg = t.bg_chrome, bold = true },
+    dock_ok_dim  = S{ fg = t.acid_dim, bg = t.bg_chrome },
+    dock_err     = S{ fg = t.crimson, bg = t.bg_err, bold = true },
+    dock_err_key_edge = S{ fg = t.crimson, bg = t.bg_err },
+    dock_err_key_body = S{ fg = ink_on_neon, bg = t.crimson, bold = true },
+    dock_err_label    = S{ fg = t.ink_primary, bg = t.bg_err, bold = true },
+    dock_err_wire     = S{ fg = t.crimson, bg = t.bg_err },
+    foot_key     = S{ fg = t.cyan, bg = t.bg_elevated, bold = true },
+    foot_label   = S{ fg = t.ink_muted, bg = t.bg_chrome },
+
+    badge_action   = S{ fg = ink_on_neon, bg = t.amber, bold = true },
+    badge_err      = S{ fg = ink_on_neon, bg = t.crimson, bold = true },
+    badge_stale    = S{ fg = t.amber, bg = t.bg_warn, bold = true },
+    badge_work     = S{ fg = t.acid, bg = bg, bold = true },
+    badge_done     = S{ fg = t.cyan, bg = bg, bold = true },
+    badge_idle     = S{ fg = t.ink_muted, bg = bg },
+    badge_scroll   = S{ fg = ink_on_neon, bg = t.cyan, bold = true },
+    badge_interact = S{ fg = ink_on_neon, bg = t.magenta, bold = true },
+
+    cue_action   = S{ fg = ink_on_neon, bg = t.amber, bold = true },
+    cue_err      = S{ fg = ink_on_neon, bg = t.crimson, bold = true },
+    cue_stale    = S{ fg = t.amber, bg = t.bg_warn, bold = true, underline = true },
+    cue_subtle   = S{ fg = t.cyan, bg = bg, underline = true },
+    cue_dismiss  = S{ fg = t.crimson, bg = bg, underline = true, bold = true },
+
+    rail_action  = S{ fg = t.amber, bg = bg, bold = true },
+    rail_err     = S{ fg = t.crimson, bg = bg, bold = true },
+    rail_work    = S{ fg = t.acid, bg = bg },
+    rail_done    = S{ fg = t.cyan, bg = bg },
+    rail_reply   = S{ fg = t.cyan_dim, bg = bg },
+    rail_idle    = S{ fg = t.wire_dim, bg = bg },
+
+    bar_fill     = S{ fg = t.acid, bg = bg },
+    bar_err      = S{ fg = t.crimson, bg = bg },
+    bar_empty    = S{ fg = t.wire_dim, bg = bg },
+    bar_stale    = S{ fg = t.amber, bg = bg },
+    bar_done     = S{ fg = t.cyan, bg = bg },
+
+    sel_row      = S{ fg = t.ink_primary, bg = t.bg_sel_focus },
+    sel_row_bold = S{ fg = t.ink_primary, bg = t.bg_sel_focus, bold = true },
+    sel_dim      = S{ fg = t.ink_secondary, bg = t.bg_sel_focus },
+    sel_rail     = S{ fg = t.cyan, bg = t.bg_sel_focus, bold = true },
+    sel_marks = {
+      working_hi  = S{ fg = t.acid, bg = t.bg_sel_focus, bold = true },
+      working_lo  = S{ fg = t.acid_dim, bg = t.bg_sel_focus },
+      blocked_hi  = S{ fg = t.crimson, bg = t.bg_sel_focus, bold = true },
+      blocked_lo  = S{ fg = t.amber, bg = t.bg_sel_focus, bold = true },
+      error       = S{ fg = t.crimson, bg = t.bg_sel_focus, bold = true },
+      done_unread = S{ fg = t.cyan, bg = t.bg_sel_focus, bold = true },
+      done        = S{ fg = t.cyan_dim, bg = t.bg_sel_focus },
+      muted       = S{ fg = t.ink_secondary, bg = t.bg_sel_focus },
+    },
+    agent = {},
+    agent_by_name = {},
+    hdr_agent = {},
+  }
+  p.state = {
+    blocked = p.warn_plain,
+    error   = p.err_plain,
+    working = p.working_dim,
+    done    = p.done_dim,
+    idle    = p.dim,
+    unknown = p.dim,
+  }
+  p.state_sel = {
+    blocked = p.warn,
+    error   = p.err,
+    working = p.working,
+    done    = p.done,
+    idle    = p.plain,
+    unknown = p.plain,
+  }
+  for i = 1, 6 do
+    local c = t.fallback_agents[i]
+    p.agent[i] = {
+      normal    = S{ fg = c, bg = bg, bold = true },
+      underline = S{ fg = c, bg = bg, bold = true, underline = true },
+      pill      = S{ fg = ink_on_neon, bg = c, bold = true },
+      edge      = S{ fg = c, bg = bg },
+    }
+    p.hdr_agent[i] = S{ fg = c, bg = t.bg_chrome, bold = true }
+  end
+  for name, c in pairs(t.agents) do
+    p.agent_by_name[name] = {
+      normal    = S{ fg = c, bg = bg, bold = true },
+      underline = S{ fg = c, bg = bg, bold = true, underline = true },
+      pill      = S{ fg = ink_on_neon, bg = c, bold = true },
+      edge      = S{ fg = c, bg = bg },
+      dock      = S{ fg = c, bg = t.bg_chrome, bold = true },
+      hex       = c,
+    }
+  end
+  return p
+end
+
+local palettes = {
+  auto  = build_cyber_palette(theme.tokens("auto")),
+  dark  = build_cyber_palette(theme.tokens("dark")),
+  light = build_cyber_palette(theme.tokens("light")),
+  ansi  = build_ansi_palette(),
+}
+local active_scheme = theme.DEFAULT_SCHEME
+local P = palettes[active_scheme]
 local MSG_P = P
+
+local function activate_palette(scheme)
+  active_scheme = theme.normalize_scheme(scheme)
+  P = palettes[active_scheme]
+  MSG_P = P
+  return P
+end
 
 -- Keep the same CLI ANSI slots in the roster, activity feed, and Dev strip.
 local AGENT_ANSI = {
@@ -207,6 +383,8 @@ local function agent_ansi_index(agent, state)
 end
 
 local function agent_style(agent, variant)
+  local named = P.agent_by_name and P.agent_by_name[agent]
+  if named then return named[variant or "normal"] end
   return P.agent[agent_ansi_index(agent)][variant or "normal"]
 end
 
@@ -231,23 +409,6 @@ local QUEEN = {
   "....oooo....",
   "............",
 }
-local QUEEN_COLORS = (function()
-  local gold_adapt = { light = 3, dark = 11 }
-  local gold = 3
-  local gold_hi = 11
-  local ruby = { light = 1, dark = 9 }
-  local blush = { light = 5, dark = 13 }
-  local ink = 0
-  local wing = { light = 6, dark = 14 }
-  local edge = { light = 4, dark = 6 }
-  return {
-    g = gold_adapt, c = gold, r = ruby,
-    h = gold, H = gold_hi, m = gold, s = gold,
-    k = ink, o = ink, E = ink, b = blush,
-    w = wing, e = edge,
-  }
-end)()
-
 -- Short Dev strips need a whole crown, not a crop of the six-row queen.
 local queen_sprites = {
   [6] = QUEEN,
@@ -262,21 +423,26 @@ local queen_sprites = {
   [3] = { "g.g.g.", "ccrcc.", "hHhkwe", "hEhkmo", "hbmks.", ".sso.." },
 }
 local queen_cells = {}
-local function ensure_queen_cells(rows)
-  if queen_cells[rows] then return queen_cells[rows] end
+local function ensure_queen_cells(rows, scheme)
+  local sc = theme.normalize_scheme(scheme or active_scheme)
+  local key = sc .. ":" .. tostring(rows)
+  if queen_cells[key] then return queen_cells[key] end
+  local palette = theme.queen_colors(sc)
+  local pal = palettes[sc] or palettes.auto
+  local canvas_bg = pal.is_cyber and pal.tokens.bg_void or nil
   local sprite, cells = queen_sprites[rows], {}
   for row = 1, rows do
     local upper, lower = sprite[2 * row - 1], sprite[2 * row]
     for col = 1, #upper do
-      local a = QUEEN_COLORS[upper:sub(col, col)]
-      local b = QUEEN_COLORS[lower:sub(col, col)]
+      local a = palette[upper:sub(col, col)]
+      local b = palette[lower:sub(col, col)]
       if a or b then
         local ch = color_key(a) == color_key(b) and "█" or (a and "▀" or "▄")
-        cells[#cells + 1] = { col - 1, row - 1, cached_style(a or b, a and b or nil, false, false)(ch) }
+        cells[#cells + 1] = { col - 1, row - 1, cached_style(a or b, (a and b) or canvas_bg, false, false)(ch) }
       end
     end
   end
-  queen_cells[rows] = cells
+  queen_cells[key] = cells
   return cells
 end
 
@@ -285,7 +451,7 @@ local function draw_queen(inst, frame, x, y, rows)
     inst.images[#inst.images + 1] = { agent = "queen", pose = 1, x = x, y = y, cols = rows * 2, rows = rows }
     return
   end
-  local cells = ensure_queen_cells(rows)
+  local cells = ensure_queen_cells(rows, active_scheme)
   for i = 1, #cells do
     local c = cells[i]
     frame:print(x + c[1], y + c[2], c[3])
@@ -298,21 +464,43 @@ local bee_cache = {}
 local function member_bee(agent, state, frame)
   local flying = state == "working" or state == "blocked"
   local down = flying and frame == 1
-  local key = table.concat({ agent, state, down and "1" or "0" }, "|")
+  local sc = active_scheme
+  local key = table.concat({ sc, agent, state, down and "1" or "0" }, "|")
   if bee_cache[key] then return bee_cache[key] end
 
-  local idx = agent_ansi_index(agent, state)
   local quiet = state == "idle" or state == "unknown"
-  local body = idx
-  local hi = quiet and idx or (idx + 8)
-  local ink = 0
-  local wing = { light = 6, dark = 14 }
-  local edge = { light = 4, dark = 6 }
+  local body, hi, ink, wing, edge, canvas_bg
+  if P.is_cyber then
+    local t = P.tokens
+    canvas_bg = t.bg_void
+    local named = (t.bee_agents and t.bee_agents[agent]) or t.agents[agent]
+    if state == "error" then
+      body = t.crimson
+      hi = t.bee_err_hi
+    elseif state == "unknown" then
+      body = t.cyan_dim
+      hi = t.cyan
+    else
+      local idx = agent_ansi_index(agent, state)
+      body = named or (t.fallback_bee_agents and t.fallback_bee_agents[idx]) or t.fallback_agents[idx]
+      hi = quiet and t.ink_muted or body
+    end
+    ink = t.bee_ink
+    wing = t.cyan
+    edge = t.cyan_dim
+  else
+    local idx = agent_ansi_index(agent, state)
+    body = idx
+    hi = quiet and idx or (idx + 8)
+    ink = 0
+    wing = { light = 6, dark = 14 }
+    edge = { light = 4, dark = 6 }
+  end
   local function cell(ch, fg, back, is_dim)
-    return cached_style(fg, back, false, is_dim)(ch)
+    return cached_style(fg, back or canvas_bg, false, is_dim)(ch)
   end
   local blank = cell(" ")
-  local tip_l = cell("▖", nil, nil, true)
+  local tip_l = cell("▖", P.is_cyber and P.tokens.ink_muted or nil, nil, true)
   local top = { blank, tip_l, tip_l, cell("▟", wing), cell("▜", edge), blank }
   if down then
     top[4], top[5], top[6] = cell("▄", wing), cell("▄", edge), cell("▖", edge)
@@ -320,16 +508,16 @@ local function member_bee(agent, state, frame)
     top[4], top[5] = cell("▄", edge), cell("▄", wing)
   end
   local face = state == "idle" and "▄" or "▖"
-  if state == "idle" then top[1] = cell("z", nil, nil, true) end
+  if state == "idle" then top[1] = cell("z", P.is_cyber and P.tokens.ink_muted or nil, nil, true) end
   local middle = {
     cell("▗", body, nil, quiet), cell(face, ink, hi), cell("▘", hi, body),
-    cell("█", ink, ink), cell("█", body, body, quiet), cell("▖", nil, nil, true),
+    cell("█", ink, ink), cell("█", body, body, quiet), cell("▖", P.is_cyber and P.tokens.ink_muted or nil, nil, true),
   }
   local bottom = { blank, cell("▀", body, nil, true), cell("▀", body, nil, true), cell("▀", ink), cell("▀", body, nil, true), blank }
   if state == "error" then
     top = { blank, cell("▄", body, nil, true), cell("▄", body, nil, true), cell("▄", ink), cell("▄", body, nil, true), blank }
-    middle[1], middle[2], middle[3], middle[6] = cell("▝", body, nil, quiet), cell("▘", ink, hi), cell("▖", hi, body), cell("▘", nil, nil, true)
-    bottom = { blank, cell("▘", nil, nil, true), cell("▘", nil, nil, true), cell("▜", wing), cell("▟", edge), blank }
+    middle[1], middle[2], middle[3], middle[6] = cell("▝", body, nil, quiet), cell("▘", ink, hi), cell("▖", hi, body), cell("▘", P.is_cyber and P.tokens.ink_muted or nil, nil, true)
+    bottom = { blank, cell("▘", P.is_cyber and P.tokens.ink_muted or nil, nil, true), cell("▘", P.is_cyber and P.tokens.ink_muted or nil, nil, true), cell("▜", wing), cell("▟", edge), blank }
   end
   local bee = { top, middle, bottom }
   bee_cache[key] = bee
@@ -338,7 +526,7 @@ end
 
 local mark_cache = {}
 local function state_mark(state, anim_frame, unread, is_sel)
-  local key = (state or "unknown") .. (anim_frame == 1 and "1" or "0") .. (unread and "u" or "_") .. (is_sel and "s" or "_")
+  local key = active_scheme .. "|" .. (state or "unknown") .. (anim_frame == 1 and "1" or "0") .. (unread and "u" or "_") .. (is_sel and "s" or "_")
   local cached = mark_cache[key]
   if cached then return cached end
   local out
@@ -820,6 +1008,7 @@ local function get_or_init_instance(b)
     mode = "wide",
     detail_open = false,
     help_open = false,
+    scheme = theme.normalize_scheme(opts and opts.scheme or theme.DEFAULT_SCHEME),
     msg_scroll = 0,
     msg_max_scroll = 0,
     msg_expanded = false,
@@ -1932,6 +2121,7 @@ local function make_snapshot(inst)
     vt_pan_y = inst.vt_pan_y,
     detail_open = inst.detail_open,
     help_open = inst.help_open == true,
+    scheme = inst.scheme or theme.DEFAULT_SCHEME,
     msg_scroll = inst.msg_scroll or 0,
     msg_scrolled = (inst.msg_scroll or 0) > 0,
     msg_max_scroll = inst.msg_max_scroll or 0,
@@ -2415,28 +2605,46 @@ end
 -- left and use compact counts if the full labels would crowd it out.
 local function dev_summary_line(inst, ui, title)
   local w = ui.width
+  if P.is_cyber then ui:fill(P.chrome) end
+  local err_st = P.is_cyber and P.hdr_err or P.err
+  local acc_st = P.is_cyber and P.hdr_accent or P.accent
+  local wire_st = P.is_cyber and P.wire_chrome or P.rule
+  local pad = w >= 24 and 1 or 0
+  local x0, x_right, iw = 1 + pad, w - pad, w - 2 * pad
   if inst.notice then
-    ui:print(1, 1, P.err(trunc(inst.notice, w)))
+    ui:print(x0, 1, err_st(trunc(inst.notice, iw)))
     return
   end
   local label = "♛ " .. title
-  local room = w - math.min(20, rex.text.width(label)) - 2
+  local room = iw - math.min(20, rex.text.width(label)) - 2
   local compact = rex.text.width(counts_text(inst.counts)) > room
   local runs = counts_runs(inst.counts, compact, compact)
+  if P.is_cyber then
+    local mapped = {}
+    for _, r in ipairs(runs) do
+      local st = r[2]
+      if st == P.warn then st = P.hdr_warn
+      elseif st == P.working_dim or st == P.working then st = P.hdr_work
+      elseif st == P.done_dim or st == P.done then st = P.hdr_done
+      else st = P.hdr_dim end
+      mapped[#mapped + 1] = { r[1], st }
+    end
+    runs = mapped
+  end
   local size = 0
   for _, run in ipairs(runs) do size = size + rex.text.width(run[1]) end
   if size > room and inst.session_label ~= "" then
     label = "♛ " .. inst.session_label
-    room = w - math.min(7, rex.text.width(label)) - 2
+    room = iw - math.min(7, rex.text.width(label)) - 2
   end
   if size > room then
-    ui:print(1, 1, P.accent(fit(label, w)))
+    ui:print(x0, 1, acc_st(fit(label, iw)))
     return
   end
-  local pos = ui:print(1, 1, P.accent(fit(label, w - size - 2)))
-  local gap = w - size - pos - 1
-  if gap > 0 then ui:print(pos + 1, 1, P.rule(string.rep("─", gap))) end
-  print_runs(ui, w - size + 1, 1, size, runs)
+  local pos = ui:print(x0, 1, acc_st(fit(label, iw - size - 2)))
+  local gap = (x_right - size) - pos - 1
+  if gap > 0 then ui:print(pos + 1, 1, wire_st(string.rep(P.is_cyber and "┄" or "─", gap))) end
+  print_runs(ui, x_right - size + 1, 1, size, runs)
 end
 
 local function render_header(inst, ui)
@@ -2458,20 +2666,29 @@ local function render_header(inst, ui)
   local available = w - x + 1
   local suffix = (not empty and not inst.notice and (available >= 25 or inst.dev_main and available >= 14))
     and "  [live]" or ""
+  local live_st = (inst.anim_frame == 1) and P.working_dim or P.working
   local room = available - 6 - rex.text.width(suffix)
   local stacked = inst.dev_main and h >= 3 and room < 2 + rex.text.width(title)
-  if inst.dev_main then y = 1 + math.max(0, math.floor((h - (stacked and 3 or 2)) / 2)) end
+  if inst.dev_main then
+    local want_bar = (not empty and not inst.notice and h >= 5 and available >= 12)
+    local block_h = (stacked and 3 or 2) + (want_bar and 1 or 0)
+    y = 1 + math.max(0, math.floor((h - block_h) / 2))
+  end
+  local is_counts = not empty and not inst.notice
+  local message = inst.notice or (empty and empty_msg or counts_text(inst.counts))
+  if y >= h and inst.notice then
+    ui:print(x, y, P.err(trunc(message, available)))
+    return rows > 0 and rows or math.min(h, 2)
+  end
   if stacked then
-    ui:print(x, y, P.accent("Agents"), P.working_dim(suffix))
+    ui:print(x, y, P.accent("Agents"), live_st(suffix))
     y = y + 1
     ui:print(x, y, P.strong(fit(title, available)))
   elseif inst.dev_main and h < 3 then
     ui:print(x, y, P.accent(fit("♛ " .. title, available)))
   else
-    ui:print(x, y, P.accent("Agents"), P.strong(fit("  " .. title, room)), P.working_dim(suffix))
+    ui:print(x, y, P.accent("Agents"), P.strong(fit("  " .. title, room)), live_st(suffix))
   end
-  local is_counts = not empty and not inst.notice
-  local message = inst.notice or (empty and empty_msg or counts_text(inst.counts))
   local compact_counts, space_only = false, false
   if is_counts and rex.text.width(message) > available then
     compact_counts = true
@@ -2491,8 +2708,25 @@ local function render_header(inst, ui)
       local style = inst.notice and P.err or P.dim
       ui:print(x, y + 1, style(trunc(message, available)))
     end
-  elseif inst.notice then
-    ui:print(x, y, P.err(trunc(inst.notice, w - x + 1)))
+  end
+  if inst.dev_main and is_counts and h >= 5 and y + 2 <= h and available >= 12 then
+    local bar_w = math.min(10, math.max(5, available - 10))
+    local segs = theme.activity_bar(inst.counts, bar_w)
+    local cx = x
+    for _, seg in ipairs(segs) do
+      local st = P.bar_empty
+      if seg.role == "blocked" then st = P.bar_stale
+      elseif seg.role == "error" then st = P.bar_err
+      elseif seg.role == "working" then st = P.bar_fill
+      elseif seg.role == "done" then st = P.bar_done end
+      cx = ui:print(cx, y + 2, st(seg.ch))
+    end
+    if cx + 2 <= w then
+      local c = inst.counts
+      local active_n = (c.needs_action or 0) + (c.working or 0)
+      local tag = string.format(" %d/%d", active_n, #inst.items)
+      ui:print(cx, y + 2, P.dim(fit(tag, w - cx + 1)))
+    end
   end
   if empty and rows > 0 and not inst.dev_main then
     ui:print(x, y + 2, P.dim(trunc("pi · agy · codex · claude · opencode · grok", w - x + 1)))
@@ -2517,17 +2751,20 @@ end
 
 local function draw_dev_strip(inst, ui, sel)
   inst.hit_rows = {}
+  if P.is_cyber then ui:fill(P.canvas) end
   local n = #inst.items
   if n == 0 then render_header(inst, ui); return end
   local grid = dev.grid(inst)
-  local left, top, w, h = grid.left, grid.top, grid.width, grid.height
+  local div_x, left, top, w, h = grid.div or 0, grid.left, grid.top, grid.width, grid.height
   if top > 0 then
     local header = ui:cut_top(top)
     dev_summary_line(inst, header, (header_title(inst)))
-  elseif left > 0 then
-    local header = ui:cut_left(left - 2)
+  elseif div_x > 0 then
+    local header = ui:cut_left(div_x - 2)
     render_header(inst, header)
-    for row = 1, h do ui:print(left, row, P.rule("│")) end
+    local div_st = P.is_cyber and P.wire_glow or P.rule
+    local div_ch = P.is_cyber and "┃" or "│"
+    for row = 1, h do ui:print(div_x, row, div_st(div_ch)) end
   end
   local cols, rows, mode = grid.columns, grid.rows, grid.mode
   local width = math.floor(w / cols)
@@ -2547,6 +2784,7 @@ local function draw_dev_strip(inst, ui, sel)
   local used_rows = math.ceil((last - first + 1) / cols) * rows
   local y0 = top > 0 and (top + 1)
     or (1 + math.max(0, math.floor((h - (has_footer and 1 or 0) - used_rows) / 2)))
+  local arrow_y_bot = y0 + (visible - 1) * rows + rows - 1
   for i = first, last do
     local it = inst.items[i]
     local name = it.agent
@@ -2576,9 +2814,11 @@ local function draw_dev_strip(inst, ui, sel)
       else
         ui:print(st_x, y + CARD_ROWS, mark)
       end
-      local label = trunc(name, width - suffix_w) .. trunc(suffix, width)
-      if selected and rex.text.width(label) + 2 <= width then label = " " .. label .. " " end
-      local label_x = x + math.floor((width - rex.text.width(label)) / 2)
+      local reserve_arrow = (last < n and i == last and x + width - 1 >= ui.width and y + CARD_ROWS + 1 == arrow_y_bot) and 1 or 0
+      local lbl_budget = math.max(1, width - reserve_arrow)
+      local label = trunc(name, lbl_budget - suffix_w) .. trunc(suffix, lbl_budget)
+      if selected and rex.text.width(label) + 2 <= lbl_budget then label = " " .. label .. " " end
+      local label_x = x + math.floor((lbl_budget - rex.text.width(label)) / 2)
       ui:print(label_x, y + CARD_ROWS + 1, agent_style(name, variant)(label))
     elseif mode == "side" then
       local bx = x + 1
@@ -2589,12 +2829,16 @@ local function draw_dev_strip(inst, ui, sel)
       local right_edge = x + width - gap
       local text_x = bx + BEE_WIDTH + 1
       local room = math.max(0, right_edge - text_x)
-      -- The scroll arrows share the last column with the outermost card.
-      local label_room = room - (right_edge > ui.width and first > 1 and y == y0 and 1 or 0)
+      local at_right = (x + width - 1 >= ui.width)
+      -- Keep a 1-column margin before the scroll arrows at col ui.width.
+      local label_room = room
+      if at_right and first > 1 and y == y0 then
+        label_room = math.max(0, math.min(room, ui.width - text_x - 1))
+      end
       local label = trunc(name, label_room - suffix_w) .. trunc(suffix, label_room)
       if selected and rex.text.width(label) + 2 <= label_room then label = " " .. label .. " " end
       ui:print(text_x, y, agent_style(name, variant)(label))
-      local mark_x = width >= 17 and text_x or (bx + BEE_WIDTH)
+      local mark_x = width >= 16 and text_x or (bx + BEE_WIDTH)
       local st_room = math.max(0, right_edge - mark_x - 2)
       local st_fit = trunc(status, st_room)
       if st_fit ~= "" then
@@ -2603,16 +2847,25 @@ local function draw_dev_strip(inst, ui, sel)
         ui:print(mark_x, y + 1, mark)
       end
       if it.kind and it.kind ~= "" and room >= 3 then
-        local kind_room = room - (right_edge > ui.width and last < n and i == last and 1 or 0)
+        local kind_room = room
+        if at_right and last < n and i == last then
+          kind_room = math.max(0, math.min(room, ui.width - text_x - 1))
+        end
         ui:print(text_x, y + 2, (selected and P.warn or P.warn_plain)(trunc(it.kind, kind_room)))
       end
     else
       if selected then ui:print(x, y, P.accent("›"))
       elseif is_active then ui:print(x, y, P.working("◆")) end
       ui:print(x + 1, y, mark)
-      local label_x = x + (width >= 12 and 3 or 2)
       local gap = width >= 14 and 1 or 0
-      local avail = math.max(0, x + width - gap - label_x)
+      local right_lim = x + width - gap
+      local has_arrow_here = (x + width - 1 >= ui.width)
+        and ((first > 1 and y == y0) or (last < n and y == arrow_y_bot))
+      if has_arrow_here then
+        right_lim = math.min(right_lim, ui.width - 1)
+      end
+      local label_x = x + (width >= 12 and 3 or 2)
+      local avail = math.max(0, right_lim - label_x)
       local st_w = rex.text.width(status)
       if avail >= 8 then
         local full_w = rex.text.width(name) + suffix_w
@@ -2620,60 +2873,166 @@ local function draw_dev_strip(inst, ui, sel)
           or math.min(full_w, math.max(4, avail - st_w - 1))
         local st_budget = math.max(0, avail - name_budget - 1)
         local label = trunc(name, name_budget - suffix_w) .. trunc(suffix, name_budget)
-        if selected and rex.text.width(label) + 2 + 1 + st_w <= avail then label = " " .. label .. " " end
-        local pos = ui:print(label_x, y, agent_style(name, variant)(label))
-        local st_fit = trunc(status, math.min(st_budget, math.max(0, x + width - gap - (pos + 1))))
+        local draw_x = label_x
+        if selected and draw_x > x + 2 and rex.text.width(label) + 2 + 1 + st_w <= right_lim - (x + 2) then
+          label = " " .. label .. " "
+          draw_x = x + 2
+        elseif selected and rex.text.width(label) + 2 + 1 + st_w <= avail then
+          label = " " .. label .. " "
+        end
+        local pos = ui:print(draw_x, y, agent_style(name, variant)(label))
+        local st_fit = trunc(status, math.min(st_budget, math.max(0, right_lim - (pos + 1))))
         if st_fit ~= "" then ui:print(pos + 1, y, st_style(st_fit)) end
       else
         local label = trunc(name, avail - suffix_w) .. trunc(suffix, avail)
-        if selected and rex.text.width(label) + 2 <= avail then label = " " .. label .. " " end
-        ui:print(label_x, y, agent_style(name, variant)(label))
+        local draw_x = label_x
+        if selected and draw_x > x + 2 and rex.text.width(label) + 2 <= right_lim - (x + 2) then
+          label = " " .. label .. " "
+          draw_x = x + 2
+        elseif selected and rex.text.width(label) + 2 <= avail then
+          label = " " .. label .. " "
+        end
+        ui:print(draw_x, y, agent_style(name, variant)(label))
       end
     end
     inst.hit_rows[#inst.hit_rows + 1] = { x1 = x, y1 = y, x2 = x + width - 1, y2 = y + rows - 1, block_id = it.block_id }
   end
-  if mode ~= "text" then
-    if first > 1 then ui:print(ui.width, y0, P.accent("↑")) end
-    if last < n then ui:print(ui.width, y0 + (visible - 1) * rows + 2, P.accent("↓")) end
+  if first > 1 then ui:print(ui.width, y0, P.accent("↑")) end
+  if last < n then
+    local down_y = arrow_y_bot
+    if mode == "text" and first > 1 and down_y == y0 then
+      ui:print(ui.width, y0, P.accent("↕"))
+    else
+      ui:print(ui.width, down_y, P.accent("↓"))
+    end
   end
   if has_footer then
     local it = inst.items[sel]
     local loc = it.window_named and it.window_label or it.cwd_base
-    print_runs(ui, left + 1, ui.height, w, {
-      { string.format(" %d/%d  ", sel, n), P.dim },
-      { it.agent, agent_style(it.agent, "normal") },
-      { " · ", P.dim },
-      { loc, P.plain },
-      { " · ", P.dim },
-      { it.state, P.state[it.state] or P.dim },
-    })
-  elseif inst.notice and left == 0 and top == 0 then
-    ui:print(1, ui.height, P.err(trunc(inst.notice, w)))
+    local foot_x = div_x > 0 and (div_x + 1) or 1
+    local foot_w = ui.width - foot_x + 1
+    if P.is_cyber then
+      ui:print(foot_x, ui.height, P.chrome(string.rep(" ", foot_w)))
+    end
+    local f_dim = P.is_cyber and P.hdr_dim or P.dim
+    local f_plain = P.is_cyber and P.hdr_sec or P.plain
+    local f_agent = agent_style(it.agent, "normal")
+    if P.is_cyber then
+      local named = P.agent_by_name and P.agent_by_name[it.agent]
+      f_agent = named and named.dock or P.hdr_agent[agent_ansi_index(it.agent, it.state)]
+    end
+    local f_state = P.state[it.state] or f_dim
+    if P.is_cyber then
+      if it.exited or it.state == "error" then f_state = P.hdr_err
+      elseif it.state == "blocked" then f_state = P.hdr_warn
+      elseif it.state == "working" then f_state = P.hdr_work
+      elseif it.state == "done" then f_state = P.hdr_done
+      else f_state = P.hdr_dim end
+    end
+    local runs = {
+      { string.format(" %d/%d  ", sel, n), f_dim },
+      { it.agent, f_agent },
+      { " · ", f_dim },
+      { loc, f_plain },
+      { " · ", f_dim },
+      { it.exited and "exited" or it.state, f_state },
+    }
+    local left_end = print_runs(ui, foot_x, ui.height, foot_w, runs)
+    local hint = "[↵] jack-in "
+    local hint_w = rex.text.width(hint)
+    if P.is_cyber and foot_w >= 42 and left_end + hint_w + 1 <= ui.width then
+      ui:print(ui.width - hint_w + 1, ui.height, P.hdr_accent(hint))
+    end
+  elseif inst.notice and div_x == 0 and top == 0 then
+    ui:print(1, ui.height, P.is_cyber and P.canvas(string.rep(" ", ui.width)) or string.rep(" ", ui.width))
+    ui:print(1, ui.height, P.err(trunc(inst.notice, ui.width)))
   end
 end
 
 local function draw_dev_view(inst, ui)
+  if P.is_cyber then ui:fill(P.canvas) end
   local it = inst.items[1]
   local vt = it and inst.vt_cache[it.block_id]
   inst.msg_rect = nil
-  if inst.interact and it then
+  local dock_ok = inst.interact and it
+  if dock_ok then
     inst.msg_rect = { x1 = 1, y1 = 1, w = ui.width, h = ui.height - 1 }
-    if vt then vt_mod.render(ui, vt.frame, inst.msg_rect, vt.sx, vt.sy, { show_cursor = true }) end
+    if vt then
+      local vt_opts = { show_cursor = true }
+      if P.is_cyber then
+        vt_opts.canvas_style = P.canvas
+        vt_opts.default_fg = P.tokens.ink_primary
+        vt_opts.default_bg = P.tokens.bg_void
+      end
+      vt_mod.render(ui, vt.frame, inst.msg_rect, vt.sx, vt.sy, vt_opts)
+    end
+  elseif ui.height >= 3 then
+    local mid = math.max(1, math.floor((ui.height - 1) / 2))
+    local msg = "✕ " .. (inst.notice or "Agent unavailable")
+    local mw = rex.text.width(msg)
+    local mx = math.max(1, math.floor((ui.width - mw) / 2) + 1)
+    ui:print(mx, mid, P.err(trunc(msg, ui.width)))
+    if mid + 1 < ui.height then
+      local sub = "Press Ctrl+] to return to Agents strip"
+      local sw = rex.text.width(sub)
+      local sx = math.max(1, math.floor((ui.width - sw) / 2) + 1)
+      ui:print(sx, mid + 1, P.dim(trunc(sub, ui.width)))
+    end
   end
-  local runs = {
-    { " Ctrl+]", P.accent },
-    { " Agents", P.strong },
-    { "  ·  ", P.dim },
-  }
-  if inst.interact and it then
-    local loc = it.window_named and it.window_label or it.cwd_base
-    runs[#runs + 1] = { it.agent, agent_style(it.agent, "normal") }
-    runs[#runs + 1] = { " · ", P.dim }
-    runs[#runs + 1] = { loc, P.plain }
+  local dock_bg = dock_ok and P.dock_bg or P.dock_err_bg
+  if P.is_cyber then
+    ui:print(1, ui.height, dock_bg(string.rep(" ", ui.width)))
+  end
+  local runs
+  if P.is_cyber then
+    if dock_ok then
+      local loc = it.window_named and it.window_label or it.cwd_base
+      local named = P.agent_by_name and P.agent_by_name[it.agent]
+      local a_st = named and named.dock or P.hdr_agent[agent_ansi_index(it.agent, it.state)]
+      local pulse = (inst.anim_frame == 1) and P.dock_ok_dim or P.dock_ok
+      runs = {
+        { "◢", P.dock_key_edge },
+        { " Ctrl+] ", P.dock_key_body },
+        { "◤", P.dock_key_edge },
+        { " Agents ", P.dock_label },
+        { "┃ ", P.wire_chrome },
+        { "● LINKED ", pulse },
+        { it.agent, a_st },
+        { " // ", P.dock_dim },
+        { loc, P.dock_bg },
+      }
+    else
+      runs = {
+        { "◢", P.dock_err_key_edge },
+        { " Ctrl+] ", P.dock_err_key_body },
+        { "◤", P.dock_err_key_edge },
+        { " Agents ", P.dock_err_label },
+        { "┃ ", P.dock_err_wire },
+        { "✕ " .. (inst.notice or "LINK LOST"), P.dock_err },
+      }
+    end
   else
-    runs[#runs + 1] = { inst.notice or "Agent unavailable", P.err }
+    runs = {
+      { " Ctrl+]", P.accent },
+      { " Agents", P.strong },
+      { "  ·  ", P.dim },
+    }
+    if dock_ok then
+      local loc = it.window_named and it.window_label or it.cwd_base
+      runs[#runs + 1] = { it.agent, agent_style(it.agent, "normal") }
+      runs[#runs + 1] = { " · ", P.dim }
+      runs[#runs + 1] = { loc, P.plain }
+    else
+      runs[#runs + 1] = { " " .. (inst.notice or "Agent unavailable") .. " ", P.dock_err }
+    end
   end
-  print_runs(ui, 1, ui.height, ui.width, runs)
+  local end_x = print_runs(ui, 1, ui.height, ui.width, runs)
+  if P.is_cyber and dock_ok then
+    local hint = "[Esc in strip → exit] "
+    if ui.width >= 68 and end_x + rex.text.width(hint) + 2 <= ui.width then
+      ui:print(ui.width - rex.text.width(hint) + 1, ui.height, P.dock_dim(hint))
+    end
+  end
 end
 
 local function render_card(inst, ui, x, y, width, it, selected, now)
@@ -2687,15 +3046,23 @@ local function render_card(inst, ui, x, y, width, it, selected, now)
 
   local text_x, room = x + CARD_TEXT, width - CARD_TEXT - 1
   local name = trunc(it.agent, room)
-  local meta_st = selected and P.plain or P.dim
+  local meta_st = selected and (P.is_cyber and P.sel_dim or P.plain) or P.dim
   local tab = item_location(inst, it)
-  local rest = room - rex.text.width(name)
-  local tail = (tab ~= "" and rest >= 4) and " · " .. trunc(tab, rest - 3) or ""
   if selected then
-    local used_w = rex.text.width(name) + rex.text.width(tail)
+    local pill_name = (P.is_cyber and rex.text.width(name) + 2 <= room) and (" " .. name .. " ") or name
+    local rest = room - rex.text.width(pill_name)
+    local tail = (tab ~= "" and rest >= 4) and " · " .. trunc(tab, rest - 3) or ""
+    local used_w = rex.text.width(pill_name) + rex.text.width(tail)
     local pad = (room > used_w) and string.rep(" ", room - used_w) or ""
-    ui:print(text_x, y, P.sel_row_bold(name), P.sel_row(tail .. pad))
+    local name_st = P.is_cyber and (P.agent_by_name and P.agent_by_name[it.agent] and P.agent_by_name[it.agent].pill or P.sel_row_bold) or P.sel_row_bold
+    if P.is_cyber then
+      ui:print(text_x, y, name_st(pill_name), P.sel_row(tail .. pad))
+    else
+      ui:print(text_x, y, P.sel_row_bold(name), P.sel_row(tail .. pad))
+    end
   else
+    local rest = room - rex.text.width(name)
+    local tail = (tab ~= "" and rest >= 4) and " · " .. trunc(tab, rest - 3) or ""
     ui:print(text_x, y, agent_style(it.agent, "normal")(name), meta_st(tail))
   end
 
@@ -2776,8 +3143,13 @@ local function render_activity(inst, ui, y, rows, sel_idx)
     local s_dim = selected and P.sel_row or P.dim
     local s_agent = selected and P.sel_row_bold or agent_style(it.agent, "normal")
     local s_msg = selected and P.sel_row_bold or P.dim
-    local num = string.format("%s #%" .. digits .. "d  ", selected and "›" or " ", i)
-    local x = ui:print(1, line, s_num(num))
+    local rest_num = string.format(" #%" .. digits .. "d  ", i)
+    local x
+    if selected and P.is_cyber then
+      x = ui:print(1, line, P.sel_rail("┃"), s_num(rest_num))
+    else
+      x = ui:print(1, line, s_num((selected and "›" or " ") .. rest_num))
+    end
     if w >= 36 then
       local time = it.updated_at_sec and os.date("%H:%M", it.updated_at_sec) or "--:--"
       x = ui:print(x, line, s_dim(time .. "  "))
@@ -3563,16 +3935,18 @@ local function render_message(inst, ui, y, index)
 end
 
 local function render_help(ui)
+  if P.is_cyber then ui:fill(P.canvas) end
   local items = {
     { "←→ / h l / j k", "Select previous / next agent" },
     { "↑ / ↓", "Move between card rows" },
     { "Enter / Dbl-click", "Jump to target pane" },
     { "[ ] / PgUp PgDn", "Scroll replies & steps by line / page" },
     { "e", "Expand / collapse tools & thinking" },
+    { "c", "Cycle theme (auto / dark / light / ansi)" },
     { "d / x / r", "Details / dismiss / refresh" },
     { "? / Esc / q", "Help / back / close pane" },
   }
-  ui:print(1, 1, P.accent("Agents — Shortcuts"))
+  ui:print(1, 1, P.accent(fit("Agents — Shortcuts", ui.width)))
   divider(ui, 2)
   local y = 3
   for _, it in ipairs(items) do
@@ -3589,6 +3963,7 @@ end
 local function render_board(inst, ui, sel_idx)
   local h, w = ui.height, ui.width
   inst.hit_rows = {}
+  if P.is_cyber then ui:fill(P.canvas) end
   if h <= 0 or w <= 0 then inst.msg_rect = nil; return end
   if inst.help_open then
     inst.msg_rect = nil
@@ -3652,11 +4027,47 @@ local function render_footer(inst, ftr, w)
   if w >= 68 then hints[#hints + 1] = { key = "x", label = "clear" } end
   if w >= 74 then hints[#hints + 1] = { key = "?", label = "help" } end
   if w >= 80 then hints[#hints + 1] = { key = "r", label = "refresh" } end
+  if w >= 88 then hints[#hints + 1] = { key = "c", label = "theme" } end
   hints[#hints + 1] = { key = "q", label = "quit" }
-  ftr:hints(hints)
+  if P.is_cyber then
+    ftr:fill(P.chrome)
+    local function hint_width(it)
+      return rex.text.width(" " .. it.key .. " ") + 1 + rex.text.width(it.label)
+    end
+    local quit_it = hints[#hints]
+    local quit_w = hint_width(quit_it)
+    local drawn = {}
+    local used = 0
+    for i = 1, #hints - 1 do
+      local it = hints[i]
+      local sw = hint_width(it)
+      local gap_before = (#drawn > 0) and 1 or 0
+      -- Reserve room for `q quit` (plus 1 separator col) so quit is never dropped.
+      local need_with_quit = used + gap_before + sw + 1 + quit_w
+      if need_with_quit <= w then
+        drawn[#drawn + 1] = it
+        used = used + gap_before + sw
+      elseif i <= 2 and used + gap_before + sw <= w then
+        drawn[#drawn + 1] = it
+        used = used + gap_before + sw
+      end
+    end
+    local quit_gap = (#drawn > 0) and 1 or 0
+    if used + quit_gap + quit_w <= w then
+      drawn[#drawn + 1] = quit_it
+    end
+    local x = 1
+    for i, it in ipairs(drawn) do
+      if i > 1 then x = ftr:print(x, 1, P.chrome(" ")) end
+      x = ftr:print(x, 1, P.foot_key(" " .. it.key .. " "), P.chrome(" "), P.foot_label(it.label))
+    end
+  else
+    ftr:hints(hints)
+  end
 end
 
 draw_agents = function(inst, ui)
+  activate_palette(inst.scheme)
   if inst.dev_owner then
     draw_dev_view(inst, ui)
   elseif inst.dev_main then
@@ -4081,6 +4492,15 @@ local function toggle_expand(inst)
   inst.block:redraw()
 end
 
+local function sync_workspace_scheme(inst)
+  local panel = inst.workspace and instances[inst.workspace.block_id]
+  if panel and not panel.closed then
+    panel.scheme = inst.scheme
+    panel.render_seq = panel.render_seq + 1
+    panel.block:redraw()
+  end
+end
+
 local function handle_key(b, ev)
   if type(ev) ~= "table" then return false end
   local inst = get_or_init_instance(b)
@@ -4104,7 +4524,12 @@ local function handle_key(b, ev)
     end
     -- No hidden Message, interact or details modes on the short strip.
     if k_low ~= "enter" and k_low ~= "q" and k_low ~= "r" then
-      if k_low == "left" or k_low == "h" or k_low == "k" then move_selection(inst, -1)
+      if k_low == "c" and not ev.ctrl and not ev.alt and not ev.meta and not ev.super then
+        inst.scheme = theme.cycle_scheme(inst.scheme)
+        inst.render_seq = inst.render_seq + 1
+        sync_workspace_scheme(inst)
+        b:redraw()
+      elseif k_low == "left" or k_low == "h" or k_low == "k" then move_selection(inst, -1)
       elseif k_low == "right" or k_low == "l" or k_low == "j" then move_selection(inst, 1)
       elseif k_low == "up" then move_selection(inst, -1, true)
       elseif k_low == "down" then move_selection(inst, 1, true) end
@@ -4173,6 +4598,11 @@ local function handle_key(b, ev)
     elseif inst.scope == "all" and not inst.image_target then
       b:close()
     end
+    return true
+  elseif k_low == "c" and not ev.ctrl and not ev.alt and not ev.meta and not ev.super then
+    inst.scheme = theme.cycle_scheme(inst.scheme)
+    inst.render_seq = inst.render_seq + 1
+    b:redraw()
     return true
   elseif k_low == "x" then
     dismiss_item(inst)
@@ -4495,6 +4925,20 @@ bt.methods["image_frame"] = {
       msg_rect = inst.msg_rect,
       images = rex.json.array(inst.images or {}),
     }
+  end,
+}
+
+bt.methods["set_scheme"] = {
+  description = "Switch Agents color scheme between auto, dark, light, and ansi.",
+  args = { scheme = "string" },
+  run = function(b, args)
+    local inst = get_or_init_instance(b)
+    local next_scheme = theme.normalize_scheme(args and args.scheme)
+    inst.scheme = next_scheme
+    inst.render_seq = inst.render_seq + 1
+    sync_workspace_scheme(inst)
+    b:redraw()
+    return { ok = true, scheme = next_scheme }
   end,
 }
 

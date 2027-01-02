@@ -1,6 +1,7 @@
 -- Run in a Rex terminal with `rex do`. Lua block frames escape control bytes,
 -- so only this terminal writes Kitty graphics. The detached Agents block owns
 -- the layout, agent state, input handling and VT text, just like the text view.
+local theme_mod = dofile(rex.fs.script_dir() .. "/rexue_theme.lua")
 local initial_sid = assert(rex.session_id)
 local controller_sid = initial_sid
 local host_sid = initial_sid
@@ -18,6 +19,7 @@ local current_scheme = nil
 local cur_width, cur_height = nil, nil
 local last_detail_open = false
 local last_msg_expanded = false
+local last_scheme = theme_mod.DEFAULT_SCHEME
 local needs_redraw = false
 local ESC, ST = "\27", "\27\\"
 local function apc(command)
@@ -118,6 +120,11 @@ local function open_controller(sid_for_ctrl, wid_for_ctrl)
       session_id = sid_for_ctrl, block_id = bid, method = "toggle_expand",
     })
   end
+  if last_scheme and last_scheme ~= theme_mod.DEFAULT_SCHEME then
+    rex.call("block.method", {
+      session_id = sid_for_ctrl, block_id = bid, method = "set_scheme", args = { scheme = last_scheme },
+    })
+  end
   return bid
 end
 
@@ -140,6 +147,9 @@ local function migrate_controller(new_sid)
             old_selected = snap.selected_id
             if type(snap.detail_open) == "boolean" then last_detail_open = snap.detail_open end
             if type(snap.msg_expanded) == "boolean" then last_msg_expanded = snap.msg_expanded end
+            if type(snap.scheme) == "string" and snap.scheme ~= "" then
+              last_scheme = theme_mod.normalize_scheme(snap.scheme)
+            end
           end
         end
       end
@@ -335,7 +345,7 @@ local function enter_sequence(seq)
 end
 
 local function render(images, vt, frame, notice, width, height)
-  local output = { "\27[?2026h\27[H\27[2J", vt }
+  local output = { "\27[?2026h\27[0m\27[H\27[2J", vt }
   if images then
     output[#output + 1] = apc("a=d,d=A,q=2")
     for i, pos in ipairs(frame.images) do
@@ -348,7 +358,7 @@ local function render(images, vt, frame, notice, width, height)
     end
   end
   if notice and width and height then
-    output[#output + 1] = string.format("\27[%d;1H\27[2K\27[31m%s\27[0m", height, rex.text.truncate(notice, width, "…"))
+    output[#output + 1] = string.format("\27[%d;1H\27[0m\27[2K\27[1;31m %s\27[0m", height, rex.text.truncate(notice, math.max(1, width - 1), "…"))
   end
   output[#output + 1] = "\27[H\27[?2026l"
   io.write(table.concat(output))
@@ -367,6 +377,10 @@ local function run()
   end
   if not reply:find("_Gi=99;OK", 1, true) then images = nil end
   images_enabled = (images ~= nil)
+  local init_mode = reply:match("%?997;([12])n")
+  if init_mode then
+    current_scheme = init_mode == "2" and "light" or "dark"
+  end
   controller = assert(open_controller(controller_sid, window_id))
   if scope == "all" then
     ensure_attached_all()
@@ -382,7 +396,6 @@ local function run()
       end
     end
   end
-  theme(reply)
   local width, height, last, last_slots, last_seq, last_draw_seq, notice
   local next_size, next_draw = 0, 0
   while true do
@@ -396,7 +409,7 @@ local function run()
         controller_method("resize", { columns = width, rows = height })
         last, last_seq, last_draw_seq = nil, nil, nil
       end
-      next_size = now + 0.6
+      next_size = now + 0.2
     end
     if needs_redraw then
       last, last_seq, last_draw_seq = nil, nil, nil
@@ -569,10 +582,14 @@ local function run()
       elseif (snap and snap.scope == "all") or (not snap and scope == "all") then
         break
       end
-    elseif key and (#key > 1 or key:match("[hjklrdxe%[%]?]")) then
+    elseif key and (#key > 1 or key:match("[chjklrdxe%[%]?]")) then
       if key == "d" and not dev_main then last_detail_open = not last_detail_open end
       if key == "e" and not dev_main then last_msg_expanded = not last_msg_expanded end
       controller_method("write", { data = key })
+      if key == "c" then
+        local snap = controller_method("snapshot")
+        if snap and type(snap.scheme) == "string" then last_scheme = theme_mod.normalize_scheme(snap.scheme) end
+      end
       notice, last, last_seq, last_draw_seq = nil, nil, nil, nil
     end
   end

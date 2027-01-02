@@ -15,24 +15,37 @@ local function clear_style_cache_if_full()
   end
 end
 
-local function make_style(st)
-  if not st then return nil end
+local function color_key(c)
+  if c == nil then return "_" end
+  if type(c) == "table" then
+    return tostring(c.light or "") .. "/" .. tostring(c.dark or "")
+  end
+  return tostring(c)
+end
+
+local function make_style(st, default_fg, default_bg)
   if not (type(rex) == "table" and type(rex.tui) == "table" and type(rex.tui.style) == "function") then
     return nil
   end
-  local fg = st.fg
-  local bg = st.bg
-  local has_any = fg ~= nil or bg ~= nil or st.bold or st.dim or st.italic
-    or st.underline or st.strike or st.reverse
+  local fg = (st and st.fg ~= nil) and st.fg or default_fg
+  local bg = (st and st.bg ~= nil) and st.bg or default_bg
+  local bold = st and st.bold or false
+  local dim = st and st.dim or false
+  local italic = st and st.italic or false
+  local underline = st and st.underline or false
+  local strike = st and st.strike or false
+  local reverse = st and st.reverse or false
+  local has_any = fg ~= nil or bg ~= nil or bold or dim or italic
+    or underline or strike or reverse
   if not has_any then return nil end
   local key = table.concat({
-    tostring(fg or ""), tostring(bg or ""),
-    st.bold and "1" or "0",
-    st.dim and "1" or "0",
-    st.italic and "1" or "0",
-    st.underline and "1" or "0",
-    st.strike and "1" or "0",
-    st.reverse and "1" or "0",
+    color_key(fg), color_key(bg),
+    bold and "1" or "0",
+    dim and "1" or "0",
+    italic and "1" or "0",
+    underline and "1" or "0",
+    strike and "1" or "0",
+    reverse and "1" or "0",
   }, "|")
   local cached = style_cache[key]
   if cached ~= nil then
@@ -41,12 +54,12 @@ local function make_style(st)
   local spec = {}
   if fg ~= nil then spec.fg = fg end
   if bg ~= nil then spec.bg = bg end
-  if st.bold then spec.bold = true end
-  if st.dim then spec.dim = true end
-  if st.italic then spec.italic = true end
-  if st.underline then spec.underline = true end
-  if st.strike then spec.strikethrough = true end
-  if st.reverse then spec.reverse = true end
+  if bold then spec.bold = true end
+  if dim then spec.dim = true end
+  if italic then spec.italic = true end
+  if underline then spec.underline = true end
+  if strike then spec.strikethrough = true end
+  if reverse then spec.reverse = true end
   clear_style_cache_if_full()
   local ok, obj = pcall(rex.tui.style, spec)
   if ok and obj ~= nil then
@@ -528,13 +541,16 @@ function M.render(ui, frame, rect, scroll_x, scroll_y, opts)
   local sy = math.max(0, math.floor(scroll_y or 0))
   local x_max = x1 + w - 1
   local blank = string.rep(" ", w)
+  local default_fg = opts.default_fg
+  local default_bg = opts.default_bg
+  local canvas_st = opts.canvas_style or ((default_fg ~= nil or default_bg ~= nil) and make_style(nil, default_fg, default_bg) or nil)
   local cur_local_r = (opts.show_cursor ~= false and frame.cursor_visible and frame.cursor_row)
     and (frame.cursor_row - sy) or nil
   local cur_runs = nil
 
   for row = 1, h do
     local y = y1 + row - 1
-    ui:print(x1, y, blank)
+    ui:print(x1, y, canvas_st and canvas_st(blank) or blank)
     local raw_runs = frame.lines[row]
     if raw_runs then
       local runs = slice_line_runs(raw_runs, sx, w)
@@ -551,7 +567,7 @@ function M.render(ui, frame, rect, scroll_x, scroll_y, opts)
           tw = text_width(txt)
         end
         if tw > 0 then
-          local st = make_style(run)
+          local st = make_style(run, default_fg, default_bg)
           if st then
             ui:print(cx, y, st(txt))
           else
@@ -599,7 +615,7 @@ function M.render(ui, frame, rect, scroll_x, scroll_y, opts)
       end
       local cw = text_width(under)
       if target_col + math.max(1, cw) - 1 <= w then
-        local cst = make_style({ reverse = true })
+        local cst = make_style({ reverse = true }, default_fg, default_bg)
         ui:print(x1 + target_col - 1, y1 + cur_local_r - 1, cst and cst(under) or under)
       end
     end

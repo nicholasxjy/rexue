@@ -28,7 +28,7 @@ class RexueBase(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("REX_", "GIT_", "XDG_"))}
         self.env.update(HOME=str(home), LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.endpoint = "unix://" + str(home / "test.sock")
-        for f in ("rexue.lua", "rexue_diff.lua", "rexue_diff_git.lua",
+        for f in ("rexue.lua", "rexue_theme.lua", "rexue_diff.lua", "rexue_diff_git.lua",
                   "rexue_diff_syntax.lua", "rexue_diff_sbs.lua",
                   "examples/init.lua", "examples/rexue.toml", "tests/driver.lua"):
             shutil.copy(ROOT / f, home)
@@ -222,6 +222,288 @@ class RexueStudio(RexueBase):
             self.assertEqual((same_agents, same_tasks), (agents, tasks))
             self.assertNotEqual(diff, new_diff)
             diff = new_diff
+
+    def test_studio_full_pane_coverage_dark_light_and_ui_regressions(self):
+        self.wait_for_plugin("rexue.agents.view")
+        self.wait_for_diff_plugin()
+        self.wait_for_plugin("com.rexue.tasks.view")
+        import unicodedata
+
+        dark_bgs = {
+            "#07090F", "#0C101B", "#101626", "#162036", "#0D2538", "#111829",
+            "#112238", "#300E1B", "#2B1E08", "#0B2233", "#06080D",
+            "#0C1E36", "#07241D", "#2A0D19", "#163961", "#0D4536", "#4E152D",
+            "#0E1C2E", "#122B4A", "#0B3329", "#3B1323", "#2B1D08", "#162B42",
+        }
+
+        def char_w(ch):
+            if ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+                return 0
+            return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+        def parse_vt(vt, w, h):
+            bgs = [["default"] * w for _ in range(h)]
+            chars = [[" "] * w for _ in range(h)]
+            r, c, cur_bg = 0, 0, "default"
+            i, n = 0, len(vt)
+            rgb_bgs = set()
+            while i < n:
+                ch = vt[i]
+                if ch == "\x1b" and i + 1 < n and vt[i + 1] == "[":
+                    j = i + 2
+                    while j < n and not (0x40 <= ord(vt[j]) <= 0x7E):
+                        j += 1
+                    params, final = vt[i + 2:j], vt[j] if j < n else ""
+                    i = j + 1
+                    if final == "m":
+                        nums = [int(p) if p.isdigit() else 0 for p in re.split(r"[;:]", params)] if params else [0]
+                        k = 0
+                        while k < len(nums):
+                            code = nums[k]
+                            if code == 0 or code == 49:
+                                cur_bg = "default"
+                            elif 40 <= code <= 47 or 100 <= code <= 107:
+                                cur_bg = f"ansi:{code}"
+                            elif code == 48 and k + 2 < len(nums) and nums[k + 1] == 5:
+                                cur_bg = f"ansi:{nums[k + 2]}"
+                                k += 2
+                            elif code == 48 and k + 4 < len(nums) and nums[k + 1] == 2:
+                                hx = f"#{nums[k + 2]:02X}{nums[k + 3]:02X}{nums[k + 4]:02X}"
+                                cur_bg = hx
+                                rgb_bgs.add(hx)
+                                k += 4
+                            k += 1
+                    elif final in ("H", "f"):
+                        ps = params.split(";") if params else []
+                        r = max(0, (int(ps[0]) if len(ps) >= 1 and ps[0].isdigit() else 1) - 1)
+                        c = max(0, (int(ps[1]) if len(ps) >= 2 and ps[1].isdigit() else 1) - 1)
+                elif ch == "\r":
+                    c = 0
+                    i += 1
+                elif ch == "\n":
+                    r += 1
+                    c = 0
+                    i += 1
+                else:
+                    cw = char_w(ch)
+                    if cw > 0 and 0 <= r < h and c + cw <= w:
+                        chars[r][c] = ch
+                        bgs[r][c] = cur_bg
+                        if cw == 2:
+                            chars[r][c + 1] = ""
+                            bgs[r][c + 1] = cur_bg
+                        c += cw
+                    i += 1
+            plain = ["".join(row) for row in chars]
+            def_cells = sum(1 for row in bgs for cell in row if cell == "default")
+            return plain, bgs, rgb_bgs, def_cells
+
+        def bcall(bid, method, args=None):
+            cmd = ["block", "call", "-s", self.sid, "-b", bid, method]
+            if args is not None:
+                cmd.append(json.dumps(args))
+            out = self.rex(*cmd, raw=True)
+            return json.loads(out) if out.strip() else {}
+
+        # Seed repo with no-newline file + big-stats file (+150 -120) for Diff bg-hole & stat tests.
+        (self.main / "no_nl.lua").write_bytes(b"local a = 1\nlocal b = 2")
+        (self.main / "big_stats_long_filename_check.txt").write_text("\n".join(f"old {i}" for i in range(120)) + "\n")
+        self.git("add", "no_nl.lua", "big_stats_long_filename_check.txt")
+        self.commit(self.main, "seed studio audit")
+        (self.main / "no_nl.lua").write_bytes(b"local a = 1\nlocal b = 999")
+        (self.main / "big_stats_long_filename_check.txt").write_text("\n".join(f"new {i}" for i in range(150)) + "\n")
+
+        # Seed Tasks with exact text_w=26 line for 32x10 edit cursor bounds regression.
+        tasks_file = self.home / ".rex/tasks/tasks.md"
+        tasks_file.parent.mkdir(parents=True, exist_ok=True)
+        tasks_file.write_text("\n".join(
+            ["- [ ] " + ("A" * 26), "- [x] Done 中文 task 🚀"] + [f"- [ ] Filler {i}" for i in range(3, 12)]
+        ) + "\n")
+
+        # Seed 8 agents (diverse states + scroll) so side-card collision, ↓ anchor, and Activity U+FFFD are exercised.
+        def spawn_agent(name, label, osc=None):
+            p = self.home / "bin" / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            body = "import time\n"
+            if osc:
+                body += f"print('{osc}', flush=True)\nprint('\\033[32mLIVE\\033[0m', flush=True)\n"
+            body += "time.sleep(60)\n"
+            p.write_text("#!/usr/bin/env python3\n" + body)
+            p.chmod(0o755)
+            tab = self.rex("window", "new", label, "-s", self.sid, "-c", str(self.main),
+                           "--shell=none", "--", str(p))
+            return tab["block_ids"][0]
+
+        _, main = self.focus()
+        codex_bid = spawn_agent("codex", "work-tab", "\\033]7501;state=working:app=codex\\033\\\\")
+        spawn_agent("claude", "blk-tab", "\\033]7501;state=blocked:kind=permission:app=claude\\033\\\\")
+        for i in range(6):
+            spawn_agent("pi", f"bee-{i}")
+        self.rex("focus", main, raw=True)
+
+        strip, diff, tasks = self.rex("do", "rexue_studio", "-s", self.sid, "-b", main, "--origin", "palette")["block_ids"]
+        self.wait(lambda: len(bcall(strip, "refresh")["items"]) == 8)
+        self.wait(lambda: bcall(diff, "info").get("file_count", 0) >= 2)
+        self.wait(lambda: bcall(tasks, "info").get("count") == 11)
+
+        # Open floating dev_owner view on codex.
+        bcall(strip, "select", {"block_id": codex_bid})
+        bcall(strip, "jump", {"block_id": codex_bid})
+        self.wait(lambda: bcall(strip, "snapshot").get("workspace_id") is not None)
+        dev_bid = bcall(strip, "snapshot")["workspace_id"]
+        bcall(dev_bid, "resize", {"columns": 80, "rows": 14})
+        self.wait(lambda: "LIVE" in bcall(dev_bid, "format", {"format": "text"})["content"])
+
+        # 1. Full-pane coverage + Dark <-> Light auto adaptation across ALL 4 Studio views (0 dark leaks in light).
+        views = [
+            ("strip", strip, 90, 7),
+            ("dev_owner", dev_bid, 80, 14),
+            ("diff", diff, 42, 24),
+            ("tasks", tasks, 42, 12),
+        ]
+        for vname, bid, w, h in views:
+            bcall(bid, "resize", {"columns": w, "rows": h})
+            vts = {}
+            for mode in ("dark", "light"):
+                bcall(bid, "set_theme", {"scheme": mode})
+                if vname != "dev_owner":
+                    bcall(bid, "refresh")
+                vt = bcall(bid, "format", {"format": "vt"})["content"]
+                plain, bgs, rgb_bgs, def_cells = parse_vt(vt, w, h)
+                self.assertEqual(def_cells, 0, f"{vname} {mode} had {def_cells} unpainted cells")
+                self.assertNotIn("\ufffd", "\n".join(plain), f"{vname} {mode} emitted U+FFFD")
+                if mode == "light":
+                    leaked = sorted(rgb_bgs & dark_bgs)
+                    self.assertEqual(leaked, [], f"{vname} leaked dark bgs in light mode: {leaked}")
+                vts[mode] = vt
+            self.assertNotEqual(vts["dark"], vts["light"], f"{vname} failed to adapt Dark<->Light")
+            bcall(bid, "set_theme", {"scheme": "dark"})
+
+        # 2. Agents regressions: strip.scheme propagates to dev_owner; link-lost dock has uniform error bg;
+        #    no '┃›' or 'unknown›' collisions; ↓ sits on row 5 in 5-row below mode; Board has no U+FFFD & keeps 'q quit'.
+        bcall(strip, "set_scheme", {"scheme": "light"})
+        self.assertEqual(bcall(dev_bid, "snapshot")["scheme"], "light")
+        bcall(strip, "set_scheme", {"scheme": "auto"})
+        self.rex("block", "close", "-s", self.sid, codex_bid, raw=True)
+        self.rex("send-key", "-s", self.sid, "-b", dev_bid, "a", raw=True)
+        self.wait(lambda: not bcall(dev_bid, "snapshot")["interact"])
+        bcall(dev_bid, "resize", {"columns": 80, "rows": 12})
+        plain_lost, bgs_lost, _, def_lost = parse_vt(bcall(dev_bid, "format", {"format": "vt"})["content"], 80, 12)
+        self.assertEqual(def_lost, 0)
+        self.assertNotIn("#101626", set(bgs_lost[-1]))
+        bcall(strip, "dev_reset", {"main": main})
+
+        bcall(strip, "select", {"index": 4})
+        for w, h in ((90, 7), (120, 8), (80, 5)):
+            bcall(strip, "resize", {"columns": w, "rows": h})
+            plain_s, _, _, def_s = parse_vt(bcall(strip, "format", {"format": "vt"})["content"], w, h)
+            self.assertEqual(def_s, 0)
+            for ln in plain_s:
+                self.assertNotIn("┃›", ln)
+                self.assertNotIn("unknown›", ln)
+            if (w, h) == (80, 5):
+                self.assertIn("↓", plain_s[4])
+            elif (w, h) == (90, 7):
+                self.assertIn("↓", plain_s[5])
+
+        board_bid = json.loads(self.rex("api", "call", "-s", self.sid, "session.new_block", json.dumps({
+            "session_id": self.sid, "label": "BoardReg", "flavor": "rexue.agents.view",
+            "options": {"session_id": self.sid, "scope": "session"},
+        }), raw=True))["block_id"]
+        self.wait(lambda: len(bcall(board_bid, "refresh")["items"]) >= 7)
+        for w in (60, 88):
+            bcall(board_bid, "resize", {"columns": w, "rows": 24})
+            plain_b, _, _, def_b = parse_vt(bcall(board_bid, "format", {"format": "vt"})["content"], w, 24)
+            self.assertEqual(def_b, 0)
+            self.assertNotIn("\ufffd", "\n".join(plain_b))
+            self.assertIn("q", plain_b[-1])
+            self.assertIn("quit", plain_b[-1])
+        self.rex("block", "close", "-s", self.sid, board_bid, raw=True)
+
+        # 3. Diff regressions: narrow header keeps ◢ DIFF ◤ & hides auto·uni; big-stats spacing; sep_pane row 2 & meta bg-holes.
+        bcall(diff, "resize", {"columns": 34, "rows": 20})
+        plain_d34, _, _, def_d34 = parse_vt(bcall(diff, "format", {"format": "vt"})["content"], 34, 20)
+        self.assertEqual(def_d34, 0)
+        self.assertIn("◢ DIFF ◤", plain_d34[0])
+        self.assertNotIn("auto·uni", plain_d34[0])
+        self.assertTrue(any(" +150" in ln for ln in plain_d34), plain_d34)
+        self.assertIn("? help", plain_d34[-1])
+
+        self.rex("send-key", "-s", self.sid, "-b", diff, "/", raw=True)
+        self.rex("send", "-s", self.sid, "-b", diff, "--", "no_nl", raw=True)
+        self.rex("send-key", "-s", self.sid, "-b", diff, "enter", "esc", raw=True)
+        self.wait(lambda: bcall(diff, "info").get("selected_path") == "no_nl.lua")
+        bcall(diff, "resize", {"columns": 104, "rows": 20})
+        plain_d104, bgs_d104, _, def_d104 = parse_vt(bcall(diff, "format", {"format": "vt"})["content"], 104, 20)
+        self.assertEqual(def_d104, 0)
+        sep_col = sum(char_w(ch) for ch in plain_d104[2][:plain_d104[2].index("│")])
+        self.assertEqual(bgs_d104[1][sep_col], bgs_d104[1][sep_col + 1])  # row 2 separator matches sub_bg
+        meta_idx = next(i for i, ln in enumerate(plain_d104) if "No newline" in ln)
+        self.assertNotIn("#07090F", set(bgs_d104[meta_idx][sep_col + 1:103]))  # no ctx gutter hole
+
+        # 4. Tasks regressions: flush chrome, bounded edit cursor at exact text_w=26 fill (32x10), single-header help, ↺ undo.
+        bcall(tasks, "resize", {"columns": 32, "rows": 10})
+        for _ in range(15):
+            si = bcall(tasks, "info").get("selected_index")
+            if si == 1:
+                break
+            self.rex("send-key", "-s", self.sid, "-b", tasks, "k" if (si is None or si > 1) else "j", raw=True)
+        self.rex("send-key", "-s", self.sid, "-b", tasks, "e", raw=True)
+        self.wait(lambda: bcall(tasks, "info")["editing"])
+        plain_te, bgs_te, _, def_te = parse_vt(bcall(tasks, "format", {"format": "vt"})["content"], 32, 10)
+        self.assertEqual(def_te, 0)
+        self.assertIn("TASKS", plain_te[0])
+        self.assertNotEqual(plain_te[-1].strip(), "")
+        for r_idx, ln in enumerate(plain_te):
+            if "AAA" in ln:
+                self.assertNotEqual(bgs_te[r_idx][30], "#00F0FF")  # cursor must not spill into col 31 gutter
+                self.assertNotEqual(bgs_te[r_idx][31], "#00F0FF")
+        self.rex("send-key", "-s", self.sid, "-b", tasks, "esc", raw=True)
+        self.wait(lambda: not bcall(tasks, "info")["editing"])
+        self.rex("send-key", "-s", self.sid, "-b", tasks, "d", raw=True)
+        self.wait(lambda: bcall(tasks, "info")["can_undo_delete"])
+        undo_txt = bcall(tasks, "format", {"format": "text"})["content"]
+        self.assertIn("↺", undo_txt)
+        self.assertNotIn("⚡", undo_txt)
+        self.rex("send-key", "-s", self.sid, "-b", tasks, "u", raw=True)
+        self.wait(lambda: not bcall(tasks, "info")["can_undo_delete"])
+        bcall(tasks, "set_scheme", {"scheme": "light"})
+        self.rex("send-key", "-s", self.sid, "-b", tasks, "shift+/", raw=True)
+        self.wait(lambda: bcall(tasks, "info")["help"])
+        help_lines = bcall(tasks, "format", {"format": "text"})["content"].splitlines()
+        self.assertIn("Shortcuts", help_lines[0])
+        self.assertNotIn("TASKS", help_lines[1])
+        self.rex("send-key", "-s", self.sid, "-b", tasks, "esc", raw=True)
+        self.wait(lambda: not bcall(tasks, "info")["help"])
+        self.assertEqual(bcall(tasks, "info")["scheme"], "light")
+        bcall(tasks, "set_scheme", {"scheme": "ansi"})
+        ansi_vt = bcall(tasks, "format", {"format": "vt"})["content"]
+        self.assertIsNone(re.search(r"\x1b\[[0-9;]*(?:38|48);2;", ansi_vt))
+
+        # 5. Kitty PTY CSI ?997;2n / ?997;1n live Dark <-> Light switching.
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4v1vlPwAHeQLer/c4+QAAAABJRU5ErkJggg=="
+        names = ("queen", "pi", "agy", "codex", "claude", "opencode", "grok")
+        (self.home / "rexue_bees.json").write_text(json.dumps({n: [png] * 5 for n in names}))
+        ktab = self.rex(
+            "window", "new", "Kitty997", "-s", self.sid, "-c", str(self.main), "--shell=none", "--",
+            "rex", "-S", self.endpoint, "--autostart=false", "do", str(self.home / "rexue_agents_kitty.lua"),
+            "-s", self.sid, "--args", json.dumps({"scope": "session", "dev_main": main, "label": "Kitty997"}),
+        )
+        khost = ktab["block_ids"][0]
+        bcall(khost, "resize", {"columns": 90, "rows": 7})
+        self.wait(lambda: "48;2;7;9;15" in bcall(khost, "format", {"format": "vt"})["content"])
+        bcall(khost, "write", {"data": "\x1b[?997;2n"})
+        self.wait(lambda: "48;2;247;249;253" in bcall(khost, "format", {"format": "vt"})["content"])
+        bcall(khost, "write", {"data": "\x1b[?997;1n"})
+        self.wait(lambda: "48;2;7;9;15" in bcall(khost, "format", {"format": "vt"})["content"])
+        self.rex("send-key", "-s", self.sid, "-b", khost, "q", raw=True)
+        self.wait(lambda: all(b["block_id"] != khost for w in self.snapshot()["windows"] for l in w["layers"] for b in l["blocks"]))
+
+        self.log.flush()
+        self.log.seek(0)
+        warns = [ln for ln in self.log.read().splitlines()
+                 if " WARN " in ln or " ERROR " in ln or "lua error" in ln.lower()]
+        self.assertEqual(warns, [])
 
 
 class RexueStudioLimit(RexueBase):
@@ -790,20 +1072,20 @@ class Rexue(RexueBase):
         rows = screen(64, 10).splitlines()
         self.assertIn("♛ Session · fixture", rows[0])
         self.assertIn("14 unknown", rows[0])
-        self.assertIn("pi·4", rows[1])
+        self.assertIn("pi·3", rows[1])
         self.assertIn("unknown", rows[2])
-        self.assertIn("pi·5", rows[4])
-        self.assertIn("pi·8", rows[4])
+        self.assertIn("pi·4", rows[4])
+        self.assertIn("pi·6", rows[4])
         self.assertIn("unknown", rows[5])
+        self.assertIn("pi·7", rows[7])
         self.assertIn("pi·9", rows[7])
-        self.assertIn("pi·12", rows[7])
         self.assertIn("unknown", rows[8])
         self.assertTrue(rows[9].endswith("↓"))
         eight = screen(64, 8).splitlines()
         self.assertIn("♛ Session · fixture", eight[0])
         self.assertIn("14 unknown", eight[0])
-        self.assertIn("pi·4", eight[1])
-        self.assertIn("pi·8", eight[4])
+        self.assertIn("pi·1", eight[5])
+        self.assertIn("pi·6", eight[5])
         self.assertIn("1/14", eight[7])
         below = screen(64, 6).splitlines()
         self.assertIn("♛ Session · fixture", below[0])
@@ -837,20 +1119,21 @@ class Rexue(RexueBase):
         self.assertIn("14 unknown", five[0])
         self.assertIn("pi·6", five[1])
         self.assertIn("6/14", five[4])
-        press("up", 2)
+        press("up", 3)
         short = screen(64, 4).splitlines()
         self.assertIn("♛ Session · fixture", short[0])
         self.assertIn("14 unknown", short[0])
-        self.assertIn("pi·4", short[1])
-        self.assertNotIn("pi·5", short[1])
+        self.assertIn("pi·3", short[1])
+        self.assertNotIn("pi·4", short[1])
         press("down", 6)
         scrolled = screen(64, 4).splitlines()
         self.assertEqual(scrolled[0], short[0])
         self.assertIn("pi·6", scrolled[1])
         press("left", 5)
-        press("up", 1)
-        # With a pinned header the 96 x 6 strip fits two rows of four side labels.
-        self.assertIn("pi·8", screen(96, 6))
+        press("up", 2)
+        press("left", 1)
+        # With a pinned header the 112 x 6 strip fits two rows of four 18-col side cards.
+        self.assertIn("pi·8", screen(112, 6))
         press("down", 5)
         press("down", 9)
         press("down", 13)
@@ -908,10 +1191,10 @@ class Rexue(RexueBase):
         self.assertIn("2! 1● 1✓ 1○", narrow[0])
         self.assertIn("pi", narrow[1])
         self.assertIn("working", narrow[2])
-        # Leave a cell for the overflow arrow even when the last card has no gutter.
-        self.assertTrue(screen(64, 4).splitlines()[3].endswith("permis…↓"))
+        # Leave breathing room before the overflow arrow on the rightmost 18-col side card.
+        self.assertTrue(screen(72, 4).splitlines()[3].endswith("permiss… ↓"))
         # Tall narrow strips keep the one-line summary directly above the list.
-        tall_narrow = screen(64, 12).splitlines()
+        tall_narrow = screen(68, 12).splitlines()
         self.assertIn("♛ Session · fixture", tall_narrow[0])
         self.assertIn("2 need action · 1 working · 1 done · 1 idle", tall_narrow[0])
         self.assertTrue(tall_narrow[1].strip())
@@ -919,20 +1202,20 @@ class Rexue(RexueBase):
         self.assertIn("pi", tall_narrow[5])
         self.assertIn("1/5", tall_narrow[11])
 
-        # below mode: 161 x 5 -> left=52, w=109, cols=10, rows=5, width=10
+        # below mode: 161 x 5 -> div=52, left=53, w=108, cols=10, rows=5, width=10
         below = screen(161, 5).splitlines()
         for agent, st, _ in specs:
             self.assertIn(st, below[3])
             self.assertIn(agent, below[4])
 
-        # side mode (width=16): 144 x 4 -> left=48, w=96, cols=6, rows=3, width=16
-        side16 = screen(144, 4).splitlines()
+        # side mode (width=19): 144 x 4 -> div=48, left=49, w=95, cols=5, rows=3, width=19
+        side19 = screen(144, 4).splitlines()
         for agent, st, _ in specs:
-            self.assertIn(agent, side16[0])
-            self.assertIn(st, side16[1])
-        self.assertIn("permiss…", side16[2])
+            self.assertIn(agent, side19[0])
+            self.assertIn(st, side19[1])
+        self.assertIn("permission", side19[2])
 
-        # side mode (width>=18): 112 x 3 -> left=37, w=75, cols=4, rows=3, width=18
+        # side mode (width=18): 112 x 3 -> div=37, left=38, w=74, cols=4, rows=3, width=18
         side18 = screen(112, 3).splitlines()
         for agent, st, _ in specs[:4]:
             self.assertIn(agent, side18[0])
@@ -982,13 +1265,13 @@ class Rexue(RexueBase):
 
         compact = resize_strip(64, 4)
         if kitty:
-            self.assertEqual(compact, [("pi", 2, 2, 6, 3), ("codex", 18, 2, 6, 3)])
+            self.assertEqual(compact, [("pi", 2, 2, 6, 3), ("codex", 23, 2, 6, 3)])
             self.assertEqual(resize_strip(64, 6),
                              [("pi", 3, 2, 6, 3), ("codex", 13, 2, 6, 3)])
             self.assertEqual(resize_strip(64, 12),
                              [("pi", 3, 2, 6, 3), ("codex", 13, 2, 6, 3)])
             self.assertEqual(resize_strip(161, 5),
-                             [("queen", 1, 1, 10, 5), ("pi", 55, 1, 6, 3), ("codex", 65, 1, 6, 3)])
+                             [("queen", 1, 1, 10, 5), ("pi", 56, 1, 6, 3), ("codex", 66, 1, 6, 3)])
             self.assertIn("Agents  Session · fixture  [live]",
                           self.agent_call(ctrl, "format", {"format": "text"})["content"])
         self.rex("focus", strip, raw=True)
@@ -1021,10 +1304,28 @@ class Rexue(RexueBase):
         self.rex("send", "--submit", "-b", panel, "second", raw=True)
         self.wait(lambda: "codex got second" in visible())
         self.assertNotIn("second", self.rex("capture", "-b", agents[0][1], "--trim", raw=True))
-        # Dev strip and Dev view bottom bar inherit terminal palette with zero hardcoded RGB.
+        # Default "auto" adapts TrueColor NIGHTWIRE <-> Daylight Cyber live; "ansi" inherits zero-RGB ANSI.
         rgb_re = re.compile(r"\x1b\[[0-9;]*(?:38|48);2;")
         light_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;[1-6]m")
         dark_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;(?:9|10|11|12|13|14)m")
+        self.assertEqual(self.agent_call(ctrl, "snapshot")["scheme"], "auto")
+        self.assertEqual(self.agent_call(panel, "snapshot")["scheme"], "auto")
+        for scheme, expected_bg in (("light", "48;2;247;249;253"), ("dark", "48;2;7;9;15")):
+            if kitty:
+                osc = "\x1b[?997;2n" if scheme == "light" else "\x1b[?997;1n"
+                self.rex("api", "call", "block.method", json.dumps({
+                    "session_id": self.sid, "block_id": strip, "method": "write", "args": {"data": osc},
+                }), raw=True)
+            else:
+                self.agent_call(ctrl, "set_theme", {"scheme": scheme})
+                self.agent_call(ctrl, "refresh")
+            self.wait(lambda: expected_bg in self.agent_call(ctrl, "format", {"format": "vt"})["content"])
+            self.agent_call(panel, "set_theme", {"scheme": scheme})
+            self.agent_call(panel, "refresh")
+            expected_dock_bg = "48;2;228;236;247" if scheme == "light" else "48;2;16;22;38"
+            self.wait(lambda: expected_dock_bg in self.agent_call(panel, "format", {"format": "vt"})["content"].splitlines()[-1])
+        self.agent_call(ctrl, "set_scheme", {"scheme": "ansi"})
+        self.assertEqual(self.agent_call(panel, "snapshot")["scheme"], "ansi")
         strip_vts, bar_vts = {}, {}
         for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
             if kitty:
@@ -1334,32 +1635,51 @@ class Rexue(RexueBase):
         self.assertEqual(frame["target"], pbid)
         bee, = [image for image in frame["images"] if image["agent"] == "pi"]
         self.assertEqual((bee["cols"], bee["rows"], bee["x"]), (6, 3, 3))
-        # Kitty PNG footprint (x=3..8, y..y+2) must keep default bg (no reverse bleed-through).
-        ctrl_vt_lines = self.agent_call(controller, "format", {"format": "vt"})["content"].splitlines()
-        for row_idx in range(bee["y"] - 1, bee["y"] + bee["rows"] - 1):
-            bee_vt_slice = ctrl_vt_lines[row_idx]
-            col, rev, bg = 1, False, False
-            pos = 0
-            while pos < len(bee_vt_slice):
-                if bee_vt_slice[pos] == "\x1b" and bee_vt_slice[pos + 1:pos + 2] == "[":
-                    end = bee_vt_slice.find("m", pos)
-                    if end != -1:
-                        codes = [c for c in bee_vt_slice[pos + 2:end].split(";") if c]
-                        if not codes or "0" in codes:
-                            rev, bg = False, False
-                        if "7" in codes:
-                            rev = True
-                        if "27" in codes:
-                            rev = False
-                        if any(c in ("48",) or (c.isdigit() and (40 <= int(c) <= 47 or 100 <= int(c) <= 107)) for c in codes):
-                            bg = True
-                        pos = end + 1
-                        continue
-                if bee["x"] <= col < bee["x"] + bee["cols"]:
-                    self.assertEqual(bee_vt_slice[pos], " ", f"non-space in PNG cell ({col},{row_idx+1}): {bee_vt_slice!r}")
-                    self.assertFalse(rev or bg, f"styled bg/reverse leaked onto PNG cell ({col},{row_idx+1}): {bee_vt_slice!r}")
-                col += 1
-                pos += 1
+        # Kitty PNG footprint (x=3..8, y..y+2): in default "auto" TrueColor mode, PNGs sit on canvas bg
+        # without reverse bleed-through; in "ansi" mode, PNG cells keep default bg (no styled bg or reverse).
+        def check_png_cells(vt_lines, allow_canvas_bg):
+            for row_idx in range(bee["y"] - 1, bee["y"] + bee["rows"] - 1):
+                bee_vt_slice = vt_lines[row_idx]
+                col, rev, bg = 1, False, False
+                pos = 0
+                while pos < len(bee_vt_slice):
+                    if bee_vt_slice[pos] == "\x1b" and bee_vt_slice[pos + 1:pos + 2] == "[":
+                        end = bee_vt_slice.find("m", pos)
+                        if end != -1:
+                            nums = [int(c) if c.isdigit() else 0 for c in bee_vt_slice[pos + 2:end].split(";") if c] or [0]
+                            k = 0
+                            while k < len(nums):
+                                code = nums[k]
+                                if code == 0:
+                                    rev, bg = False, False
+                                elif code == 7:
+                                    rev = True
+                                elif code == 27:
+                                    rev = False
+                                elif code == 49:
+                                    bg = False
+                                elif 40 <= code <= 47 or 100 <= code <= 107:
+                                    bg = True
+                                elif code == 38:
+                                    k += 2 if (k + 1 < len(nums) and nums[k + 1] == 5) else 4
+                                elif code == 48:
+                                    bg = True
+                                    k += 2 if (k + 1 < len(nums) and nums[k + 1] == 5) else 4
+                                k += 1
+                            pos = end + 1
+                            continue
+                    if bee["x"] <= col < bee["x"] + bee["cols"]:
+                        self.assertEqual(bee_vt_slice[pos], " ", f"non-space in PNG cell ({col},{row_idx+1}): {bee_vt_slice!r}")
+                        self.assertFalse(rev, f"reverse leaked onto PNG cell ({col},{row_idx+1}): {bee_vt_slice!r}")
+                        if not allow_canvas_bg:
+                            self.assertFalse(bg, f"styled bg leaked onto PNG cell in ansi ({col},{row_idx+1}): {bee_vt_slice!r}")
+                    col += 1
+                    pos += 1
+
+        check_png_cells(self.agent_call(controller, "format", {"format": "vt"})["content"].splitlines(), allow_canvas_bg=True)
+        self.agent_call(controller, "set_scheme", {"scheme": "ansi"})
+        check_png_cells(self.agent_call(controller, "format", {"format": "vt"})["content"].splitlines(), allow_canvas_bg=False)
+        self.agent_call(controller, "set_scheme", {"scheme": "auto"})
         self.assertNotIn("▗▖▘██▖", screen)
         self.wait(lambda: any(i["agent"] == "pi" and i["pose"] != bee["pose"]
                               for i in self.agent_call(controller, "image_frame")["images"]))
@@ -1871,7 +2191,8 @@ end
             result = {}
             for i, name in enumerate(("claude", "agy", "codex", "pi", "opencode")):
                 x, y = i % 4 * 30, top + i // 4 * 4
-                self.assertTrue(lines[y][x + 9:].startswith(name), lines[y])
+                expected_hdr = f" {name} " if lines[y][x] == "┏" else name
+                self.assertTrue(lines[y][x + 9:].startswith(expected_hdr), lines[y])
                 # Exclude the marker, label and state so text cannot fake the animation.
                 result[name] = tuple(line[x + 2:x + 8] for line in lines[y:y + 3])
             return result
@@ -1906,7 +2227,7 @@ end
             self.assertTrue(lines[top + 1].startswith("┃"), lines[top + 1])
             self.assertTrue(lines[top + 2].startswith("┗"), lines[top + 2])
             self.assertEqual(lines[top + 1][2:8], poses["claude"][1])
-            self.assertTrue(lines[top][9:].startswith("claude"))
+            self.assertTrue(lines[top][9:].startswith(" claude "))
             if columns > 1:
                 self.assertTrue(lines[top][width // columns + 9:].startswith("agy"))
             else:
@@ -1917,6 +2238,13 @@ end
         light_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;[1-6]m")
         dark_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;(?:9|10|11|12|13|14)m")
         rev_re = re.compile(r"\x1b\[[0-9;]*7(?:;|m)")
+        # Default "auto" adapts TrueColor NIGHTWIRE <-> Daylight Cyber; "ansi" inherits zero-RGB ANSI.
+        self.assertEqual(self.agent_call(pbid, "snapshot")["scheme"], "auto")
+        self.agent_call(pbid, "set_theme", {"scheme": "dark"})
+        self.assertIn("48;2;7;9;15", self.agent_call(pbid, "format", {"format": "vt"})["content"])
+        self.agent_call(pbid, "set_theme", {"scheme": "light"})
+        self.assertIn("48;2;247;249;253", self.agent_call(pbid, "format", {"format": "vt"})["content"])
+        self.agent_call(pbid, "set_scheme", {"scheme": "ansi"})
         vts = {}
         for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
             self.agent_call(pbid, "set_theme", {"scheme": scheme})
@@ -3098,8 +3426,11 @@ end
         self.assertIn(blk_bid, cap_det)
         self.agent_call(panel, "toggle_detail")
 
-        # Zero hardcoded RGB inside Message across states in both Dark and Light themes.
+        # Default "auto" adapts TrueColor Dark <-> Light; "ansi" emits zero hardcoded RGB across states.
         self.agent_call(panel, "resize", {"columns": 80, "rows": 24})
+        self.assertIn("48;2;7;9;15", message_vt_region("dark"))
+        self.assertIn("48;2;247;249;253", message_vt_region("light"))
+        self.agent_call(panel, "set_scheme", {"scheme": "ansi"})
         for bid in (blk_bid, wrk_bid, done_bid, err_bid):
             self.agent_call(panel, "select", {"block_id": bid})
             vt_d = message_vt_region("dark")
@@ -4075,7 +4406,7 @@ end
             "format": "vt",
             "area": {"from": {"tag": "active", "x": rect["x1"] - 1, "y": rect["y1"] - 1}, "to": {"tag": "active", "x": rect["x1"] + rect["w"] - 2, "y": rect["y1"] + rect["h"] - 2}, "rectangle": True},
         }), raw=True))["content"]
-        self.assertIn("38;2;255;100;50mTRUECOLOR", dst_vt)
+        self.assertIn("38;2;255;100;50m\x1b[48;2;7;9;15mTRUECOLOR", dst_vt)
         self.assertIn("48;5;236mDICS", dst_vt)
         self.assertIn("\x1b[4m", dst_vt)  # undercurl degraded to underline
         self.assertNotIn("https://example.com", dst_vt)
@@ -4091,7 +4422,7 @@ end
         self.agent_call(strip, "jump", {"block_id": abid})
         self.wait(lambda: "ADV_SAFE_MARKER" in self.rex("capture", "-b", panel, "--trim", raw=True))
         adv_cap = self.rex("capture", "-b", panel, "--trim", raw=True)
-        self.assertIn("Ctrl+] Agents", adv_cap)
+        self.assertIn("◢ Ctrl+] ◤ Agents", adv_cap)
         self.assertNotIn("\ufffd", adv_cap)
         self.assertNotIn("ZXZpbA", adv_cap)
         self.assertNotIn("_Ga=T", adv_cap)
@@ -5950,10 +6281,12 @@ class RexueDiff(RexueBase):
         self.assertIn("hello world", screen)
         self.assertIn("hello rexue", screen)
 
-        # Both the unified gutters and the file statistics use terminal red and green.
+        # Switch from default "auto" (adaptive TrueColor) to "ansi" to verify terminal red/green ANSI slots.
+        self.rex("block", "call", "-s", self.sid, "-b", diff_bid, "set_scheme", json.dumps({"scheme": "ansi"}), raw=True)
+        self.wait_info(diff_bid, lambda d: d.get("scheme") == "ansi", render=False)
         vt = self.auto_vt(diff_bid)
-        self.assertEqual(self.vt_styles(vt, "- "), [{"1", "38;5;9", "48;2;63;33;39"}] * 2)
-        self.assertEqual(self.vt_styles(vt, "+ "), [{"1", "38;5;10", "48;2;20;53;43"}] * 2)
+        self.assertEqual(self.vt_styles(vt, "- "), [{"1", "38;5;9", "48;2;42;13;25"}] * 2)
+        self.assertEqual(self.vt_styles(vt, "+ "), [{"1", "38;5;10", "48;2;7;36;29"}] * 2)
         self.assertEqual(self.vt_styles(vt, " line_1 = "), [set()])
         header = vt.splitlines()[0]
         self.assert_ansi_fg(header, "-2", 9)
@@ -6051,6 +6384,8 @@ class RexueDiff(RexueBase):
         width = 164
         diff_bid = self.open_diff()["block_ids"][0]
         self.wait_info(diff_bid, lambda d: d.get("effective_layout") == "sbs", size=(width, 32))
+        self.rex("block", "call", "-s", self.sid, "-b", diff_bid, "set_scheme", json.dumps({"scheme": "ansi"}), raw=True)
+        self.wait_info(diff_bid, lambda d: d.get("scheme") == "ansi", render=False)
         self.send_keys(diff_bid, "m", "b")
         self.wait_info(diff_bid, lambda d: d["scope"] == "combined" and not d["show_sidebar"], render=False)
         for path, old, new, stats in cases:
@@ -6082,15 +6417,15 @@ class RexueDiff(RexueBase):
 
                 # The old and new sides keep their own row and word tints after alignment.
                 vt = self.auto_vt(diff_bid)
-                deleted, added = "48;2;63;33;39", "48;2;20;53;43"
+                deleted, added = "48;2;42;13;25", "48;2;7;36;29"
                 self.assertEqual(self.vt_styles(vt, "- "), [{"1", "38;5;9", deleted}] * (len(old) - 2))
                 self.assertEqual(self.vt_styles(vt, "+ "), [{"1", "38;5;10", added}] * (len(new) - 2))
                 comment_bg = added if path == "insert.rs" else deleted
                 self.assertEqual(self.vt_styles(vt, "//"), [{"3", comment_bg}] * 2)
                 self.assertEqual(self.vt_styles(vt, "const"), [{"38;5;9", deleted}, {"38;5;9", added}])
                 before, after = ("1200", "2400") if path == "insert.rs" else ("2400", "1200")
-                self.assertEqual(self.vt_styles(vt, before), [{"38;5;13", "48;2;98;47;56"}])
-                self.assertEqual(self.vt_styles(vt, after), [{"38;5;13", "48;2;31;82;65"}])
+                self.assertEqual(self.vt_styles(vt, before), [{"38;5;13", "48;2;78;21;45"}])
+                self.assertEqual(self.vt_styles(vt, after), [{"38;5;13", "48;2;13;69;54"}])
                 self.assertEqual(self.vt_styles(vt, "fn"), [{"38;5;9"}] * 2)
                 self.assertEqual(self.vt_styles(vt, "dispatch"), [{"38;5;12"}] * 2)
 
@@ -6102,6 +6437,23 @@ class RexueDiff(RexueBase):
         path.write_text('local n = 2400\n\t-- 设置\nprint(n)\nreturn n\n')
         bid = self.open_diff()["block_ids"][0]
         self.wait_info(bid, lambda d: d["effective_layout"] == "sbs", size=(153, 24))
+        # Default "auto" adapts TrueColor NIGHTWIRE <-> Daylight Cyber live on set_theme.
+        self.assertEqual(self.diff_info(bid)["scheme"], "auto")
+        dark_auto_vt = self.capture(bid, fmt="vt")
+        self.assertIn("48;2;7;36;29", dark_auto_vt)
+        self.assertIn("48;2;42;13;25", dark_auto_vt)
+        self.set_diff_theme(bid, scheme="light")
+        light_auto_vt = self.capture(bid, fmt="vt")
+        self.assertIn("48;2;220;245;235", light_auto_vt)
+        self.assertIn("48;2;253;230;239", light_auto_vt)
+        self.set_diff_theme(bid, scheme="dark")
+        # Cycle c: auto -> dark -> light -> ansi (terminal palette inheritance).
+        self.send_keys(bid, "c")
+        self.wait_capture(bid, lambda s: "Theme: dark" in s)
+        self.send_keys(bid, "c")
+        self.wait_capture(bid, lambda s: "Theme: light" in s)
+        self.send_keys(bid, "c")
+        self.wait_capture(bid, lambda s: "Theme: ansi" in s)
         self.send_keys(bid, "b")
         initial = self.wait_capture(bid, lambda s: "1 / 2" in s)
         self.assertEqual(initial.count("-- 设置"), 2)
@@ -6114,10 +6466,10 @@ class RexueDiff(RexueBase):
         self.set_diff_theme(bid, scheme="light", foreground="#110011", background="#ffff00",
                             palette=["1=#792133", "2=#111222"])
         auto = self.auto_vt(bid)
-        self.assertEqual(self.vt_styles(auto, " n = "), [{"48;2;253;227;227"}, {"48;2;220;242;230"}])
-        self.assertEqual(self.vt_styles(auto, "1200"), [{"38;5;5", "48;2;249;202;202"}])
-        self.assertEqual(self.vt_styles(auto, "2400"), [{"38;5;5", "48;2;183;226;206"}])
-        self.assertEqual(self.vt_styles(auto, "print"), [{"38;5;4", "48;2;204;232;220"}])
+        self.assertEqual(self.vt_styles(auto, " n = "), [{"48;2;253;230;239"}, {"48;2;220;245;235"}])
+        self.assertEqual(self.vt_styles(auto, "1200"), [{"38;5;5", "48;2;250;204;224"}])
+        self.assertEqual(self.vt_styles(auto, "2400"), [{"38;5;5", "48;2;186;235;216"}])
+        self.assertEqual(self.vt_styles(auto, "print"), [{"38;5;4", "48;2;203;239;224"}])
         self.assertEqual(self.vt_styles(auto, "return"), [{"38;5;1"}] * 2)
         self.assertEqual(self.vt_styles(auto, "-- 设置"), [{"3"}] * 2)
         for token, index in (("- ", 1), ("+ ", 2), ("-1", 1), ("+2", 2)):
@@ -6134,22 +6486,24 @@ class RexueDiff(RexueBase):
             self.assertIn(f"\x1b]4;{index};rgb:{rgb}", screen)
             self.assert_ansi_fg(screen, sign, index)
 
-        # c cycles auto -> dark -> light -> auto without moving the change cursor.
+        # c cycles ansi -> auto -> dark -> light -> ansi without moving the change cursor.
+        self.send_keys(bid, "c")
+        self.wait_capture(bid, lambda s: "Theme: auto" in s)
         self.send_keys(bid, "c")
         self.wait_capture(bid, lambda s: "Theme: dark" in s)
-        dark = self.capture(bid, fmt="vt")
-        self.assertIn("48;2;63;33;39", dark)
-        self.assertIn("48;2;20;53;43", dark)
+        dark_forced = self.capture(bid, fmt="vt")
+        self.assertIn("48;2;7;36;29", dark_forced)
+        self.assertIn("48;2;42;13;25", dark_forced)
         self.send_keys(bid, "c")
         self.wait_capture(bid, lambda s: "Theme: light" in s)
         self.set_diff_theme(bid, scheme="dark")
         light = self.capture(bid, fmt="vt")
-        self.assertIn("48;2;253;227;227", light)
-        self.assertIn("48;2;220;242;230", light)
+        self.assertIn("48;2;220;245;235", light)
+        self.assertIn("48;2;253;230;239", light)
         self.send_keys(bid, "c")
-        self.wait_capture(bid, lambda s: "Theme: auto" in s)
+        self.wait_capture(bid, lambda s: "Theme: ansi" in s)
         restored = self.auto_vt(bid)
-        self.assertEqual(self.vt_styles(restored, " n = "), [{"48;2;63;33;39"}, {"48;2;20;53;43"}])
+        self.assertEqual(self.vt_styles(restored, " n = "), [{"48;2;42;13;25"}, {"48;2;7;36;29"}])
         self.assert_ansi_fg(restored, "- ", 9)
         self.assert_ansi_fg(restored, "+ ", 10)
         self.assertEqual(self.diff_info(bid)["diff_cursor"], 3)
@@ -6157,14 +6511,14 @@ class RexueDiff(RexueBase):
         self.wait_capture(bid, lambda s: "1 / 2" in s)
         # Cursor tints apply to both sides except the edited words.
         cursor = self.auto_vt(bid)
-        self.assertEqual(self.vt_styles(cursor, " n = "), [{"48;2;78;40;47"}, {"48;2;24;65;52"}])
-        self.assertEqual(self.vt_styles(cursor, "- "), [{"1", "38;5;9", "48;2;78;40;47"}])
-        self.assertEqual(self.vt_styles(cursor, "+ "), [{"1", "38;5;10", "48;2;24;65;52"},
-                                                   {"1", "38;5;10", "48;2;20;53;43"}])
+        self.assertEqual(self.vt_styles(cursor, " n = "), [{"48;2;59;19;35"}, {"48;2;11;51;41"}])
+        self.assertEqual(self.vt_styles(cursor, "- "), [{"1", "38;5;9", "48;2;59;19;35"}])
+        self.assertEqual(self.vt_styles(cursor, "+ "), [{"1", "38;5;10", "48;2;11;51;41"},
+                                                   {"1", "38;5;10", "48;2;7;36;29"}])
         # Both active markers must stand out from the next green edge.
         self.assertEqual(["7" in style for style in self.vt_styles(cursor, "▎")], [True, True, False])
-        self.assertEqual(self.vt_styles(cursor, "1200"), [{"38;5;13", "48;2;98;47;56"}])
-        self.assertEqual(self.vt_styles(cursor, "2400"), [{"38;5;13", "48;2;31;82;65"}])
+        self.assertEqual(self.vt_styles(cursor, "1200"), [{"38;5;13", "48;2;78;21;45"}])
+        self.assertEqual(self.vt_styles(cursor, "2400"), [{"38;5;13", "48;2;13;69;54"}])
         self.send_keys(bid, "]")
         self.wait_capture(bid, lambda s: "2 / 2" in s)
         self.send_keys(bid, "v", "v")
@@ -6183,13 +6537,15 @@ class RexueDiff(RexueBase):
         path.write_text("<<<<<<< HEAD\nplain new line\nmore new text\nafter\n")
         bid = self.open_diff()["block_ids"][0]
         self.wait_info(bid, lambda d: d["effective_layout"] == "sbs", size=(162, 20))
+        self.rex("block", "call", "-s", self.sid, "-b", bid, "set_scheme", json.dumps({"scheme": "ansi"}), raw=True)
+        self.wait_info(bid, lambda d: d.get("scheme") == "ansi", render=False)
         self.wait_capture(bid, lambda screen: "HEAD" in screen)
         vt = self.auto_vt(bid)
         for marker in ("<<<<<<< HEAD", ">>>>>>> old"):
-            self.assertEqual(self.vt_styles(vt, marker), [{"38;5;11", "48;2;53;38;22"}])
+            self.assertEqual(self.vt_styles(vt, marker), [{"38;5;11", "48;2;43;29;8"}])
         # Only the marker side gets amber. The opposite side remains a normal edit.
-        self.assertEqual(self.vt_styles(vt, "before"), [{"48;2;98;47;56"}])
-        self.assertEqual(self.vt_styles(vt, "after"), [{"48;2;31;82;65"}])
+        self.assertEqual(self.vt_styles(vt, "before"), [{"48;2;78;21;45"}])
+        self.assertEqual(self.vt_styles(vt, "after"), [{"48;2;13;69;54"}])
         amber, blue = {"38;5;11"}, {"38;5;12"}
         self.assertEqual(self.vt_styles(vt, "█"), [amber, blue, blue, amber])
         # The last rail cell now contains an ordinary change and a marker.
@@ -6696,26 +7052,28 @@ class RexueDiff(RexueBase):
         self.assertIn("10 unchanged lines", screen)
 
         # Word tints override the row background without changing string syntax.
+        self.rex("block", "call", "-s", self.sid, "-b", diff_bid, "set_scheme", json.dumps({"scheme": "ansi"}), raw=True)
+        self.wait_info(diff_bid, lambda d: d.get("scheme") == "ansi", render=False)
         vt = self.auto_vt(diff_bid)
         self.assertEqual(self.vt_styles(vt, '"hello '),
-                         [{"38;5;10", "48;2;63;33;39"}, {"38;5;10", "48;2;20;53;43"}])
-        self.assertEqual(self.vt_styles(vt, "world"), [{"38;5;10", "48;2;98;47;56"}])
-        self.assertEqual(self.vt_styles(vt, "rexue"), [{"38;5;10", "48;2;31;82;65"}])
+                         [{"38;5;10", "48;2;42;13;25"}, {"38;5;10", "48;2;7;36;29"}])
+        self.assertEqual(self.vt_styles(vt, "world"), [{"38;5;10", "48;2;78;21;45"}])
+        self.assertEqual(self.vt_styles(vt, "rexue"), [{"38;5;10", "48;2;13;69;54"}])
 
         # Move past the leading fold and two context rows to the deletion, then the addition.
         self.send_keys(diff_bid, "tab", "j", "j", "j")
         self.wait_info(diff_bid, lambda d: d.get("focus") == "diff" and d["diff_cursor"] == 4, render=False)
         cursor = self.auto_vt(diff_bid)
-        self.assertEqual(self.vt_styles(cursor, '"hello ')[0], {"38;5;10", "48;2;78;40;47"})
-        self.assertEqual(self.vt_styles(cursor, "- "), [{"1", "38;5;9", "48;2;78;40;47"}])
-        self.assertIn({"2", "48;2;78;40;47"}, self.vt_styles(cursor, "│"))
-        self.assertEqual(self.vt_styles(cursor, "world"), [{"38;5;10", "48;2;98;47;56"}])
+        self.assertEqual(self.vt_styles(cursor, '"hello ')[0], {"38;5;10", "48;2;59;19;35"})
+        self.assertEqual(self.vt_styles(cursor, "- "), [{"1", "38;5;9", "48;2;59;19;35"}])
+        self.assertIn({"2", "48;2;59;19;35"}, self.vt_styles(cursor, "│"))
+        self.assertEqual(self.vt_styles(cursor, "world"), [{"38;5;10", "48;2;78;21;45"}])
         self.send_keys(diff_bid, "j")
         self.wait_info(diff_bid, lambda d: d["diff_cursor"] == 5, render=False)
         self.set_diff_theme(diff_bid, scheme="light")
         cursor = self.auto_vt(diff_bid)
-        self.assertEqual(self.vt_styles(cursor, '"hello ')[1], {"38;5;2", "48;2;204;232;220"})
-        self.assertEqual(self.vt_styles(cursor, "rexue"), [{"38;5;2", "48;2;183;226;206"}])
+        self.assertEqual(self.vt_styles(cursor, '"hello ')[1], {"38;5;2", "48;2;203;239;224"})
+        self.assertEqual(self.vt_styles(cursor, "rexue"), [{"38;5;2", "48;2;186;235;216"}])
 
         # Expand all folds -> both leading and trailing folds expand (22 rows in unified, 21 in SBS).
         self.send_keys(diff_bid, "z")
@@ -7011,17 +7369,20 @@ class RexueDiff(RexueBase):
 
         bid = self.open_diff()["block_ids"][0]
         self.wait_info(bid, lambda d: d.get("file_count") == 3 and d.get("last_width", 0) > 0, size=(120, 28))
+        # Default "auto" renders adaptive TrueColor; switch to "ansi" to test terminal ANSI inheritance.
+        self.rex("block", "call", "-s", self.sid, "-b", bid, "set_scheme", json.dumps({"scheme": "ansi"}), raw=True)
+        self.wait_info(bid, lambda d: d.get("scheme") == "ansi", render=False)
 
         # Conflict markers use terminal yellow in both schemes.
         self.select_file(bid, "merge.txt")
         self.wait_capture(bid, lambda s: "<<<<<<<" in s)
         conflict_vt = self.auto_vt(bid)
-        self.assertEqual(self.vt_styles(conflict_vt, "<<<<<<<"), [{"38;5;11", "48;2;53;38;22"}])
-        self.assertIn({"1", "38;5;11", "48;2;53;38;22"}, self.vt_styles(conflict_vt, "+ "))
+        self.assertEqual(self.vt_styles(conflict_vt, "<<<<<<<"), [{"38;5;11", "48;2;43;29;8"}])
+        self.assertIn({"1", "38;5;11", "48;2;43;29;8"}, self.vt_styles(conflict_vt, "+ "))
         self.set_diff_theme(bid, scheme="light")
         conflict_vt = self.auto_vt(bid)
-        self.assertEqual(self.vt_styles(conflict_vt, "<<<<<<<"), [{"38;5;3", "48;2;255;240;214"}])
-        self.assertIn({"1", "38;5;3", "48;2;255;240;214"}, self.vt_styles(conflict_vt, "+ "))
+        self.assertEqual(self.vt_styles(conflict_vt, "<<<<<<<"), [{"38;5;3", "48;2;255;242;212"}])
+        self.assertIn({"1", "38;5;3", "48;2;255;242;212"}, self.vt_styles(conflict_vt, "+ "))
 
         # Unified syntax keeps types and constants distinct across live theme changes.
         self.select_file(bid, "src/alpha.rs")
@@ -7029,12 +7390,12 @@ class RexueDiff(RexueBase):
         uni_vt = self.auto_vt(bid)
         self.assertEqual(self.vt_styles(uni_vt, "Config"), [{"38;5;3"}])
         self.assertEqual(self.vt_styles(uni_vt, "LIMIT"),
-                         [{"38;5;6", "48;2;253;227;227"}, {"38;5;6", "48;2;220;242;230"}])
+                         [{"38;5;6", "48;2;253;230;239"}, {"38;5;6", "48;2;220;245;235"}])
         self.set_diff_theme(bid, scheme="dark")
         uni_vt = self.auto_vt(bid)
         self.assertEqual(self.vt_styles(uni_vt, "Config"), [{"38;5;11"}])
         self.assertEqual(self.vt_styles(uni_vt, "LIMIT"),
-                         [{"38;5;14", "48;2;63;33;39"}, {"38;5;14", "48;2;20;53;43"}])
+                         [{"38;5;14", "48;2;42;13;25"}, {"38;5;14", "48;2;7;36;29"}])
 
         # Steady 3-row chrome across sbs <-> unified and sidebar toggle (first code row index stays identical).
         def first_code_row(text):
@@ -7320,12 +7681,41 @@ class RexueTasks(RexueBase):
         self.keys("enter", "space")
         self.wait(lambda: self.info()["count"] == 2 and self.info()["done_count"] == 1)
 
+        # Default "cyber" renders NIGHTWIRE TrueColor RGB, diamond checkboxes, and segmented progress bar.
         rgb_re = re.compile(r"\x1b\[[0-9;]*(?:38|48);2;")
         light_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;[1-6]m")
         dark_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;(?:9|10|11|12|13|14)m")
         dim_re = re.compile(r"\x1b\[(?:[0-9;]*;)?2(?:;|m)")
         rev_re = re.compile(r"\x1b\[(?:[0-9;]*;)?7(?:;|m)")
         ansi_strip = re.compile(r"\x1b\[[0-9;]*m")
+
+        self.assertEqual(self.info()["scheme"], "auto")
+        self.call("set_theme", {"scheme": "dark"})
+        cyber_vt = self.call("format", {"format": "vt"})["content"]
+        self.assertIsNotNone(rgb_re.search(cyber_vt), f"missing NIGHTWIRE RGB in dark auto tasks:\n{cyber_vt!r}")
+        self.assertIn("48;2;7;9;15", cyber_vt)
+        self.call("set_theme", {"scheme": "light"})
+        light_auto_vt = self.call("format", {"format": "vt"})["content"]
+        self.assertIn("48;2;247;249;253", light_auto_vt)
+        self.assertNotIn("48;2;7;9;15", light_auto_vt)
+        cyber_plain = ansi_strip.sub("", cyber_vt)
+        self.assertIn("TASKS", cyber_plain)
+        self.assertIn("◇", cyber_plain)
+        self.assertIn("◆", cyber_plain)
+        self.assertIn("1/2", cyber_plain)
+        self.assertIn("┃", cyber_plain)
+
+        # Cycle c: auto -> dark -> light -> ansi -> auto, then enter ansi.
+        self.keys("c")
+        self.wait(lambda: self.info()["scheme"] == "dark")
+        self.keys("c")
+        self.wait(lambda: self.info()["scheme"] == "light")
+        self.keys("c")
+        self.wait(lambda: self.info()["scheme"] == "ansi")
+        self.keys("c")
+        self.wait(lambda: self.info()["scheme"] == "auto")
+        self.call("set_scheme", {"scheme": "ansi"})
+        self.keys("esc")
 
         vts = {}
         for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
@@ -7353,18 +7743,13 @@ class RexueTasks(RexueBase):
                 plain_lines[foot2_idx].index("K"),
             }
             self.assertEqual(len(axes), 1, f"left axis misaligned at {scheme}: {axes}")
-            # Spacious vertical rhythm on tall panes (h=24): top/bottom margins and blank row between tasks.
+            # Flush edge-to-edge chrome on tall panes (h=24): header row 0, hdr_gap row 1, footer flush at bottom.
             self.assertEqual(self.info()["last_height"], 24)
-            self.assertEqual(plain_lines[0].strip(), "")
-            self.assertEqual(hdr_idx, 1)
-            self.assertEqual(plain_lines[hdr_idx + 1].strip(), "")
+            self.assertEqual(hdr_idx, 0)
+            self.assertEqual(plain_lines[1].strip(), "")
             self.assertEqual(plain_lines[open_idx + 1].strip(), "")
-            # Footer row 2 sits on 0-based row 22 (leaving row 23 as blank bottom padding).
-            self.assertEqual(foot2_idx, 22)
-            if len(plain_lines) == 24:
-                self.assertEqual(plain_lines[23].strip(), "")
-            else:
-                self.assertEqual(len(plain_lines), 23)
+            self.assertEqual(foot2_idx, 23)
+            self.assertEqual(len(plain_lines), 24)
             # Completed item uses filled accent ✓ (reverse + ANSI blue) and dimmed text; selected row uses reverse.
             done_line = vt_lines[done_idx]
             self.assertIsNotNone(dim_re.search(done_line), f"done line missing dim in {scheme}: {done_line!r}")
@@ -7442,7 +7827,7 @@ class RexueTasks(RexueBase):
         self.keys("space")
         self.wait(lambda: self.info()["done_count"] == 1)
         self.assertEqual([t["done"] for t in self.info()["tasks"]], [False, True, False])
-        self.assertIn("1 done", next(ln for ln in self.screen().splitlines() if "Tasks" in ln))
+        self.assertIn("1/3", next(ln for ln in self.screen().splitlines() if "TASKS" in ln))
 
         # K/J reorder and boundary no-ops.
         self.keys("shift+k")
@@ -7491,17 +7876,15 @@ class RexueTasks(RexueBase):
                 self.wait(lambda: self.info()["last_width"] == w)
                 lines = self.screen(trim=False).splitlines()
                 self.assertEqual(self.info()["last_height"], 12)
-                self.assertIn(len(lines), (11, 12))
-                self.assertEqual(lines[0].strip(), "")
-                self.assertEqual(lines[2].strip(), "")
-                pad_x = 2 if w >= 36 else (1 if w >= 26 else 0)
+                self.assertEqual(len(lines), 12)
+                # Flush edge-to-edge chrome at h=12: header on row 0, no dead top/bot stripes, hdr_gap=0.
+                self.assertIn("TASKS", lines[0])
+                pad_x = 2 if w >= 36 else (1 if w >= 24 else 0)
                 gap_after_icon = 2 if w >= 32 else 1
                 text_col = pad_x + 1 + gap_after_icon
-                # h=12 has 1 top pad, 1 hdr, 1 hdr_gap, body, 2 footer, 1 bot pad (trailing blank may be trimmed by capture).
-                has_bot_pad = len(lines) == 12
-                if has_bot_pad:
-                    self.assertEqual(lines[-1].strip(), "")
-                body = lines[3:-3] if has_bot_pad else lines[3:-2]
+                # Adaptive footer: 1 row at w >= 54, 2 rows at w < 54.
+                foot_h = 1 if w >= 54 else 2
+                body = lines[1:-foot_h]
                 for ln in body:
                     if not ln.strip():
                         continue
@@ -7511,10 +7894,14 @@ class RexueTasks(RexueBase):
                         self.assertEqual(self.cell_width(before_rail), w - 1, f"w={w} line={ln!r}")
                         self.assertTrue(before_rail.endswith(" "), f"missing gutter before rail at w={w}: {ln!r}")
                     # Continuation lines align under text start (hanging indent).
-                    if "☐" not in ln and "✓" not in ln and "Add a task" not in ln:
-                        self.assertEqual(ln[:text_col], " " * text_col, f"bad hanging indent at w={w}: {ln!r}")
+                    if "◇" not in ln and "◆" not in ln and "☐" not in ln and "✓" not in ln and "Add a task" not in ln:
+                        content_prefix = ln[:text_col]
+                        if content_prefix.startswith("┃"):
+                            self.assertEqual(content_prefix, "┃" + " " * (text_col - 1), f"bad hanging indent at w={w}: {ln!r}")
+                        else:
+                            self.assertEqual(content_prefix, " " * text_col, f"bad hanging indent at w={w}: {ln!r}")
                 # Footer rows never overflow and show all 6 actions without mid-label truncation.
-                footer = lines[-3:-1] if has_bot_pad else lines[-2:]
+                footer = lines[-foot_h:]
                 for fl in footer:
                     self.assertLessEqual(self.cell_width(fl), w, f"footer overflow at w={w}: {fl!r}")
                 joined_footer = " ".join(footer)
@@ -7559,7 +7946,7 @@ class RexueTasks(RexueBase):
 
         # Click checkbox (0-based coords) on row 1 ("Alpha") to toggle done.
         alpha_y = next(i for i, ln in enumerate(lines) if "Alpha" in ln)
-        alpha_x = self.cell_width(lines[alpha_y][:lines[alpha_y].index("☐")])
+        alpha_x = self.cell_width(lines[alpha_y][:lines[alpha_y].index("◇")])
         self.click_at(alpha_x, alpha_y)
         self.wait(lambda: self.info()["done_count"] == 1)
         self.assertTrue(self.info()["tasks"][0]["done"])

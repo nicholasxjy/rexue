@@ -1,6 +1,7 @@
 -- Native Tasks block: simple global 2-state Markdown checklist.
--- Zero hardcoded RGB: uses symbolic terminal defaults and ANSI slots only.
+-- Supports adaptive NIGHTWIRE/Daylight Cyber ("auto" default), "dark", "light", and zero-RGB ("ansi").
 local dir = rex.fs.script_dir()
+local theme = dofile(dir .. "/rexue_theme.lua")
 local store = dofile(dir .. "/rexue_tasks_store.lua")
 local width, truncate = rex.text.width, rex.text.truncate
 
@@ -41,61 +42,127 @@ local function sanitize_display(s)
 end
 
 --------------------------------------------------------------------------------
--- Zero-RGB Symbolic Terminal Palette
+-- Multi-Theme Palette: Adaptive ("auto"), NIGHTWIRE ("dark"), Daylight Cyber ("light"), ANSI ("ansi")
 --------------------------------------------------------------------------------
-local function make_style(spec)
-  local ok, st = pcall(rex.tui.style, spec)
-  if ok then return st end
-  if spec.strikethrough then
-    local fallback = {}
-    for k, v in pairs(spec) do fallback[k] = v end
-    fallback.strikethrough = nil
-    fallback.dim = true
-    return rex.tui.style(fallback)
-  end
-  local safe = {}
-  if spec.fg ~= nil then safe.fg = spec.fg end
-  if spec.bg ~= nil then safe.bg = spec.bg end
-  if spec.bold then safe.bold = true end
-  if spec.dim then safe.dim = true end
-  if spec.reverse then safe.reverse = true end
-  return rex.tui.style(safe)
-end
-
-local function build_palette()
-  local S = make_style
-  local function ansi(index)
-    return { light = index, dark = index + 8 }
-  end
+local function build_ansi_palette()
+  local S = theme.safe_style
+  local ansi = theme.ansi
   local red, yellow, blue = ansi(1), ansi(3), ansi(4)
   return {
-    plain          = S{ fg = "default", bg = "default" },
-    strong         = S{ fg = "default", bg = "default", bold = true },
-    dim            = S{ fg = "default", bg = "default", dim = true },
-    accent         = S{ fg = blue, bg = "default", bold = true },
-    accent_plain   = S{ fg = blue, bg = "default" },
-    check_done     = S{ fg = blue, bg = "default", reverse = true, bold = true },
-    sel_row        = S{ fg = "default", bg = "default", reverse = true },
-    sel_check_open = S{ fg = "default", bg = "default", dim = true, reverse = true },
-    sel_text       = S{ fg = "default", bg = "default", reverse = true, bold = true },
-    sel_done_text  = S{ fg = "default", bg = "default", reverse = true, dim = true },
-    done_text      = S{ fg = "default", bg = "default", dim = true },
-    cursor         = S{ fg = "default", bg = "default", reverse = true },
-    err            = S{ fg = red, bg = "default", bold = true },
-    notice         = S{ fg = blue, bg = "default" },
-    notice_undo    = S{ fg = yellow, bg = "default" },
-    notice_key     = S{ fg = yellow, bg = "default", bold = true },
-    rail_track     = S{ fg = "default", bg = "default", dim = true },
-    rail_thumb     = S{ fg = blue, bg = "default" },
-    foot_key       = S{ fg = "default", bg = "default", reverse = true },
-    foot_label     = S{ fg = "default", bg = "default", dim = true },
-    help_title     = S{ fg = blue, bg = "default", bold = true },
-    help_key       = S{ fg = blue, bg = "default", bold = true },
-    help_text      = S{ fg = "default", bg = "default" },
+    is_cyber        = false,
+    plain           = S{ fg = "default", bg = "default" },
+    hdr_bg          = S{ fg = "default", bg = "default" },
+    hdr_strong      = S{ fg = "default", bg = "default", bold = true },
+    hdr_accent      = S{ fg = blue, bg = "default", bold = true },
+    hdr_dim         = S{ fg = "default", bg = "default", dim = true },
+    hdr_tag_edge    = S{ fg = blue, bg = "default", bold = true },
+    hdr_tag_body    = S{ fg = blue, bg = "default", reverse = true, bold = true },
+    foot_bg         = S{ fg = "default", bg = "default" },
+    strong          = S{ fg = "default", bg = "default", bold = true },
+    dim             = S{ fg = "default", bg = "default", dim = true },
+    accent          = S{ fg = blue, bg = "default", bold = true },
+    accent_plain    = S{ fg = blue, bg = "default" },
+    bar_fill        = S{ fg = blue, bg = "default", bold = true },
+    bar_empty       = S{ fg = "default", bg = "default", dim = true },
+    check_open      = S{ fg = "default", bg = "default", dim = true },
+    check_done      = S{ fg = blue, bg = "default", reverse = true, bold = true },
+    sel_row         = S{ fg = "default", bg = "default", reverse = true },
+    sel_rail        = S{ fg = blue, bg = "default", reverse = true, bold = true },
+    sel_check_open  = S{ fg = "default", bg = "default", dim = true, reverse = true },
+    sel_check_done  = S{ fg = blue, bg = "default", reverse = true, bold = true },
+    sel_text        = S{ fg = "default", bg = "default", reverse = true, bold = true },
+    sel_done_text   = S{ fg = "default", bg = "default", reverse = true, dim = true },
+    edit_bg         = S{ fg = "default", bg = "default" },
+    edit_rail       = S{ fg = blue, bg = "default", bold = true },
+    edit_text       = S{ fg = "default", bg = "default", bold = true },
+    done_text       = S{ fg = "default", bg = "default", dim = true },
+    cursor          = S{ fg = "default", bg = "default", reverse = true },
+    err_bg          = S{ fg = red, bg = "default" },
+    err             = S{ fg = red, bg = "default", bold = true },
+    notice_bg       = S{ fg = blue, bg = "default" },
+    notice          = S{ fg = blue, bg = "default" },
+    warn_bg         = S{ fg = yellow, bg = "default" },
+    notice_undo     = S{ fg = yellow, bg = "default" },
+    notice_key      = S{ fg = yellow, bg = "default", bold = true },
+    rail_track      = S{ fg = "default", bg = "default", dim = true },
+    rail_thumb      = S{ fg = blue, bg = "default" },
+    help_rail_track = S{ fg = "default", bg = "default", dim = true },
+    help_rail_thumb = S{ fg = blue, bg = "default" },
+    foot_key        = S{ fg = "default", bg = "default", reverse = true },
+    foot_label      = S{ fg = "default", bg = "default", dim = true },
+    help_title      = S{ fg = blue, bg = "default", bold = true },
+    help_key        = S{ fg = blue, bg = "default", bold = true },
+    help_text       = S{ fg = "default", bg = "default" },
+    help_bg         = S{ fg = "default", bg = "default" },
   }
 end
 
-local P = build_palette()
+local function build_cyber_palette(t)
+  local S = theme.safe_style
+  local bg = t.bg_void
+  local ink_on_neon = t.ink_on_neon
+  return {
+    is_cyber        = true,
+    plain           = S{ fg = t.ink_primary, bg = bg },
+    hdr_bg          = S{ fg = t.ink_primary, bg = t.bg_chrome },
+    hdr_strong      = S{ fg = t.ink_primary, bg = t.bg_chrome, bold = true },
+    hdr_accent      = S{ fg = t.cyan, bg = t.bg_chrome, bold = true },
+    hdr_tag_edge    = S{ fg = t.cyan, bg = t.bg_chrome },
+    hdr_tag_body    = S{ fg = ink_on_neon, bg = t.cyan, bold = true },
+    hdr_dim         = S{ fg = t.ink_secondary, bg = t.bg_chrome },
+    foot_bg         = S{ fg = t.ink_muted, bg = t.bg_chrome },
+    strong          = S{ fg = t.ink_primary, bg = bg, bold = true },
+    dim             = S{ fg = t.ink_muted, bg = bg },
+    accent          = S{ fg = t.cyan, bg = bg, bold = true },
+    accent_plain    = S{ fg = t.cyan, bg = bg },
+    bar_fill        = S{ fg = t.acid, bg = t.bg_chrome, bold = true },
+    bar_empty       = S{ fg = t.wire_dim, bg = t.bg_chrome },
+    check_open      = S{ fg = t.cyan_dim, bg = bg },
+    check_done      = S{ fg = t.acid, bg = bg, bold = true },
+    sel_row         = S{ fg = t.ink_primary, bg = t.bg_sel_focus },
+    sel_rail        = S{ fg = t.cyan, bg = t.bg_sel_focus, bold = true },
+    sel_check_open  = S{ fg = t.cyan, bg = t.bg_sel_focus, bold = true },
+    sel_check_done  = S{ fg = t.acid, bg = t.bg_sel_focus, bold = true },
+    sel_text        = S{ fg = t.ink_primary, bg = t.bg_sel_focus, bold = true },
+    sel_done_text   = S{ fg = t.ink_muted, bg = t.bg_sel_focus, strikethrough = true },
+    edit_bg         = S{ fg = t.ink_primary, bg = t.bg_edit_bay },
+    edit_rail       = S{ fg = t.cyan, bg = t.bg_edit_bay, bold = true },
+    edit_text       = S{ fg = t.ink_primary, bg = t.bg_edit_bay, bold = true },
+    done_text       = S{ fg = t.ink_muted, bg = bg, strikethrough = true },
+    cursor          = S{ fg = ink_on_neon, bg = t.cyan, bold = true },
+    err_bg          = S{ fg = t.crimson, bg = t.bg_err },
+    err             = S{ fg = t.crimson, bg = t.bg_err, bold = true },
+    notice_bg       = S{ fg = t.cyan, bg = t.bg_notice },
+    notice          = S{ fg = t.cyan, bg = t.bg_notice },
+    warn_bg         = S{ fg = t.amber, bg = t.bg_warn },
+    notice_undo     = S{ fg = t.amber, bg = t.bg_warn },
+    notice_key      = S{ fg = t.amber, bg = t.bg_warn, bold = true },
+    rail_track      = S{ fg = t.wire_dim, bg = bg },
+    rail_thumb      = S{ fg = t.cyan, bg = bg, bold = true },
+    help_rail_track = S{ fg = t.wire_dim, bg = t.bg_surface },
+    help_rail_thumb = S{ fg = t.cyan, bg = t.bg_surface, bold = true },
+    foot_key        = S{ fg = t.cyan, bg = t.bg_elevated, bold = true },
+    foot_label      = S{ fg = t.ink_secondary, bg = t.bg_chrome },
+    help_title      = S{ fg = ink_on_neon, bg = t.cyan, bold = true },
+    help_key        = S{ fg = t.cyan, bg = t.bg_surface, bold = true },
+    help_text       = S{ fg = t.ink_primary, bg = t.bg_surface },
+    help_bg         = S{ fg = t.ink_primary, bg = t.bg_surface },
+  }
+end
+
+local palettes = {
+  auto  = build_cyber_palette(theme.tokens("auto")),
+  dark  = build_cyber_palette(theme.tokens("dark")),
+  light = build_cyber_palette(theme.tokens("light")),
+  ansi  = build_ansi_palette(),
+}
+local P = palettes[theme.DEFAULT_SCHEME]
+
+local function activate_palette(scheme)
+  local mode = theme.normalize_scheme(scheme)
+  P = palettes[mode]
+  return P
+end
 
 --------------------------------------------------------------------------------
 -- Grapheme-safe Offset-Preserving Wrapping & Cursor Helpers
@@ -241,7 +308,7 @@ local function place_cursor(c, lines, idx, col)
 end
 
 local function move_edit_vertical(c, delta)
-  local lines = wrap_line(c.edit_text, c.text_w or 20)
+  local lines = wrap_line(c.edit_text, c.edit_text_w or math.max(1, (c.text_w or 20) - 1))
   local i = cursor_wrapped_row(lines, c.edit_cursor)
   local target = i + delta
   if target < 1 then
@@ -585,37 +652,37 @@ end
 --------------------------------------------------------------------------------
 -- Layout Metrics, Visual Row Builder & Scroll Anchoring
 --------------------------------------------------------------------------------
-local function layout_metrics(w, h)
-  local pad_x = (w >= 36) and 2 or ((w >= 26) and 1 or 0)
+local function layout_metrics(w, h, help_mode, editing)
+  local pad_x = (w >= 36) and 2 or ((w >= 24) and 1 or 0)
   local left_x = 1 + pad_x
+  local chrome_right = math.max(left_x, w - pad_x)
   local gap_after_icon = (w >= 32) and 2 or 1
   local prefix_w = 1 + gap_after_icon
   local text_x = left_x + prefix_w
   local right_edge = math.max(left_x, w - math.max(pad_x, 2))
   local text_w = math.max(1, right_edge - text_x + 1)
-  local pill_x1 = math.max(1, left_x - 1)
-  local pill_x2 = math.max(right_edge, w - 2)
-  local pill_w = math.max(1, pill_x2 - pill_x1 + 1)
+  local edit_text_w = math.max(1, text_w - 1)
+  local foot_h = (help_mode or editing or h <= 7 or w >= 54) and 1 or 2
   return {
     pad_x = pad_x,
     left_x = left_x,
+    chrome_right = chrome_right,
     gap_after_icon = gap_after_icon,
     prefix_w = prefix_w,
     text_x = text_x,
     right_edge = right_edge,
     text_w = text_w,
-    pill_x1 = pill_x1,
-    pill_x2 = pill_x2,
-    pill_w = pill_w,
-    top_pad = (h >= 10) and 1 or 0,
-    hdr_gap = (h >= 12) and 1 or 0,
-    bot_pad = (h >= 12) and 1 or 0,
+    edit_text_w = edit_text_w,
+    pill_x1 = 1,
+    hdr_gap = (not help_mode and h >= 18) and 1 or 0,
+    foot_h = foot_h,
     spacious = (h >= 22),
     add_gap = (h >= 10),
   }
 end
 
-local function build_visual_rows(c, text_w, spacious, add_gap)
+local function build_visual_rows(c, text_w, edit_text_w, spacious, add_gap)
+  edit_text_w = edit_text_w or math.max(1, text_w - 1)
   local rows = {}
   local selected_range = nil
   local cursor_visual_idx = nil
@@ -628,7 +695,7 @@ local function build_visual_rows(c, text_w, spacious, add_gap)
     local is_editing = c.editing and c.edit_kind == "edit" and c.selected_index == i
     local is_sel = (not c.on_add_row) and c.selected_index == i
     local src_text = is_editing and c.edit_text or t.text
-    local wrapped = wrap_line(src_text, text_w)
+    local wrapped = wrap_line(src_text, is_editing and edit_text_w or text_w)
     local first_v = #rows + 1
     local cur_sub = is_editing and cursor_wrapped_row(wrapped, c.edit_cursor) or nil
     for s = 1, #wrapped do
@@ -661,7 +728,7 @@ local function build_visual_rows(c, text_w, spacious, add_gap)
 
   -- Bottom `+ Add a task` row (or inline add editor)
   if c.editing and c.edit_kind == "add" then
-    local wrapped = wrap_line(c.edit_text, text_w)
+    local wrapped = wrap_line(c.edit_text, edit_text_w)
     local first_v = #rows + 1
     local cur_sub = cursor_wrapped_row(wrapped, c.edit_cursor)
     for s = 1, #wrapped do
@@ -747,30 +814,101 @@ end
 --------------------------------------------------------------------------------
 -- Drawing
 --------------------------------------------------------------------------------
-local function draw_scrollbar(frame, x, y0, h, total, offset)
+local function draw_scrollbar(frame, x, y0, h, total, offset, track_st, thumb_st)
   if total <= h or h <= 0 then return end
+  track_st = track_st or P.rail_track
+  thumb_st = thumb_st or P.rail_thumb
   local thumb_h = math.max(1, math.floor(h * h / total + 0.5))
   local max_off = math.max(1, total - h)
   local thumb_y = math.floor((offset - 1) * (h - thumb_h) / max_off + 0.5)
   for i = 0, h - 1 do
     local is_thumb = i >= thumb_y and i < thumb_y + thumb_h
-    frame:print(x, y0 + i, (is_thumb and P.rail_thumb or P.rail_track)(is_thumb and "┃" or "│"))
+    frame:print(x, y0 + i, (is_thumb and thumb_st or track_st)(is_thumb and "┃" or "│"))
   end
 end
 
 local function draw_header(c, frame, m)
-  frame:fill(P.plain)
+  frame:fill(P.hdr_bg)
   local left_x = m.left_x
-  local right_edge = m.right_edge
+  local right_edge = m.chrome_right
   local avail = math.max(0, right_edge - left_x + 1)
+  if avail <= 0 then return end
   local gap_s = string.rep(" ", m.gap_after_icon)
 
-  local left_end = frame:print(left_x, 1, P.accent("◔"), P.plain(gap_s), P.strong("Tasks")) - 1
+  if c.help then
+    if P.is_cyber then
+      if avail >= 10 then
+        local left_end = frame:print(left_x, 1, P.hdr_tag_edge("◢"), P.hdr_tag_body(" TASKS "), P.hdr_tag_edge("◤")) - 1
+        local rem = right_edge - left_end
+        if rem >= 12 then
+          frame:print(left_end + 1, 1, P.hdr_dim(fit(" · Shortcuts", rem)))
+        elseif rem >= 5 then
+          frame:print(left_end + 1, 1, P.hdr_dim(fit(" Keys", rem)))
+        end
+      else
+        local title = fit("Keys", math.max(0, avail - 2))
+        if title ~= "" then
+          frame:print(left_x, 1, P.hdr_tag_edge("◈"), P.hdr_bg(" "), P.hdr_strong(title))
+        else
+          frame:print(left_x, 1, P.hdr_tag_edge("◈"))
+        end
+      end
+    else
+      local title = fit("Tasks — Shortcuts", math.max(0, avail - 1 - m.gap_after_icon))
+      if title ~= "" then
+        frame:print(left_x, 1, P.hdr_accent("◔"), P.hdr_bg(gap_s), P.hdr_strong(title))
+      else
+        frame:print(left_x, 1, P.hdr_accent("◔"))
+      end
+    end
+    return
+  end
+
+  local left_end
+  if P.is_cyber and avail >= 10 then
+    left_end = frame:print(left_x, 1, P.hdr_tag_edge("◢"), P.hdr_tag_body(" TASKS "), P.hdr_tag_edge("◤")) - 1
+  elseif P.is_cyber then
+    local title = fit("Tasks", math.max(0, avail - 1 - m.gap_after_icon))
+    if title ~= "" then
+      left_end = frame:print(left_x, 1, P.hdr_tag_edge("◈"), P.hdr_bg(gap_s), P.hdr_strong(title)) - 1
+    else
+      left_end = frame:print(left_x, 1, P.hdr_tag_edge("◈")) - 1
+    end
+  else
+    local title = fit("Tasks", math.max(0, avail - 1 - m.gap_after_icon))
+    if title ~= "" then
+      left_end = frame:print(left_x, 1, P.hdr_accent("◔"), P.hdr_bg(gap_s), P.hdr_strong(title)) - 1
+    else
+      left_end = frame:print(left_x, 1, P.hdr_accent("◔")) - 1
+    end
+  end
   local left_used = left_end - left_x + 1
   local done_n = count_done(c.tasks)
+  local total_n = #c.tasks
+  local dim_st = P.hdr_dim
+
+  if P.is_cyber then
+    local frac_s = string.format("%d/%d", done_n, total_n)
+    local bar_w = 5
+    if total_n > 0 then
+      local filled, empty = theme.progress_bar(done_n, total_n, bar_w)
+      local bar_vis_w = text_width(filled) + text_width(empty)
+      local bar_need = left_used + 2 + bar_vis_w + 1 + text_width(frac_s)
+      if bar_need <= avail then
+        local lx = right_edge - (bar_vis_w + 1 + text_width(frac_s)) + 1
+        frame:print(lx, 1, P.bar_fill(filled), P.bar_empty(empty), P.hdr_bg(" "), dim_st(frac_s))
+        return
+      end
+    end
+    if left_used + 1 + text_width(frac_s) <= avail then
+      local lx = right_edge - text_width(frac_s) + 1
+      frame:print(lx, 1, dim_st(frac_s))
+    end
+    return
+  end
+
   local full_s = done_n .. " done"
   local short_s = tostring(done_n)
-
   local label = nil
   if left_used + 1 + text_width(full_s) <= avail then
     label = full_s
@@ -779,36 +917,56 @@ local function draw_header(c, frame, m)
   end
   if label then
     local lx = right_edge - text_width(label) + 1
-    frame:print(lx, 1, P.dim(label))
+    frame:print(lx, 1, dim_st(label))
   end
 end
 
 local function draw_notice(c, frame, m, abs_y)
-  frame:fill(P.plain)
   local left_x = m.left_x
-  local max_w = math.max(1, m.right_edge - left_x + 1)
+  local max_w = math.max(1, m.chrome_right - left_x + 1)
   c.hit.notice_y = abs_y
   if c.error then
+    frame:fill(P.err_bg)
     local msg = sanitize_display(c.error)
-    frame:print(left_x, 1, P.err(fit(msg, max_w)))
+    local pre = P.is_cyber and "✕ " or ""
+    frame:print(left_x, 1, P.err(fit(pre .. msg, max_w)))
     return
   end
   if c.notice then
     local msg = sanitize_display(c.notice)
     if c.notice_is_undo and c.deleted_backup then
+      frame:fill(P.warn_bg)
+      local pre = P.is_cyber and "↺ " or ""
       local prefix, suffix = msg:match("^(.-)%s*·%s*(u undo)$")
       if prefix and suffix then
-        local suf_w = text_width(" · ") + text_width(suffix)
-        if max_w > suf_w + 4 then
-          local pre_fit = fit(prefix, max_w - suf_w)
-          frame:print(left_x, 1, P.notice_undo(pre_fit), P.dim(" · "), P.notice_key(suffix))
+        local sep = " · "
+        local suf_w = text_width(sep) + text_width(suffix)
+        local pre_budget = max_w - suf_w
+        if pre_budget > 4 then
+          local lead, quoted, tail = prefix:match('^(Deleted ")(.*)(")$')
+          local pre_fit
+          if lead and quoted and tail and text_width(pre .. prefix) > pre_budget then
+            local inner_w = pre_budget - text_width(pre .. lead .. tail)
+            if inner_w >= 1 then
+              pre_fit = pre .. lead .. fit(quoted, inner_w) .. tail
+            else
+              pre_fit = fit(pre .. "Deleted", pre_budget)
+            end
+          else
+            pre_fit = fit(pre .. prefix, pre_budget)
+          end
+          frame:print(left_x, 1, P.notice_undo(pre_fit), P.warn_bg(sep), P.notice_key(suffix))
           return
         end
       end
-      frame:print(left_x, 1, P.notice_undo(fit(msg, max_w)))
+      frame:print(left_x, 1, P.notice_undo(fit(pre .. msg, max_w)))
     else
-      frame:print(left_x, 1, P.notice(fit(msg, max_w)))
+      frame:fill(P.notice_bg)
+      local pre = P.is_cyber and "◈ " or ""
+      frame:print(left_x, 1, P.notice(fit(pre .. msg, max_w)))
     end
+  else
+    frame:fill(P.plain)
   end
 end
 
@@ -822,15 +980,16 @@ local function measure_hint_row(items, gap)
   return total
 end
 
-local function draw_hint_row(frame, y, abs_y, start_x, items, gap, btns)
+local function draw_hint_row(frame, y, abs_y, start_x, max_x, items, gap, btns)
   local x = start_x
+  local limit = math.min(max_x, frame.width)
   for i = 1, #items do
     local it = items[i]
     local key_s = it[1]
     local lbl_s = it[2]
     local w_seg = text_width(key_s) + 1 + text_width(lbl_s)
-    if x + w_seg - 1 > frame.width then break end
-    frame:print(x, y, P.foot_key(key_s), P.plain(" "), P.foot_label(lbl_s))
+    if x + w_seg - 1 > limit then break end
+    frame:print(x, y, P.foot_key(key_s), P.foot_bg(" "), P.foot_label(lbl_s))
     if it[3] then
       btns[#btns + 1] = { x1 = x, x2 = x + w_seg - 1, y = abs_y, action = it[3] }
     end
@@ -838,70 +997,134 @@ local function draw_hint_row(frame, y, abs_y, start_x, items, gap, btns)
   end
 end
 
+local function flow_wrap_hints(items, avail, gap)
+  local rows = { {}, {} }
+  local row_w = { 0, 0 }
+  local r_idx = 1
+  local fits = true
+  for i = 1, #items do
+    local it = items[i]
+    local item_w = text_width(it[1]) + 1 + text_width(it[2])
+    local add_w = row_w[r_idx] == 0 and item_w or (gap + item_w)
+    if r_idx == 1 and row_w[1] > 0 and row_w[1] + add_w > avail then
+      r_idx = 2
+      add_w = item_w
+    end
+    if row_w[r_idx] + add_w > avail then
+      fits = false
+    end
+    rows[r_idx][#rows[r_idx] + 1] = it
+    row_w[r_idx] = row_w[r_idx] + add_w
+  end
+  return rows, fits
+end
+
 local function draw_footer(c, frame, m, abs_y1)
-  frame:fill(P.plain)
-  local w = frame.width
+  frame:fill(P.foot_bg)
   local left_x = m.left_x
-  local avail = math.max(1, w - left_x + 1)
+  local max_x = m.chrome_right
+  local avail = math.max(1, max_x - left_x + 1)
   local btns = {}
   c.hit.footer_y1 = abs_y1
-  c.hit.footer_y2 = abs_y1 + 1
+  c.hit.footer_y2 = (m.foot_h >= 2) and (abs_y1 + 1) or nil
   c.hit.footer_btns = btns
 
   if c.help then
-    local items = w >= 32
+    local items = avail >= 25
       and { { "↑↓", "scroll", nil }, { "? / Esc", "close", "close_help" } }
       or { { "↑↓", "scroll", nil }, { "Esc", "close", "close_help" } }
-    draw_hint_row(frame, 1, abs_y1, left_x, items, 2, btns)
+    local gap = measure_hint_row(items, 2) <= avail and 2 or 1
+    draw_hint_row(frame, 1, abs_y1, left_x, max_x, items, gap, btns)
     return
   end
 
   if c.editing then
-    local items = w >= 26
+    local items = avail >= 22
       and { { "Enter", "save", "save" }, { "Esc", "cancel", "cancel" } }
       or { { "↵", "save", "save" }, { "Esc", "cancel", "cancel" } }
-    local gap = measure_hint_row(items, 3) <= avail and 3 or 2
-    draw_hint_row(frame, 1, abs_y1, left_x, items, gap, btns)
+    local gap = measure_hint_row(items, 3) <= avail and 3 or (measure_hint_row(items, 2) <= avail and 2 or 1)
+    draw_hint_row(frame, 1, abs_y1, left_x, max_x, items, gap, btns)
     return
   end
 
-  if w >= 28 then
-    local tiers = {
+  -- Single-row footer (wide standalone panes w >= 54 or very short panes h <= 7)
+  if m.foot_h == 1 then
+    local single_tiers = {
       {
         gap = 3,
-        r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "d", "delete", "delete" } },
-        r2 = { { "K", "move up", "move_up" }, { "J", "move down", "move_down" } },
+        items = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" },
+                  { "d", "delete", "delete" }, { "K", "move up", "move_up" }, { "J", "move down", "move_down" } },
       },
       {
         gap = 2,
-        r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "d", "delete", "delete" } },
-        r2 = { { "K", "move up", "move_up" }, { "J", "move down", "move_down" } },
+        items = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" },
+                  { "d", "delete", "delete" }, { "K", "move up", "move_up" }, { "J", "move down", "move_down" } },
       },
       {
         gap = 2,
-        r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "d", "del", "delete" } },
-        r2 = { { "K", "up", "move_up" }, { "J", "down", "move_down" } },
+        items = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" },
+                  { "d", "delete", "delete" }, { "K", "up", "move_up" }, { "J", "down", "move_down" } },
+      },
+      {
+        gap = 2,
+        items = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" },
+                  { "d", "del", "delete" }, { "K", "up", "move_up" }, { "J", "down", "move_down" } },
       },
       {
         gap = 1,
-        r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "d", "del", "delete" } },
-        r2 = { { "K", "up", "move_up" }, { "J", "down", "move_down" } },
+        items = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" },
+                  { "d", "del", "delete" }, { "K", "up", "move_up" }, { "J", "down", "move_down" } },
+      },
+      {
+        gap = 1,
+        items = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" },
+                  { "d", "del", "delete" }, { "K", "up", "move_up" }, { "J", "dn", "move_down" } },
       },
     }
-    local chosen = tiers[#tiers]
-    for i = 1, #tiers do
-      local t = tiers[i]
-      if measure_hint_row(t.r1, t.gap) <= avail and measure_hint_row(t.r2, t.gap) <= avail then
-        chosen = t
+    local chosen = single_tiers[#single_tiers]
+    for i = 1, #single_tiers do
+      if measure_hint_row(single_tiers[i].items, single_tiers[i].gap) <= avail then
+        chosen = single_tiers[i]
         break
       end
     end
-    draw_hint_row(frame, 1, abs_y1, left_x, chosen.r1, chosen.gap, btns)
-    draw_hint_row(frame, 2, abs_y1 + 1, left_x, chosen.r2, chosen.gap, btns)
+    draw_hint_row(frame, 1, abs_y1, left_x, max_x, chosen.items, chosen.gap, btns)
     return
   end
 
-  -- Flow wrap fallback for ultra-narrow widths (w < 28)
+  -- Two-row footer for narrow Studio panes (w < 54, h >= 8)
+  local tiers = {
+    {
+      gap = 3,
+      r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "d", "delete", "delete" } },
+      r2 = { { "K", "move up", "move_up" }, { "J", "move down", "move_down" } },
+    },
+    {
+      gap = 2,
+      r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "d", "delete", "delete" } },
+      r2 = { { "K", "move up", "move_up" }, { "J", "move down", "move_down" } },
+    },
+    {
+      gap = 2,
+      r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "d", "del", "delete" } },
+      r2 = { { "K", "up", "move_up" }, { "J", "down", "move_down" } },
+    },
+    {
+      gap = 1,
+      r1 = { { "a", "add", "add" }, { "e", "edit", "edit" }, { "␣", "done", "toggle" }, { "d", "del", "delete" } },
+      r2 = { { "K", "up", "move_up" }, { "J", "down", "move_down" } },
+    },
+  }
+  for i = 1, #tiers do
+    local t = tiers[i]
+    if measure_hint_row(t.r1, t.gap) <= avail and measure_hint_row(t.r2, t.gap) <= avail then
+      draw_hint_row(frame, 1, abs_y1, left_x, max_x, t.r1, t.gap, btns)
+      draw_hint_row(frame, 2, abs_y1 + 1, left_x, max_x, t.r2, t.gap, btns)
+      return
+    end
+  end
+
+  -- Flow-wrap fallback for ultra-narrow widths (tries gap=2, then gap=1 so all 6 hints fit down to w=20)
   local all_items = {
     { "a", "add", "add" },
     { "e", "edit", "edit" },
@@ -910,34 +1133,22 @@ local function draw_footer(c, frame, m, abs_y1)
     { "K", "up", "move_up" },
     { "J", "down", "move_down" },
   }
-  local rows = { {}, {} }
-  local row_w = { 0, 0 }
-  local r_idx = 1
+  local rows, fits = flow_wrap_hints(all_items, avail, 2)
   local gap = 2
-  for i = 1, #all_items do
-    local it = all_items[i]
-    local item_w = text_width(it[1]) + 1 + text_width(it[2])
-    local add_w = row_w[r_idx] == 0 and item_w or (gap + item_w)
-    if r_idx == 1 and row_w[1] > 0 and row_w[1] + add_w > avail then
-      r_idx = 2
-      add_w = item_w
-    end
-    rows[r_idx][#rows[r_idx] + 1] = it
-    row_w[r_idx] = row_w[r_idx] + add_w
+  if not fits then
+    rows = flow_wrap_hints(all_items, avail, 1)
+    gap = 1
   end
-  local gap1 = measure_hint_row(rows[1], 2) <= avail and 2 or 1
-  local gap2 = measure_hint_row(rows[2], 2) <= avail and 2 or 1
-  draw_hint_row(frame, 1, abs_y1, left_x, rows[1], gap1, btns)
-  draw_hint_row(frame, 2, abs_y1 + 1, left_x, rows[2], gap2, btns)
+  local gap1 = measure_hint_row(rows[1], gap) <= avail and gap or 1
+  local gap2 = measure_hint_row(rows[2], gap) <= avail and gap or 1
+  draw_hint_row(frame, 1, abs_y1, left_x, max_x, rows[1], gap1, btns)
+  draw_hint_row(frame, 2, abs_y1 + 1, left_x, max_x, rows[2], gap2, btns)
 end
 
 local function draw_help(c, frame, m)
-  frame:fill(P.help_text)
-  local hdr, rest = frame:cut_top(1)
+  frame:fill(P.help_bg)
   local x = m.left_x
-  hdr:print(x, 1, P.help_title(fit("Tasks — Shortcuts", math.max(1, hdr.width - x))))
-
-  local narrow = rest.width < 36
+  local narrow = frame.width < 36
   local items = narrow and {
     { "j / k", "Move" },
     { "a / n", "Add task" },
@@ -946,6 +1157,7 @@ local function draw_help(c, frame, m)
     { "d / BS", "Delete task" },
     { "u", "Undo delete" },
     { "K / J", "Move up/down" },
+    { "c", "Cycle theme" },
     { "r", "Reload file" },
     { "? / q", "Help / Close" },
   } or {
@@ -957,24 +1169,34 @@ local function draw_help(c, frame, m)
     { "u", "Undo recent delete" },
     { "K / Alt+↑", "Move task up" },
     { "J / Alt+↓", "Move task down" },
+    { "c", "Cycle theme (auto/dark/light/ansi)" },
     { "r", "Reload from disk" },
     { "Esc", "Cancel edit / close help" },
     { "? / q", "Toggle help / close pane" },
   }
-  local avail = math.max(1, rest.height)
+  local avail = math.max(1, frame.height)
   local max_scr = math.max(1, #items - avail + 1)
   local scr = clamp(c.help_scroll or 1, 1, max_scr)
   c.help_scroll = scr
   c.help_max_scroll = max_scr
+  c.help_list_h = frame.height
+  c.hit.rail_x = frame.width
+
+  local has_scroll = #items > frame.height
+  local text_right = has_scroll and math.max(x, frame.width - 2) or m.chrome_right
   local key_col = narrow and 9 or 16
+  local desc_w = math.max(1, text_right - (x + key_col) + 1)
   local y = 1
   for i = scr, #items do
-    if y > rest.height then break end
+    if y > frame.height then break end
     local it = items[i]
     local k_txt = rex.text.pad(fit(it[1], key_col - 1), key_col)
-    local d_txt = fit(it[2], math.max(1, rest.width - x - key_col))
-    rest:print(x, y, P.help_key(k_txt), P.help_text(d_txt))
+    local d_txt = fit(it[2], desc_w)
+    frame:print(x, y, P.help_key(k_txt), P.help_text(d_txt))
     y = y + 1
+  end
+  if has_scroll then
+    draw_scrollbar(frame, frame.width, 1, frame.height, #items, scr, P.help_rail_track, P.help_rail_thumb)
   end
 end
 
@@ -983,11 +1205,12 @@ local function draw_body(c, frame, m)
   local left_x = m.left_x
   local text_x = m.text_x
   local text_w = m.text_w
+  local edit_text_w = m.edit_text_w
   local pill_x1 = m.pill_x1
-  local pill_blank = string.rep(" ", m.pill_w)
 
   c.left_x = left_x
   c.text_w = text_w
+  c.edit_text_w = edit_text_w
   c.text_x = text_x
   c.list_h = h
   c.spacious = m.spacious
@@ -996,8 +1219,13 @@ local function draw_body(c, frame, m)
   c.hit.check_x2 = left_x + m.prefix_w - 1
   c.hit.rail_x = w
 
-  local rows, selected_range, cursor_visual_idx = build_visual_rows(c, text_w, m.spacious, m.add_gap)
+  local rows, selected_range, cursor_visual_idx = build_visual_rows(c, text_w, edit_text_w, m.spacious, m.add_gap)
   c.total_rows = #rows
+
+  local has_scroll = #rows > h
+  local pill_x2 = has_scroll and math.max(1, w - 1) or w
+  local pill_w = math.max(1, pill_x2 - pill_x1 + 1)
+  local pill_blank = string.rep(" ", pill_w)
 
   local max_scroll = math.max(1, #rows - h + 1)
   if c.follow_selection then
@@ -1036,19 +1264,24 @@ local function draw_body(c, frame, m)
       local label_fit = fit(r.text, text_w)
       if r.selected then
         frame:print(pill_x1, y, P.sel_row(pill_blank))
+        if P.is_cyber and pill_x1 < left_x then frame:print(pill_x1, y, P.sel_rail("┃")) end
         frame:print(left_x, y, P.sel_text("+"))
         frame:print(text_x, y, P.sel_text(label_fit))
       else
-        frame:print(left_x, y, P.dim("+"))
+        frame:print(left_x, y, P.is_cyber and P.check_open("+") or P.dim("+"))
         frame:print(text_x, y, P.dim(label_fit))
       end
     elseif r.is_editing then
+      if P.is_cyber then
+        frame:print(pill_x1, y, P.edit_bg(pill_blank))
+        if pill_x1 < left_x then frame:print(pill_x1, y, P.edit_rail("┃")) end
+      end
       if r.subline == 1 then
-        local glyph = r.is_add and "+" or "☐"
-        frame:print(left_x, y, P.accent(glyph))
+        local glyph = r.is_add and "+" or (P.is_cyber and "▸" or "☐")
+        frame:print(left_x, y, P.is_cyber and P.edit_rail(glyph) or P.accent(glyph))
       end
       if r.text ~= "" then
-        frame:print(text_x, y, P.strong(r.text))
+        frame:print(text_x, y, (P.is_cyber and P.edit_text or P.strong)(r.text))
       end
       if cursor_visual_idx == i then
         local rel = c.edit_cursor - r.offset
@@ -1059,14 +1292,18 @@ local function draw_body(c, frame, m)
     else
       if r.selected then
         frame:print(pill_x1, y, P.sel_row(pill_blank))
+        if P.is_cyber and pill_x1 < left_x then frame:print(pill_x1, y, P.sel_rail("┃")) end
       end
       if r.subline == 1 then
+        local open_ch = P.is_cyber and "◇" or "☐"
+        local done_ch = P.is_cyber and "◆" or "✓"
         if r.done then
-          frame:print(left_x, y, P.check_done("✓"))
+          local d_st = (r.selected and P.is_cyber) and P.sel_check_done or P.check_done
+          frame:print(left_x, y, d_st(done_ch))
         elseif r.selected then
-          frame:print(left_x, y, P.sel_check_open("☐"))
+          frame:print(left_x, y, P.sel_check_open(open_ch))
         else
-          frame:print(left_x, y, P.dim("☐"))
+          frame:print(left_x, y, P.check_open(open_ch))
         end
       end
       if r.text ~= "" then
@@ -1082,13 +1319,14 @@ local function draw_body(c, frame, m)
   end
   c.rendered_rows = rendered
 
-  if #rows > h then
+  if has_scroll then
     draw_scrollbar(frame, w, 1, h, #rows, c.scroll_row)
   end
 end
 
 local function draw(self, frame)
   local c = self.cache
+  activate_palette(c.scheme)
   local w, h = frame.width, frame.height
   c.hit = {}
   c.last_width, c.last_height = w, h
@@ -1099,32 +1337,26 @@ local function draw(self, frame)
     return
   end
 
-  local m = layout_metrics(w, h)
+  local m = layout_metrics(w, h, c.help, c.editing)
   local rest = frame
-  if m.top_pad > 0 then
-    _, rest = rest:cut_top(m.top_pad)
-  end
   local head
   head, rest = rest:cut_top(1)
   if m.hdr_gap > 0 then
     _, rest = rest:cut_top(m.hdr_gap)
   end
-  if m.bot_pad > 0 then
-    rest = rest:cut_bottom(m.bot_pad)
-  end
   local foot
-  rest, foot = rest:cut_bottom(2)
+  rest, foot = rest:cut_bottom(m.foot_h)
   draw_header(c, head, m)
 
-  local foot_y1 = h - m.bot_pad - 1
-  local has_notice = (c.error ~= nil) or (c.notice ~= nil)
+  local foot_y1 = h - m.foot_h + 1
+  local has_notice = (not c.help) and ((c.error ~= nil) or (c.notice ~= nil))
   if has_notice and rest.height > 1 then
     local nbar
     rest, nbar = rest:cut_bottom(1)
     draw_notice(c, nbar, m, foot_y1 - 1)
   end
 
-  c.hit.body_top = 1 + m.top_pad + 1 + m.hdr_gap
+  c.hit.body_top = 1 + 1 + m.hdr_gap
   c.hit.body_bot = c.hit.body_top + rest.height - 1
 
   if c.help then
@@ -1324,6 +1556,16 @@ local function handle_key(self, ev)
     undo_delete(c)
     return true
   end
+  if ch == "c" and not ev.ctrl and not ev.alt and not ev.meta and not ev.super then
+    c.scheme = theme.cycle_scheme(c.scheme)
+    if c.notice_is_undo and c.deleted_backup then
+      c.notice = "Theme: " .. c.scheme .. " · u undo"
+    else
+      c.notice = "Theme: " .. c.scheme
+      c.notice_is_undo = false
+    end
+    return true
+  end
   if ch == "r" then
     reload(c)
     return true
@@ -1356,7 +1598,7 @@ local function run_footer_action(self, action)
 end
 
 local function scroll_by(c, delta)
-  local rows = build_visual_rows(c, c.text_w or 20, c.spacious, c.add_gap)
+  local rows = build_visual_rows(c, c.text_w or 20, c.edit_text_w, c.spacious, c.add_gap)
   local list_h = c.list_h or 1
   local max_scroll = math.max(1, #rows - list_h + 1)
   c.scroll_row = clamp((c.scroll_row or 1) + delta, 1, max_scroll)
@@ -1370,6 +1612,8 @@ local function handle_mouse(self, ev)
   local x, y = tonumber(ev.x), tonumber(ev.y)
   if not x or not y then return false end
 
+  local hit = c.hit or {}
+
   if c.help then
     if ev.kind == "wheel" and ev.dy and ev.dy ~= 0 then
       local max_scr = c.help_max_scroll or 1
@@ -1377,14 +1621,21 @@ local function handle_mouse(self, ev)
       return true
     end
     if ev.kind == "press" and ev.button == "left" then
+      local max_scr = c.help_max_scroll or 1
+      if max_scr > 1 and hit.rail_x and x == hit.rail_x
+        and hit.body_top and hit.body_bot and y >= hit.body_top and y <= hit.body_bot then
+        local body_y = y - hit.body_top + 1
+        local list_h = c.help_list_h or 1
+        local target = 1 + math.floor((body_y - 1) * (max_scr - 1) / math.max(1, list_h - 1) + 0.5)
+        c.help_scroll = clamp(target, 1, max_scr)
+        return true
+      end
       c.help = false
       c.help_scroll = 1
       return true
     end
     return false
   end
-
-  local hit = c.hit or {}
 
   -- Wheel scrolls viewport without jumping selection
   if ev.kind == "wheel" and ev.dy and ev.dy ~= 0 then
@@ -1426,7 +1677,7 @@ local function handle_mouse(self, ev)
 
   -- Scrollbar rail click
   if hit.rail_x and x == hit.rail_x then
-    local rows = build_visual_rows(c, c.text_w or 20, c.spacious, c.add_gap)
+    local rows = build_visual_rows(c, c.text_w or 20, c.edit_text_w, c.spacious, c.add_gap)
     local list_h = c.list_h or 1
     if #rows > list_h then
       local max_off = #rows - list_h
@@ -1445,7 +1696,11 @@ local function handle_mouse(self, ev)
     if row.is_editing then
       local rel_col = math.max(0, x - (c.text_x or 5))
       local part = rel_col == 0 and "" or truncate(row.text, rel_col)
-      c.edit_cursor = clamp(row.offset + #part, 0, #c.edit_text)
+      local pos = row.offset + #part
+      if row.subline < row.total_sublines and pos == row.offset + #row.text and #row.text > 0 then
+        pos = pos - #adjacent(c.edit_text, pos, true)
+      end
+      c.edit_cursor = clamp(pos, 0, #c.edit_text)
       c.edit_column = nil
       return true
     end
@@ -1504,6 +1759,7 @@ local function info(self)
     can_undo_delete = c.deleted_backup ~= nil,
     error = c.error,
     notice = c.notice,
+    scheme = c.scheme or theme.DEFAULT_SCHEME,
     help = c.help == true,
     last_width = c.last_width,
     last_height = c.last_height,
@@ -1534,6 +1790,7 @@ rex.block_type{
     c.anchor_subline = 1
     c.follow_selection = true
     c.help = false
+    c.scheme = theme.normalize_scheme(options and options.scheme or theme.DEFAULT_SCHEME)
     c.help_scroll = 1
     c.help_max_scroll = 1
     c.error = nil
@@ -1558,6 +1815,15 @@ rex.block_type{
     info = {
       description = "Report Tasks list, selection, scroll, and editing state.",
       run = info,
+    },
+    set_scheme = {
+      description = "Switch Tasks color scheme between auto, dark, light, and ansi.",
+      args = { scheme = "string" },
+      run = function(self, args)
+        self.cache.scheme = theme.normalize_scheme(args and args.scheme)
+        self:redraw()
+        return info(self)
+      end,
     },
     refresh = {
       description = "Reload tasks from disk when not editing and redraw.",
