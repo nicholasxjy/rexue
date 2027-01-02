@@ -9,7 +9,9 @@ local scope = (type(rex.args) == "table" and rex.args.scope) or "tab"
 if scope ~= "tab" and scope ~= "session" and scope ~= "all" then scope = "tab" end
 local window_id = (type(rex.args) == "table" and type(rex.args.window_id) == "string") and rex.args.window_id or nil
 local dev_main = type(rex.args) == "table" and rex.args.dev_main or nil
-local label = scope == "session" and "Agents (Session)" or (scope == "all" and "Agents (All)" or "Agents")
+local studio_opts = (type(rex.args) == "table" and rex.args.studio == true) and rex.args or nil
+local label = studio_opts and "Studio · Agents"
+  or (scope == "session" and "Agents (Session)" or (scope == "all" and "Agents (All)" or "Agents"))
 local tty = assert(io.open("/dev/tty", "r"))
 local controller
 local images_enabled = false
@@ -84,16 +86,28 @@ end
 local function open_controller(sid_for_ctrl, wid_for_ctrl)
   if not sid_for_ctrl then return nil end
   if sid_for_ctrl ~= initial_sid and not ensure_attached_all() then return nil end
+  local block_opts = {
+    session_id = sid_for_ctrl,
+    scope = scope,
+    dev_main = dev_main,
+    window_id = (scope == "tab" and wid_for_ctrl or nil),
+    image_target = target,
+    text_only = not images_enabled,
+  }
+  if studio_opts then
+    block_opts.studio = true
+    block_opts.studio_editor = studio_opts.studio_editor
+    block_opts.studio_agent = studio_opts.studio_agent
+    block_opts.studio_tasks = studio_opts.studio_tasks
+    block_opts.studio_mode = studio_opts.studio_mode
+    block_opts.studio_repo = studio_opts.studio_repo
+    block_opts.studio_cwd = studio_opts.studio_cwd
+    block_opts.studio_config = studio_opts.studio_config
+    block_opts.theme_mode = studio_opts.theme_mode
+  end
   local opened, err = rex.call("session.new_block", {
     session_id = sid_for_ctrl, label = label, flavor = "rexue.agents.view",
-    options = {
-      session_id = sid_for_ctrl,
-      scope = scope,
-      dev_main = dev_main,
-      window_id = (scope == "tab" and wid_for_ctrl or nil),
-      image_target = target,
-      text_only = not images_enabled,
-    },
+    options = block_opts,
   })
   if not opened or not opened.block_id then return nil, err end
   local bid = opened.block_id
@@ -545,6 +559,9 @@ local function run()
         -- The strip controller owns the in-place view; never select another tab.
         controller_method("jump")
         notice = nil
+      elseif studio_opts then
+        controller_method("write", { data = "\r" })
+        notice = nil
       else
         notice, close_board = jump()
       end
@@ -553,7 +570,7 @@ local function run()
     elseif key == "\27" then
       local snap = controller_method("snapshot")
       local reset_message = snap and (snap.msg_scrolled or snap.msg_expanded)
-      if dev_main then
+      if dev_main or studio_opts then
         controller_method("write", { data = "\27" })
       elseif snap and (snap.help_open or reset_message or snap.detail_open) then
         if not snap.help_open then
@@ -568,9 +585,9 @@ local function run()
       elseif (snap and snap.scope == "all") or (not snap and scope == "all") then
         break
       end
-    elseif key and (#key > 1 or key:match("[hjklrdxe%[%]?]")) then
-      if key == "d" and not dev_main then last_detail_open = not last_detail_open end
-      if key == "e" and not dev_main then last_msg_expanded = not last_msg_expanded end
+    elseif key and (#key > 1 or key:match("[hjklrdxec!sgnt+%[%]?]")) then
+      if key == "d" and not dev_main and not studio_opts then last_detail_open = not last_detail_open end
+      if key == "e" and not dev_main and not studio_opts then last_msg_expanded = not last_msg_expanded end
       controller_method("write", { data = key })
       notice, last, last_seq, last_draw_seq = nil, nil, nil, nil
     end

@@ -12,6 +12,17 @@ local function contains(node, bid)
   return contains(node.split.before, bid) or contains(node.split.after, bid)
 end
 
+function M.find_rect(node, bid)
+  if not node or not bid then return nil end
+  if node.block_id then
+    return node.block_id == bid and node.rect or nil
+  end
+  if node.split then
+    return M.find_rect(node.split.before, bid) or M.find_rect(node.split.after, bid)
+  end
+  return nil
+end
+
 local function main_tree(strip, window)
   local tiled = window and window.layers[1]
   local outer = tiled and tiled.layout.split
@@ -20,6 +31,21 @@ local function main_tree(strip, window)
   if stack and stack.direction == "vertical" and stack.before.block_id == strip_id(strip) then
     return stack.after
   end
+end
+
+function M.studio_target_rect(strip, window)
+  local tiled = window and window.layers and window.layers[1]
+  local root = tiled and tiled.layout
+  if not root then return nil end
+  if strip.studio_agent then
+    local r = M.find_rect(root, strip.studio_agent)
+    if r then return r, strip.studio_agent end
+  end
+  if strip.studio_editor then
+    local r = M.find_rect(root, strip.studio_editor)
+    if r then return r, strip.studio_editor end
+  end
+  return nil
 end
 
 -- An ID alone is not permission to close, resize or redirect a moved view.
@@ -51,9 +77,27 @@ function M.dismiss(strip)
 end
 
 function M.home(strip, window)
+  if strip.studio then
+    return M.studio_home(strip, window)
+  end
   if not contains(main_tree(strip, window), strip.dev_main) then return end
   if M.dismiss(strip) then
     return rex.call("session.focus_block", { session_id = strip.session_id, block_id = strip.dev_main })
+  end
+end
+
+function M.studio_home(strip, window)
+  if not M.dismiss(strip) then return end
+  local tiled = window and window.layers and window.layers[1]
+  local root = tiled and tiled.layout
+  local target = nil
+  if strip.studio_editor and contains(root, strip.studio_editor) then
+    target = strip.studio_editor
+  elseif strip.studio_agent and contains(root, strip.studio_agent) then
+    target = strip.studio_agent
+  end
+  if target then
+    return rex.call("session.focus_block", { session_id = strip.session_id, block_id = target })
   end
 end
 
@@ -65,7 +109,11 @@ end
 
 function M.matches(strip, view, window, bid)
   local link = strip and strip.workspace
-  return link and link.block_id == bid and owns_layer(view, link) and main_tree(strip, window)
+  if not (link and link.block_id == bid and owns_layer(view, link)) then return false end
+  if strip.studio then
+    return M.studio_target_rect(strip, window) ~= nil
+  end
+  return main_tree(strip, window) ~= nil
 end
 
 function M.open(strip, view, window, target)
@@ -85,12 +133,47 @@ function M.open(strip, view, window, target)
     local layer, err = rex.call("session.new_layer", {
       session_id = sid, window_id = wid, bounds = tree.rect, focus = true,
       layout = { block = { flavor = "rexue.agents.view", label = "Agent",
-        options = { session_id = sid, scope = "session", dev_owner = strip.block_id } } },
+        options = {
+          session_id = sid, scope = "session", dev_owner = strip.block_id,
+          theme_mode = strip.theme_mode,
+        } } },
     })
     if not layer then return nil, tostring(err) end
     link = { session_id = sid, window_id = wid, layer_id = layer.layer_id, block_id = layer.block_ids[1], target = target }
     strip.workspace = link
     -- The plugin connection created the layer; let the displaying client size it.
+    rex.call("session.disown_block", { session_id = sid, block_ids = { link.block_id } })
+  end
+  return link
+end
+
+-- Studio in-place peek: binds a floating live-VT overlay strictly to Studio's
+-- Agent CLI slot rect (or Editor rect in compact mode) without altering the
+-- target agent's home tab or triggering SIGWINCH.
+function M.studio_open(strip, view, window, target)
+  local rect = M.studio_target_rect(strip, window)
+  if not rect then return nil, "Studio slot unavailable" end
+  local sid, wid = view.session_id, window.window_id
+  local link = strip.workspace
+  if link and owns_layer(view, link) and link.window_id == wid then
+    if not rex.call("session.resize_layer", { session_id = sid, layer_id = link.layer_id, bounds = rect })
+      or not rex.call("session.focus_block", { session_id = sid, block_id = link.block_id }) then
+      return nil, "Could not focus peek overlay"
+    end
+    link.target = target
+  else
+    local layer, err = rex.call("session.new_layer", {
+      session_id = sid, window_id = wid, bounds = rect, focus = true,
+      layout = { block = { flavor = "rexue.agents.view", label = "Agent Peek",
+        options = {
+          session_id = sid, scope = strip.scope or "session",
+          dev_owner = strip.block_id, studio_peek = true,
+          theme_mode = strip.theme_mode,
+        } } },
+    })
+    if not layer then return nil, tostring(err) end
+    link = { session_id = sid, window_id = wid, layer_id = layer.layer_id, block_id = layer.block_ids[1], target = target }
+    strip.workspace = link
     rex.call("session.disown_block", { session_id = sid, block_ids = { link.block_id } })
   end
   return link
