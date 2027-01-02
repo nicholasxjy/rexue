@@ -267,6 +267,7 @@ Right split sidebar (30% width, `com.rexue.tasks.view`) via **Rexue → Tasks**,
 
 ```sh
 python3 tests/acceptance.py
+python3 tests/studio.py
 python3 tests/agents_steps.py
 python3 tests/agents_vt.py
 python3 tests/notes_store.py

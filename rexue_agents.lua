@@ -111,8 +111,13 @@ end
 -- Shared Studio theme loader with exact contract fallback (auto/dark/light/terminal).
 local THEME = {}
 do
-  local ok_mod, mod = pcall(dofile, rex.fs.script_dir() .. "/rexue_studio_theme.lua")
+  local theme_path = rex.fs.script_dir() .. "/rexue_studio_theme.lua"
+  local ok_mod, mod = pcall(dofile, theme_path)
   local ext = (ok_mod and type(mod) == "table") and mod or nil
+  if not ext and rex.fs and type(rex.fs.exists) == "function" and rex.fs.exists(theme_path) then
+    rex.log("warn", "Rexue Agents: failed to load rexue_studio_theme.lua: " .. tostring(mod))
+  end
+  THEME.external = (ext ~= nil)
   local S = rex.tui.style
   local MODES = { "auto", "dark", "light", "terminal" }
   local VALID_MODE = { auto = true, dark = true, light = true, terminal = true }
@@ -2261,6 +2266,7 @@ local function make_snapshot(inst)
     studio_repo = inst.studio_repo,
     studio_cwd = inst.studio_cwd,
     theme_mode = inst.theme_mode,
+    theme_external = THEME.external == true,
     focused = inst.focused == true,
     git_branch = inst.git_branch,
     git_is_worktree = inst.git_is_worktree == true,
@@ -4960,7 +4966,7 @@ do
         block = {
           flavor = TERMINAL .. ".shell",
           label = choice.label,
-          options = { cwd = cwd, command = choice.argv },
+          options = { cwd = cwd, shell = "none", login = false, command = choice.argv },
         },
       },
     })
@@ -5133,15 +5139,22 @@ do
       ws.render_seq = ws.render_seq + 1
       ws.block:redraw()
     end
-    if inst.studio and inst.studio_tasks and inst.session_id then
-      pcall(function()
-        rex.call("block.method", {
-          session_id = inst.session_id,
-          block_id = inst.studio_tasks,
-          method = "set_theme_mode",
-          args = { mode = nxt },
-        })
-      end)
+    if inst.studio and inst.session_id then
+      local task_targets = {}
+      if inst.studio_tasks then task_targets[inst.studio_tasks] = inst.session_id end
+      if inst.overlays and inst.overlays.tasks and inst.overlays.tasks.block_id then
+        task_targets[inst.overlays.tasks.block_id] = inst.overlays.tasks.session_id or inst.session_id
+      end
+      for tbid, tsid in pairs(task_targets) do
+        pcall(function()
+          rex.call("block.method", {
+            session_id = tsid,
+            block_id = tbid,
+            method = "set_theme_mode",
+            args = { mode = nxt },
+          })
+        end)
+      end
     end
     inst.notice = "Theme: " .. nxt
     inst.render_seq = inst.render_seq + 1
@@ -5377,7 +5390,7 @@ local function handle_key(b, ev)
         b:redraw()
       end
       return true
-    elseif ch == "!" then
+    elseif ch == "!" or k == "!" then
       STUDIO.select_next_urgent(inst)
       return true
     elseif k_low == "s" then
@@ -5395,7 +5408,7 @@ local function handle_key(b, ev)
     elseif k_low == "t" then
       STUDIO.toggle_tasks(inst)
       return true
-    elseif ch == "+" then
+    elseif ch == "+" or k == "+" then
       inst.launcher_open = true
       inst.launcher_sel = 1
       inst.notice = nil

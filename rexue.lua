@@ -1059,7 +1059,7 @@ local function studio_terminal_layout(path, argv, label)
     return rex.layout.block{
       flavor = terminal .. ".shell",
       label = label,
-      options = { cwd = path, shell = "none", command = argv },
+      options = { cwd = path, shell = "none", login = false, command = argv },
     }
   end
   return rex.layout.block{

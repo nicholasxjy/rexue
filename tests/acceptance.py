@@ -28,7 +28,7 @@ class RexueBase(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("REX_", "GIT_", "XDG_"))}
         self.env.update(HOME=str(home), LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.endpoint = "unix://" + str(home / "test.sock")
-        for f in ("rexue.lua", "rexue_diff.lua", "rexue_diff_git.lua",
+        for f in ("rexue.lua", "rexue_studio_theme.lua", "rexue_diff.lua", "rexue_diff_git.lua",
                   "rexue_diff_syntax.lua", "rexue_diff_sbs.lua",
                   "examples/init.lua", "examples/rexue.toml", "tests/driver.lua"):
             shutil.copy(ROOT / f, home)
@@ -284,9 +284,11 @@ class Rexue(RexueBase):
         self.assertEqual({a["name"] for a in report["actions"]},
                          {"rexue_projects", "rexue_worktrees", "rexue_diff",
                           "rexue_agents", "rexue_agents_session", "rexue_agents_all", "rexue_notes",
-                          "rexue_tasks", "rexue_layout_dev"})
+                          "rexue_tasks", "rexue_layout_dev", "rexue_studio"})
         layout = next(a for a in report["actions"] if a["name"] == "rexue_layout_dev")
         self.assertEqual((layout["category"], layout["title"]), ("Rexue", "Layout (Dev)"))
+        studio = next(a for a in report["actions"] if a["name"] == "rexue_studio")
+        self.assertEqual((studio["category"], studio["title"]), ("Rexue", "Studio"))
         notes = next(a for a in report["actions"] if a["name"] == "rexue_notes")
         self.assertEqual((notes["category"], notes["title"]), ("Rexue", "Notes"))
         tasks = next(a for a in report["actions"] if a["name"] == "rexue_tasks")
@@ -939,12 +941,13 @@ class Rexue(RexueBase):
         self.rex("send", "--submit", "-b", panel, "second", raw=True)
         self.wait(lambda: "codex got second" in visible())
         self.assertNotIn("second", self.rex("capture", "-b", agents[0][1], "--trim", raw=True))
-        # Dev strip and Dev view bottom bar inherit terminal palette with zero hardcoded RGB.
+        # Dev strip and Dev view bottom bar default to adaptive dark/light Studio RGB,
+        # and cycling 'c' into terminal mode switches both to strict 0-RGB ANSI palettes.
         rgb_re = re.compile(r"\x1b\[[0-9;]*(?:38|48);2;")
         light_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;[1-6]m")
         dark_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;(?:9|10|11|12|13|14)m")
-        strip_vts, bar_vts = {}, {}
-        for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
+
+        def set_dev_scheme(scheme):
             if kitty:
                 osc = "\x1b[?997;2n" if scheme == "light" else "\x1b[?997;1n"
                 self.rex("api", "call", "block.method", json.dumps({
@@ -953,20 +956,48 @@ class Rexue(RexueBase):
             else:
                 self.agent_call(ctrl, "set_theme", {"scheme": scheme})
                 self.agent_call(ctrl, "refresh")
-            self.wait(lambda: ansi_re.search(self.agent_call(ctrl, "format", {"format": "vt"})["content"]) is not None)
-            svt = self.agent_call(ctrl, "format", {"format": "vt"})["content"]
-            self.assertIsNone(rgb_re.search(svt), f"RGB leaked in {scheme} Dev strip:\n{svt!r}")
-            self.assertIsNotNone(ansi_re.search(svt), f"missing ANSI palette in {scheme} Dev strip:\n{svt!r}")
-            strip_vts[scheme] = svt
             self.agent_call(panel, "set_theme", {"scheme": scheme})
             self.agent_call(panel, "refresh")
+
+        # 1. Default 'auto' mode emits adaptive Studio RGB that adapts between light and dark.
+        self.assertEqual(self.agent_call(ctrl, "snapshot")["theme_mode"], "auto")
+        auto_strip_vts, auto_bar_vts = {}, {}
+        for scheme in ("light", "dark"):
+            set_dev_scheme(scheme)
+            self.wait(lambda: rgb_re.search(self.agent_call(ctrl, "format", {"format": "vt"})["content"]) is not None)
+            auto_strip_vts[scheme] = self.agent_call(ctrl, "format", {"format": "vt"})["content"]
+            auto_bar_vts[scheme] = self.agent_call(panel, "format", {"format": "vt"})["content"].splitlines()[-1]
+            self.assertIsNotNone(rgb_re.search(auto_strip_vts[scheme]), f"missing adaptive RGB in {scheme} Dev strip")
+            self.assertIsNotNone(rgb_re.search(auto_bar_vts[scheme]), f"missing adaptive RGB in {scheme} Dev view bar")
+        self.assertNotEqual(auto_strip_vts["light"], auto_strip_vts["dark"])
+        self.assertNotEqual(auto_bar_vts["light"], auto_bar_vts["dark"])
+
+        # 2. Press 'c' on the Dev strip through dark -> light -> terminal (syncing to Dev view bar) for strict 0-RGB ANSI.
+        self.rex("send-key", "-b", panel, "ctrl+]", raw=True)
+        self.assertEqual(self.focus(), (wid, strip))
+        for expected_mode in ("dark", "light", "terminal"):
+            self.rex("send-key", "-b", strip, "c", raw=True)
+            self.wait(lambda m=expected_mode: self.agent_call(ctrl, "snapshot")["theme_mode"] == m)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["theme_mode"] == "terminal")
+        strip_vts, bar_vts = {}, {}
+        for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
+            set_dev_scheme(scheme)
+            self.wait(lambda: ansi_re.search(self.agent_call(ctrl, "format", {"format": "vt"})["content"]) is not None)
+            svt = self.agent_call(ctrl, "format", {"format": "vt"})["content"]
+            self.assertIsNone(rgb_re.search(svt), f"RGB leaked in {scheme} terminal Dev strip:\n{svt!r}")
+            self.assertIsNotNone(ansi_re.search(svt), f"missing ANSI palette in {scheme} terminal Dev strip:\n{svt!r}")
+            strip_vts[scheme] = svt
             self.wait(lambda: ansi_re.search(self.agent_call(panel, "format", {"format": "vt"})["content"].splitlines()[-1]) is not None)
             bvt = self.agent_call(panel, "format", {"format": "vt"})["content"].splitlines()[-1]
-            self.assertIsNone(rgb_re.search(bvt), f"RGB leaked in {scheme} Dev view bar:\n{bvt!r}")
-            self.assertIsNotNone(ansi_re.search(bvt), f"missing ANSI palette in {scheme} Dev view bar:\n{bvt!r}")
+            self.assertIsNone(rgb_re.search(bvt), f"RGB leaked in {scheme} terminal Dev view bar:\n{bvt!r}")
+            self.assertIsNotNone(ansi_re.search(bvt), f"missing ANSI palette in {scheme} terminal Dev view bar:\n{bvt!r}")
             bar_vts[scheme] = bvt
         self.assertNotEqual(strip_vts["light"], strip_vts["dark"])
         self.assertNotEqual(bar_vts["light"], bar_vts["dark"])
+        self.rex("send-key", "-b", strip, "c", raw=True)
+        self.wait(lambda: self.agent_call(ctrl, "snapshot")["theme_mode"] == "auto")
+        self.rex("send-key", "-b", strip, "enter", raw=True)
+        self.wait(lambda: self.focus() == (wid, panel))
         self.assertEqual(other_tabs, [self.agents_layers(tab) for tab, _ in agents])
         self.assert_agents_layers(wid, tiled["layout"], {"layer_id": overlay["layer_id"], "block_id": panel,
                                                       "session_id": self.sid, "window_id": wid})
@@ -1834,13 +1865,36 @@ end
         light_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;[1-6]m")
         dark_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;(?:9|10|11|12|13|14)m")
         rev_re = re.compile(r"\x1b\[[0-9;]*7(?:;|m)")
+
+        def cycle_to_mode(target):
+            for _ in range(4):
+                if self.agent_call(pbid, "snapshot")["theme_mode"] == target:
+                    return
+                self.rex("send-key", "-b", pbid, "c", raw=True)
+                self.wait(lambda: self.agent_call(pbid, "snapshot")["theme_mode"] in ("auto", "dark", "light", "terminal"))
+            self.assertEqual(self.agent_call(pbid, "snapshot")["theme_mode"], target)
+
+        # Default 'auto' mode uses adaptive dark/light Studio RGB palette.
+        self.assertEqual(self.agent_call(pbid, "snapshot")["theme_mode"], "auto")
+        auto_vts = {}
+        for scheme in ("light", "dark"):
+            self.agent_call(pbid, "set_theme", {"scheme": scheme})
+            self.agent_call(pbid, "refresh")
+            vt = self.agent_call(pbid, "format", {"format": "vt"})["content"]
+            self.assertIsNotNone(rgb_re.search(vt), f"missing Studio RGB in {scheme} auto board:\n{vt!r}")
+            self.assertIn("permission", capture()[10])
+            auto_vts[scheme] = vt
+        self.assertNotEqual(auto_vts["light"], auto_vts["dark"])
+
+        # Pressing 'c' into 'terminal' mode switches to strict 0-RGB symbolic ANSI + reverse selection.
+        cycle_to_mode("terminal")
         vts = {}
         for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
             self.agent_call(pbid, "set_theme", {"scheme": scheme})
             self.agent_call(pbid, "refresh")
             vt = self.agent_call(pbid, "format", {"format": "vt"})["content"]
-            self.assertIsNone(rgb_re.search(vt), f"RGB leaked in {scheme} board:\n{vt!r}")
-            self.assertIsNotNone(ansi_re.search(vt), f"missing ANSI palette in {scheme} board:\n{vt!r}")
+            self.assertIsNone(rgb_re.search(vt), f"RGB leaked in {scheme} terminal board:\n{vt!r}")
+            self.assertIsNotNone(ansi_re.search(vt), f"missing ANSI palette in {scheme} terminal board:\n{vt!r}")
             vt_lines = vt.splitlines()
             card_vt = next(ln for ln in vt_lines if "┏" in ln and "claude" in ln)
             act_vt = next(ln for ln in vt_lines if "› #1" in re.sub(r"\x1b\[[0-9;]*m", "", ln))
@@ -1849,6 +1903,7 @@ end
             self.assertIn("permission", capture()[10])
             vts[scheme] = vt
         self.assertNotEqual(vts["light"], vts["dark"])
+        cycle_to_mode("auto")
 
         def press(key, selected):
             self.rex("send-key", "-b", pbid, key, raw=True)
@@ -1863,18 +1918,28 @@ end
         press("down", 2)
         press("down", 4)
         self.assertIn("Message · #5 opencode", "\n".join(capture()))
-        # Help overlay inherits terminal palette with zero hardcoded RGB.
+        # Help overlay uses adaptive Studio RGB in default 'auto' mode and strict 0-RGB ANSI in 'terminal' mode.
         self.rex("send-key", "-b", pbid, "shift+/", raw=True)
         self.wait(lambda: self.agent_call(pbid, "snapshot")["help_open"])
+        help_auto = {}
+        for scheme in ("light", "dark"):
+            self.agent_call(pbid, "set_theme", {"scheme": scheme})
+            self.agent_call(pbid, "refresh")
+            hvt = self.agent_call(pbid, "format", {"format": "vt"})["content"]
+            self.assertIsNotNone(rgb_re.search(hvt), f"missing Studio RGB in {scheme} auto help:\n{hvt!r}")
+            help_auto[scheme] = hvt
+        self.assertNotEqual(help_auto["light"], help_auto["dark"])
+        self.agent_call(pbid, "set_theme_mode", {"mode": "terminal"})
         help_vts = {}
         for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
             self.agent_call(pbid, "set_theme", {"scheme": scheme})
             self.agent_call(pbid, "refresh")
             hvt = self.agent_call(pbid, "format", {"format": "vt"})["content"]
-            self.assertIsNone(rgb_re.search(hvt), f"RGB leaked in {scheme} help:\n{hvt!r}")
-            self.assertIsNotNone(ansi_re.search(hvt), f"missing ANSI palette in {scheme} help:\n{hvt!r}")
+            self.assertIsNone(rgb_re.search(hvt), f"RGB leaked in {scheme} terminal help:\n{hvt!r}")
+            self.assertIsNotNone(ansi_re.search(hvt), f"missing ANSI palette in {scheme} terminal help:\n{hvt!r}")
             help_vts[scheme] = hvt
         self.assertNotEqual(help_vts["light"], help_vts["dark"])
+        self.agent_call(pbid, "set_theme_mode", {"mode": "auto"})
         self.rex("send-key", "-b", pbid, "shift+/", raw=True)
         self.wait(lambda: not self.agent_call(pbid, "snapshot")["help_open"])
         # Preserve selection and show complete cards when the whole roster won't fit.
@@ -1888,13 +1953,22 @@ end
         self.assertIn("▸", small)
         self.assertIn("open", small)
         self.assertNotRegex(small, "[▖▗▘▝▜▟▀▄█]")
+        compact_auto = {}
+        for scheme in ("light", "dark"):
+            self.agent_call(pbid, "set_theme", {"scheme": scheme})
+            self.agent_call(pbid, "refresh")
+            cvt = self.agent_call(pbid, "format", {"format": "vt"})["content"]
+            self.assertIsNotNone(rgb_re.search(cvt), f"missing Studio RGB in {scheme} auto compact:\n{cvt!r}")
+            compact_auto[scheme] = cvt
+        self.assertNotEqual(compact_auto["light"], compact_auto["dark"])
+        cycle_to_mode("terminal")
         compact_vts = {}
         for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
             self.agent_call(pbid, "set_theme", {"scheme": scheme})
             self.agent_call(pbid, "refresh")
             cvt = self.agent_call(pbid, "format", {"format": "vt"})["content"]
-            self.assertIsNone(rgb_re.search(cvt), f"RGB leaked in {scheme} compact:\n{cvt!r}")
-            self.assertIsNotNone(ansi_re.search(cvt), f"missing ANSI palette in {scheme} compact:\n{cvt!r}")
+            self.assertIsNone(rgb_re.search(cvt), f"RGB leaked in {scheme} terminal compact:\n{cvt!r}")
+            self.assertIsNotNone(ansi_re.search(cvt), f"missing ANSI palette in {scheme} terminal compact:\n{cvt!r}")
             compact_vts[scheme] = cvt
         self.assertNotEqual(compact_vts["light"], compact_vts["dark"])
 
@@ -3015,17 +3089,29 @@ end
         self.assertIn(blk_bid, cap_det)
         self.agent_call(panel, "toggle_detail")
 
-        # Zero hardcoded RGB inside Message across states in both Dark and Light themes.
+        # Adaptive dark/light Studio RGB in default 'auto' mode, and strict 0-RGB ANSI in 'terminal' mode.
         self.agent_call(panel, "resize", {"columns": 80, "rows": 24})
         for bid in (blk_bid, wrk_bid, done_bid, err_bid):
             self.agent_call(panel, "select", {"block_id": bid})
             vt_d = message_vt_region("dark")
             vt_l = message_vt_region("light")
-            self.assertIsNone(hex_re.search(vt_d), f"RGB leaked in dark Message for {bid}: {vt_d!r}")
-            self.assertIsNone(hex_re.search(vt_l), f"RGB leaked in light Message for {bid}: {vt_l!r}")
+            self.assertIsNotNone(hex_re.search(vt_d), f"missing Studio RGB in dark auto Message for {bid}: {vt_d!r}")
+            self.assertIsNotNone(hex_re.search(vt_l), f"missing Studio RGB in light auto Message for {bid}: {vt_l!r}")
+            self.assertNotEqual(vt_d, vt_l)
+        for expected_mode in ("dark", "light", "terminal"):
+            self.rex("send-key", "-b", panel, "c", raw=True)
+            self.wait(lambda m=expected_mode: self.agent_call(panel, "snapshot")["theme_mode"] == m)
+        for bid in (blk_bid, wrk_bid, done_bid, err_bid):
+            self.agent_call(panel, "select", {"block_id": bid})
+            vt_d = message_vt_region("dark")
+            vt_l = message_vt_region("light")
+            self.assertIsNone(hex_re.search(vt_d), f"RGB leaked in dark terminal Message for {bid}: {vt_d!r}")
+            self.assertIsNone(hex_re.search(vt_l), f"RGB leaked in light terminal Message for {bid}: {vt_l!r}")
             self.assertIsNotNone(dark_ansi_re.search(vt_d), f"missing dark ANSI 9-14 for {bid}: {vt_d!r}")
             self.assertIsNotNone(light_ansi_re.search(vt_l), f"missing light ANSI 1-6 for {bid}: {vt_l!r}")
             self.assertNotEqual(vt_d, vt_l)
+        self.rex("send-key", "-b", panel, "c", raw=True)
+        self.wait(lambda: self.agent_call(panel, "snapshot")["theme_mode"] == "auto")
 
         # Working with OSC 7501 progress renders meter & %, without polluting milestones.
         self.agent_call(panel, "select", {"block_id": wrk_bid})
@@ -7228,56 +7314,57 @@ class RexueTasks(RexueBase):
         rgb_re = re.compile(r"\x1b\[[0-9;]*(?:38|48);2;")
         light_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;[1-6]m")
         dark_ansi_re = re.compile(r"\x1b\[[0-9;]*38;5;(?:9|10|11|12|13|14)m")
-        dim_re = re.compile(r"\x1b\[(?:[0-9;]*;)?2(?:;|m)")
+        strike_re = re.compile(r"\x1b\[(?:[0-9;]*;)?9(?:;|m)")
         rev_re = re.compile(r"\x1b\[(?:[0-9;]*;)?7(?:;|m)")
         ansi_strip = re.compile(r"\x1b\[[0-9;]*m")
 
+        # 1. Default 'auto' mode uses adaptive dark/light Studio RGB, left accent rail, progress bar, and SGR 9 strikethrough.
+        self.assertEqual(self.info()["theme_mode"], "auto")
+        auto_vts = {}
+        for scheme in ("light", "dark"):
+            self.call("set_theme", {"scheme": scheme})
+            self.call("refresh")
+            vt = self.call("format", {"format": "vt"})["content"]
+            self.assertIsNotNone(rgb_re.search(vt), f"missing Studio RGB in {scheme} auto tasks:\n{vt!r}")
+            plain_lines = [ansi_strip.sub("", ln) for ln in vt.splitlines()]
+            vt_lines = vt.splitlines()
+            hdr_idx = next(i for i, ln in enumerate(plain_lines) if "TASKS" in ln)
+            open_idx = next(i for i, ln in enumerate(plain_lines) if "Open item" in ln)
+            done_idx = next(i for i, ln in enumerate(plain_lines) if "Done item" in ln)
+            add_idx = next(i for i, ln in enumerate(plain_lines) if "Add a task" in ln)
+            self.assertEqual(hdr_idx, 0)
+            self.assertIn("1/2 done", plain_lines[hdr_idx])
+            self.assertIn("━", plain_lines[hdr_idx])
+            self.assertIn("┃", plain_lines[done_idx])
+            self.assertIn("▎", plain_lines[open_idx])
+            self.assertEqual(plain_lines[hdr_idx + 1].strip(), "")
+            self.assertEqual(plain_lines[open_idx + 1].strip(), "")
+            self.assertTrue(add_idx > done_idx)
+            self.assertIsNotNone(strike_re.search(vt_lines[done_idx]), f"done line missing SGR 9 strikethrough in {scheme}: {vt_lines[done_idx]!r}")
+            auto_vts[scheme] = vt
+        self.assertNotEqual(auto_vts["light"], auto_vts["dark"])
+
+        # 2. Pressing 'c' through dark -> light -> terminal switches to strict 0-RGB symbolic ANSI + strikethrough + reverse selection.
+        for expected_mode in ("dark", "light", "terminal"):
+            self.keys("c")
+            self.wait(lambda m=expected_mode: self.info()["theme_mode"] == m)
         vts = {}
         for scheme, ansi_re in (("light", light_ansi_re), ("dark", dark_ansi_re)):
             self.call("set_theme", {"scheme": scheme})
             self.call("refresh")
             vt = self.call("format", {"format": "vt"})["content"]
-            self.assertIsNone(rgb_re.search(vt), f"RGB leaked in {scheme} tasks:\n{vt!r}")
-            self.assertIsNotNone(ansi_re.search(vt), f"missing ANSI palette in {scheme} tasks:\n{vt!r}")
-            self.assertNotIn("▎", vt, f"unexpected left indicator bar in {scheme} tasks")
+            self.assertIsNone(rgb_re.search(vt), f"RGB leaked in {scheme} terminal tasks:\n{vt!r}")
+            self.assertIsNotNone(ansi_re.search(vt), f"missing ANSI palette in {scheme} terminal tasks:\n{vt!r}")
             plain_lines = [ansi_strip.sub("", ln) for ln in vt.splitlines()]
             vt_lines = vt.splitlines()
             done_idx = next(i for i, ln in enumerate(plain_lines) if "Done item" in ln)
-            open_idx = next(i for i, ln in enumerate(plain_lines) if "Open item" in ln)
-            hdr_idx = next(i for i, ln in enumerate(plain_lines) if "◔" in ln)
-            add_idx = next(i for i, ln in enumerate(plain_lines) if "Add a task" in ln)
-            foot1_idx = next(i for i, ln in enumerate(plain_lines) if "add" in ln and "edit" in ln)
-            foot2_idx = next(i for i, ln in enumerate(plain_lines) if "move up" in ln)
-            # Single left axis alignment across header, checkboxes, + Add a task, and footer keys.
-            axes = {
-                plain_lines[hdr_idx].index("◔"),
-                plain_lines[open_idx].index("☐"),
-                plain_lines[done_idx].index("✓"),
-                plain_lines[add_idx].index("+"),
-                plain_lines[foot1_idx].index("a"),
-                plain_lines[foot2_idx].index("K"),
-            }
-            self.assertEqual(len(axes), 1, f"left axis misaligned at {scheme}: {axes}")
-            # Spacious vertical rhythm on tall panes (h=24): top/bottom margins and blank row between tasks.
-            self.assertEqual(self.info()["last_height"], 24)
-            self.assertEqual(plain_lines[0].strip(), "")
-            self.assertEqual(hdr_idx, 1)
-            self.assertEqual(plain_lines[hdr_idx + 1].strip(), "")
-            self.assertEqual(plain_lines[open_idx + 1].strip(), "")
-            # Footer row 2 sits on 0-based row 22 (leaving row 23 as blank bottom padding).
-            self.assertEqual(foot2_idx, 22)
-            if len(plain_lines) == 24:
-                self.assertEqual(plain_lines[23].strip(), "")
-            else:
-                self.assertEqual(len(plain_lines), 23)
-            # Completed item uses filled accent ✓ (reverse + ANSI blue) and dimmed text; selected row uses reverse.
             done_line = vt_lines[done_idx]
-            self.assertIsNotNone(dim_re.search(done_line), f"done line missing dim in {scheme}: {done_line!r}")
-            self.assertIsNotNone(rev_re.search(done_line), f"done/selected line missing reverse in {scheme}: {done_line!r}")
+            self.assertIsNotNone(strike_re.search(done_line), f"done line missing SGR 9 strikethrough in {scheme}: {done_line!r}")
+            self.assertIsNotNone(rev_re.search(done_line), f"selected done line missing reverse in {scheme} terminal: {done_line!r}")
             vts[scheme] = vt
         self.assertNotEqual(vts["light"], vts["dark"])
 
-        # Help overlay also emits zero RGB and tracks light/dark ANSI palettes.
+        # Help overlay: adaptive RGB in 'auto' mode and strict 0-RGB ANSI in 'terminal' mode.
         self.keys("shift+/")
         self.wait(lambda: self.info()["help"])
         hvts = {}
@@ -7285,10 +7372,19 @@ class RexueTasks(RexueBase):
             self.call("set_theme", {"scheme": scheme})
             self.call("refresh")
             hvt = self.call("format", {"format": "vt"})["content"]
-            self.assertIsNone(rgb_re.search(hvt), f"RGB leaked in {scheme} help:\n{hvt!r}")
-            self.assertIsNotNone(ansi_re.search(hvt), f"missing ANSI palette in {scheme} help:\n{hvt!r}")
+            self.assertIsNone(rgb_re.search(hvt), f"RGB leaked in {scheme} terminal help:\n{hvt!r}")
+            self.assertIsNotNone(ansi_re.search(hvt), f"missing ANSI palette in {scheme} terminal help:\n{hvt!r}")
             hvts[scheme] = hvt
         self.assertNotEqual(hvts["light"], hvts["dark"])
+        self.call("set_theme_mode", {"mode": "auto"})
+        h_auto = {}
+        for scheme in ("light", "dark"):
+            self.call("set_theme", {"scheme": scheme})
+            self.call("refresh")
+            hvt = self.call("format", {"format": "vt"})["content"]
+            self.assertIsNotNone(rgb_re.search(hvt), f"missing Studio RGB in {scheme} auto help:\n{hvt!r}")
+            h_auto[scheme] = hvt
+        self.assertNotEqual(h_auto["light"], h_auto["dark"])
         self.keys("esc")
         self.wait(lambda: not self.info()["help"])
 
@@ -7347,7 +7443,7 @@ class RexueTasks(RexueBase):
         self.keys("space")
         self.wait(lambda: self.info()["done_count"] == 1)
         self.assertEqual([t["done"] for t in self.info()["tasks"]], [False, True, False])
-        self.assertIn("1 done", next(ln for ln in self.screen().splitlines() if "Tasks" in ln))
+        self.assertIn("1/3 done", next(ln for ln in self.screen().splitlines() if "TASKS" in ln))
 
         # K/J reorder and boundary no-ops.
         self.keys("shift+k")
@@ -7396,17 +7492,15 @@ class RexueTasks(RexueBase):
                 self.wait(lambda: self.info()["last_width"] == w)
                 lines = self.screen(trim=False).splitlines()
                 self.assertEqual(self.info()["last_height"], 12)
-                self.assertIn(len(lines), (11, 12))
-                self.assertEqual(lines[0].strip(), "")
-                self.assertEqual(lines[2].strip(), "")
-                pad_x = 2 if w >= 36 else (1 if w >= 26 else 0)
+                self.assertEqual(len(lines), 12)
+                self.assertIn("TASKS", lines[0])
+                self.assertEqual(lines[1].strip(), "")
+                pad_x = 2 if w >= 36 else 1
                 gap_after_icon = 2 if w >= 32 else 1
-                text_col = pad_x + 1 + gap_after_icon
-                # h=12 has 1 top pad, 1 hdr, 1 hdr_gap, body, 2 footer, 1 bot pad (trailing blank may be trimmed by capture).
-                has_bot_pad = len(lines) == 12
-                if has_bot_pad:
-                    self.assertEqual(lines[-1].strip(), "")
-                body = lines[3:-3] if has_bot_pad else lines[3:-2]
+                rail_col = pad_x - 1
+                text_col = rail_col + 2 + 1 + gap_after_icon
+                # h=12 has 1 hdr, 1 hdr_gap, 8 body rows, 2 footer rows.
+                body = lines[2:-2]
                 for ln in body:
                     if not ln.strip():
                         continue
@@ -7415,11 +7509,15 @@ class RexueTasks(RexueBase):
                         before_rail = ln[:-1]
                         self.assertEqual(self.cell_width(before_rail), w - 1, f"w={w} line={ln!r}")
                         self.assertTrue(before_rail.endswith(" "), f"missing gutter before rail at w={w}: {ln!r}")
-                    # Continuation lines align under text start (hanging indent).
+                    # Continuation lines keep the left rail and align text under text_col (hanging indent).
                     if "☐" not in ln and "✓" not in ln and "Add a task" not in ln:
-                        self.assertEqual(ln[:text_col], " " * text_col, f"bad hanging indent at w={w}: {ln!r}")
-                # Footer rows never overflow and show all 6 actions without mid-label truncation.
-                footer = lines[-3:-1] if has_bot_pad else lines[-2:]
+                        prefix = ln[:text_col]
+                        self.assertEqual(prefix[:rail_col], " " * rail_col, f"bad left margin at w={w}: {ln!r}")
+                        self.assertIn(prefix[rail_col], ("┃", "▎", " "), f"bad left rail at w={w}: {ln!r}")
+                        self.assertEqual(prefix[rail_col + 1:], " " * (text_col - rail_col - 1),
+                                         f"bad hanging indent at w={w}: {ln!r}")
+                # Footer rows never overflow and show all core actions without mid-label truncation.
+                footer = lines[-2:]
                 for fl in footer:
                     self.assertLessEqual(self.cell_width(fl), w, f"footer overflow at w={w}: {fl!r}")
                 joined_footer = " ".join(footer)
